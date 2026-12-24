@@ -1,0 +1,88 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Ipv6Policy {
+    /// Reject IPv6 cleanly inside mihomo when active profile has no IPv6 support
+    /// so Happy Eyeballs falls back to IPv4 in <5ms with zero direct leaks.
+    #[default]
+    RejectWhenUnsupported,
+    Enable,
+    ForceReject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default = "default_true")]
+    pub ru_direct: bool,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default = "default_standard_port")]
+    pub standard_port: u16,
+    #[serde(default = "default_strict_port")]
+    pub strict_port: u16,
+    #[serde(default)]
+    pub mihomo_path: Option<String>,
+    #[serde(default)]
+    pub proxifyre_dir: Option<String>,
+    #[serde(default)]
+    pub ipv6_policy: Ipv6Policy,
+    /// Rejects HTTP/3 QUIC (`UDP/443`) inside mihomo so browsers immediately switch to
+    /// fast TCP HTTP/2 instead of stalling on 1350+ byte QUIC packets over MTU 1280 tunnels.
+    /// Does not affect Discord voice, calls, or games on non-443 UDP ports.
+    #[serde(default = "default_true")]
+    pub block_quic: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_standard_port() -> u16 {
+    10808
+}
+
+fn default_strict_port() -> u16 {
+    10809
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            ru_direct: true,
+            active_profile_id: None,
+            standard_port: default_standard_port(),
+            strict_port: default_strict_port(),
+            mihomo_path: None,
+            proxifyre_dir: None,
+            ipv6_policy: Ipv6Policy::default(),
+            block_quic: true,
+            minimize_to_tray: true,
+            autostart: false,
+            theme: ThemeMode::System,
+            log_level: default_log_level(),
+        }
+    }
+}

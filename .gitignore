@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+.bun/
+
+# Build outputs
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Runtime, portable configs, user profiles, binaries & releases (never commit secrets or user configs)
+runtime/
+config/
+bin/
+release/
+profiles/
+settings.json
+apps.json
+rules.json
+mihomo.yaml
+*.conf
+*.ovpn
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+
+# Private local pluggable modules & local-only scripts
+src/modules/local/
+src-tauri/src/modules/local/
+local/
+
+# Automated E2E & Sandbox transient artifacts
+tests/e2e/artifacts/
+tests/sandbox/results/
+tests/sandbox/*.generated.wsb
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.log

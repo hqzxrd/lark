@@ -1,0 +1,1412 @@
+mod nrpt;
+mod pipe_server;
+mod proxifyre_mgr;
+mod wfp;
+
+use std::ffi::{c_void, OsString};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lark_ipc::{
+    KillSwitchStateRequest, KillSwitchTarget, ServiceHealthPayload, ServiceRequest,
+    ServiceResponse, SERVICE_DISPLAY_NAME, SERVICE_NAME,
+};
+use tracing::{error, info, warn};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, INFINITE, PROCESS_SYNCHRONIZE,
+};
+use windows_service::service::{
+    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+};
+use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_service::{define_windows_service, service_dispatcher};
+
+use crate::nrpt::{
+    read_dirty_state, read_helper_reg_string, update_dirty_state, write_helper_reg_string,
+    REG_VAL_CALLER_EXE, REG_VAL_CALLER_SID, REG_VAL_LAST_DIRTY_PATH, REG_VAL_LAST_PROXIFYRE_CFG,
+};
+#[cfg(feature = "test-hooks")]
+use crate::pipe_server::create_test_named_pipe;
+use crate::pipe_server::{
+    create_secured_named_pipe, is_valid_sid_string, run_pipe_server_with_handle, HandleGuard,
+};
+use crate::wfp::WfpManager;
+
+const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Atomic raw HANDLE pointer used solely by the Ctrl+C console handler in `--console` mode.
+static CONSOLE_STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+    let ptr = CONSOLE_STOP_EVENT.load(Ordering::SeqCst);
+    if !ptr.is_null() {
+        let _ = SetEvent(HANDLE(ptr));
+        1
+    } else {
+        0
+    }
+}
+
+struct ConsoleCtrlGuard;
+
+impl Drop for ConsoleCtrlGuard {
+    fn drop(&mut self) {
+        CONSOLE_STOP_EVENT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+        }
+    }
+}
+
+/// Core state owned by the privileged service runtime.
+struct ServiceRuntime {
+    wfp: WfpManager,
+    udp_offload_disabled: bool,
+    interceptor_active: bool,
+    nrpt_active: bool,
+    last_proxifyre_cfg: Option<String>,
+    last_proxifyre_exe: Option<String>,
+    last_persistent_ks_targets: Vec<KillSwitchTarget>,
+}
+
+impl ServiceRuntime {
+    fn new() -> Self {
+        Self {
+            wfp: WfpManager::new(),
+            udp_offload_disabled: false,
+            interceptor_active: false,
+            nrpt_active: false,
+            last_proxifyre_cfg: None,
+            last_proxifyre_exe: None,
+            last_persistent_ks_targets: Vec::new(),
+        }
+    }
+
+    fn has_active_session(&self) -> bool {
+        self.interceptor_active || self.nrpt_active
+    }
+
+    /// Invoked automatically by the client crash watchdog if `lark.exe` terminates unexpectedly
+    /// while `ProxiFyreService` or managed NRPT rules are still active.
+    fn handle_client_crash(&mut self, crashed_pid: u32) {
+        if !self.has_active_session() {
+            return;
+        }
+        warn!(
+            "Client process PID {crashed_pid} terminated unexpectedly while VPN/NRPT was active; running automatic crash cleanup"
+        );
+
+        // Engage persistent Kill-Switch rules BEFORE stopping ProxiFyre so persistent-KS apps
+        // remain fail-closed even after an ungraceful lark.exe crash.
+        if !self.last_persistent_ks_targets.is_empty() {
+            let ks_req = KillSwitchStateRequest {
+                block_active: true,
+                targets: self.last_persistent_ks_targets.clone(),
+                proxifyre_exe_path: self.last_proxifyre_exe.clone(),
+                block_inbound_interfaces: Vec::new(),
+            };
+            if let Err(e) = self.wfp.set_kill_switch_state(&ks_req) {
+                warn!("Crash cleanup persistent Kill-Switch warning: {e}");
+            }
+        }
+
+        let cfg_path = self
+            .last_proxifyre_cfg
+            .clone()
+            .or_else(|| read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG));
+        if let Err(e) = proxifyre_mgr::stop_service(cfg_path.as_deref()) {
+            warn!("Crash cleanup ProxiFyre stop warning: {e}");
+        }
+        self.interceptor_active = false;
+
+        if self.nrpt_active || nrpt::count_managed_rules() > 0 {
+            if let Err(e) = nrpt::clear_managed_rules() {
+                warn!("Crash cleanup NRPT clear warning: {e}");
+            } else {
+                nrpt::flush_dns_cache();
+            }
+        }
+        self.nrpt_active = false;
+
+        if let Some(dirty_path) = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH) {
+            let _ = update_dirty_state(&dirty_path, |st| {
+                st.interceptor_active = false;
+                st.nrpt_active = false;
+            });
+        }
+    }
+
+    fn dispatch(&mut self, req: &ServiceRequest) -> ServiceResponse {
+        match req {
+            ServiceRequest::HealthCheck { proxifyre_exe_path } => {
+                let pf = proxifyre_mgr::query_status(proxifyre_exe_path.as_deref());
+                let active_nrpt_count = nrpt::count_managed_rules();
+                ServiceResponse::Health(ServiceHealthPayload {
+                    service_version: SERVICE_VERSION.to_string(),
+                    proxifyre_installed: pf.installed,
+                    proxifyre_running: pf.running,
+                    proxifyre_version: pf.version,
+                    proxifyre_start_type: pf.start_type,
+                    ndisrd_running: pf.ndisrd_running,
+                    wfp_dynamic_active: self.wfp.is_dynamic_active(),
+                    active_nrpt_count,
+                })
+            }
+
+            ServiceRequest::ApplyInterceptorConfig(apply_req) => {
+                // Guarantee ProxiFyre.exe Inbound Allow rules & virtual interface inbound blocks
+                // BEFORE starting/restarting ProxiFyreService.
+                if !apply_req.proxifyre_exe_path.trim().is_empty() {
+                    if let Err(e) = self
+                        .wfp
+                        .ensure_proxifyre_inbound_allow(&apply_req.proxifyre_exe_path)
+                    {
+                        return ServiceResponse::Error {
+                            code: "FIREWALL_PROXIFYRE_ALLOW_FAILED".to_string(),
+                            message: e,
+                        };
+                    }
+                    self.last_proxifyre_exe = Some(apply_req.proxifyre_exe_path.clone());
+                }
+                if !apply_req.block_inbound_interfaces.is_empty() {
+                    if let Err(e) = self
+                        .wfp
+                        .set_interface_inbound_block(&apply_req.block_inbound_interfaces, true)
+                    {
+                        warn!(
+                            "Best-effort interface inbound block warning during interceptor apply: {e}"
+                        );
+                    }
+                }
+
+                if apply_req.start_service && !self.udp_offload_disabled {
+                    // Disable Windows 11 global URO/USO automatically once per service session so
+                    // WinpkFilter (`ndisrd.sys`) never drops or stalls WireGuard/AWG UDP bursts.
+                    match apply_udp_offload_setting(false) {
+                        Ok(msg) => {
+                            info!("{msg}");
+                            self.udp_offload_disabled = true;
+                        }
+                        Err(e) => warn!("Auto-disable UDP offload warning: {e}"),
+                    }
+                }
+
+                match proxifyre_mgr::apply_config(apply_req) {
+                    Ok(msg) => {
+                        let active = apply_req.start_service
+                            && apply_req.proxies.iter().any(|p| !p.app_names.is_empty());
+                        self.interceptor_active = active;
+                        let cfg_path = apply_req.proxifyre_config_path.trim();
+                        if !cfg_path.is_empty() {
+                            self.last_proxifyre_cfg = Some(cfg_path.to_string());
+                            let _ = write_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG, cfg_path);
+                        }
+                        if let Some(dirty_path) = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH) {
+                            let cfg_path_owned = apply_req.proxifyre_config_path.clone();
+                            let _ = update_dirty_state(&dirty_path, |st| {
+                                st.interceptor_active = active;
+                                st.proxifyre_config_path = Some(cfg_path_owned);
+                            });
+                        }
+                        ServiceResponse::Ok { message: msg }
+                    }
+                    Err(e) => ServiceResponse::Error {
+                        code: "INTERCEPTOR_APPLY_FAILED".to_string(),
+                        message: e,
+                    },
+                }
+            }
+
+            ServiceRequest::StopInterceptor {
+                proxifyre_config_path,
+            } => match proxifyre_mgr::stop_service(proxifyre_config_path.as_deref()) {
+                Ok(msg) => {
+                    self.interceptor_active = false;
+                    if let Some(dirty_path) = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH) {
+                        let _ = update_dirty_state(&dirty_path, |st| {
+                            st.interceptor_active = false;
+                        });
+                    }
+                    ServiceResponse::Ok { message: msg }
+                }
+                Err(e) => ServiceResponse::Error {
+                    code: "INTERCEPTOR_STOP_FAILED".to_string(),
+                    message: e,
+                },
+            },
+
+            ServiceRequest::SetKillSwitchState(ks_req) => {
+                // Remember persistent KS targets so crash cleanup can re-enforce them fail-closed.
+                self.last_persistent_ks_targets = ks_req
+                    .targets
+                    .iter()
+                    .filter(|t| t.persistent)
+                    .cloned()
+                    .collect();
+                if let Some(ref exe) = ks_req.proxifyre_exe_path {
+                    if !exe.trim().is_empty() {
+                        self.last_proxifyre_exe = Some(exe.clone());
+                    }
+                }
+                match self.wfp.set_kill_switch_state(ks_req) {
+                    Ok(msg) => ServiceResponse::Ok { message: msg },
+                    Err(e) => ServiceResponse::Error {
+                        code: "KILL_SWITCH_FAILED".to_string(),
+                        message: e,
+                    },
+                }
+            }
+
+            ServiceRequest::SetNrptPolicy(nrpt_req) => match nrpt::apply_policy(nrpt_req) {
+                Ok(msg) => {
+                    self.nrpt_active = nrpt_req.enabled && !nrpt_req.rules.is_empty();
+                    ServiceResponse::Ok { message: msg }
+                }
+                Err(e) => ServiceResponse::Error {
+                    code: "NRPT_POLICY_FAILED".to_string(),
+                    message: e,
+                },
+            },
+
+            ServiceRequest::SetInterfaceInboundBlock(if_req) => {
+                match self
+                    .wfp
+                    .set_interface_inbound_block(&if_req.interface_aliases, if_req.enabled)
+                {
+                    Ok(msg) => ServiceResponse::Ok { message: msg },
+                    Err(e) => ServiceResponse::Error {
+                        code: "INTERFACE_BLOCK_FAILED".to_string(),
+                        message: e,
+                    },
+                }
+            }
+
+            ServiceRequest::SetUdpOffload { enabled } => match apply_udp_offload_setting(*enabled) {
+                Ok(msg) => {
+                    self.udp_offload_disabled = !*enabled;
+                    ServiceResponse::Ok { message: msg }
+                }
+                Err(e) => ServiceResponse::Error {
+                    code: "UDP_OFFLOAD_FAILED".to_string(),
+                    message: e,
+                },
+            },
+
+            ServiceRequest::ResetAllClean {
+                proxifyre_config_path,
+                dirty_state_path,
+            } => {
+                let mut errors = Vec::new();
+                self.interceptor_active = false;
+                self.nrpt_active = false;
+                self.last_persistent_ks_targets.clear();
+
+                if let Err(e) = proxifyre_mgr::stop_service(proxifyre_config_path.as_deref()) {
+                    errors.push(format!("proxifyre: {e}"));
+                }
+                if let Err(e) = self.wfp.cleanup_all() {
+                    errors.push(format!("wfp/firewall: {e}"));
+                }
+                if let Err(e) = nrpt::clear_managed_rules() {
+                    errors.push(format!("nrpt: {e}"));
+                }
+                nrpt::flush_dns_cache();
+
+                let target_dirty = dirty_state_path
+                    .clone()
+                    .or_else(|| read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH));
+                if let Some(path) = target_dirty {
+                    let _ = update_dirty_state(&path, |st| {
+                        st.nrpt_active = false;
+                        st.interceptor_active = false;
+                    });
+                }
+
+                if errors.is_empty() {
+                    ServiceResponse::Ok {
+                        message: "Full clean reset completed".to_string(),
+                    }
+                } else {
+                    ServiceResponse::Error {
+                        code: "RESET_PARTIAL_ERROR".to_string(),
+                        message: errors.join("; "),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Crash-recovery cleanup executed every time `lark-service` starts (including on Windows boot):
+/// - Inspects `HKLM\SOFTWARE\Lark\Helper\LastDirtyStatePath` and reads `DirtyState` if present.
+/// - Removes any orphaned `Lark-NRPT-Managed` NRPT rules and flushes DNS cache.
+/// - Ensures `ProxiFyreService` is stopped and switched to `Manual` start type so a previous
+///   crash or reboot can NEVER leave the user without internet access.
+fn apply_udp_offload_setting(enabled: bool) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let state = if enabled { "enabled" } else { "disabled" };
+    let mut applied = Vec::new();
+    let mut errors = Vec::new();
+
+    // Run `uro` and `uso` in separate netsh calls so older Win11 builds without `uso`
+    // still disable `uro` cleanly instead of rejecting the combined command.
+    for param in ["uro", "uso"] {
+        match std::process::Command::new("netsh")
+            .args(["int", "udp", "set", "global", &format!("{param}={state}")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => applied.push(param),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                errors.push(format!(
+                    "{param} (exit {:?}): {} {}",
+                    out.status.code(),
+                    stdout.trim(),
+                    stderr.trim()
+                ));
+            }
+            Err(e) => errors.push(format!("{param}: {e}")),
+        }
+    }
+
+    if !applied.is_empty() {
+        Ok(format!(
+            "UDP offload ({}) set to {state}",
+            applied.join("/")
+        ))
+    } else {
+        Err(format!("netsh int udp set global failed: {}", errors.join("; ")))
+    }
+}
+
+fn resolve_last_proxifyre_cfg_path(dirty_state: Option<&lark_ipc::DirtyState>) -> Option<String> {
+    dirty_state
+        .and_then(|d| d.proxifyre_config_path.clone())
+        .or_else(|| read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG))
+}
+
+fn run_startup_crash_recovery() {
+    let dirty_path = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH);
+    let dirty_state = dirty_path.as_deref().and_then(read_dirty_state);
+
+    let orphaned_nrpt = nrpt::count_managed_rules();
+    let dirty_nrpt_flag = dirty_state.as_ref().is_some_and(|d| d.nrpt_active);
+    if orphaned_nrpt > 0 || dirty_nrpt_flag {
+        info!(
+            "Startup recovery: clearing {orphaned_nrpt} orphaned Lark-NRPT-Managed rule(s) (dirty_flag={dirty_nrpt_flag})"
+        );
+        match nrpt::clear_managed_rules() {
+            Ok(_) => nrpt::flush_dns_cache(),
+            Err(e) => warn!("Startup recovery NRPT cleanup warning: {e}"),
+        }
+    }
+
+    let cfg_path = resolve_last_proxifyre_cfg_path(dirty_state.as_ref());
+    if let Err(e) = proxifyre_mgr::stop_service(cfg_path.as_deref()) {
+        warn!("Startup recovery ProxiFyre stop/manual warning: {e}");
+    }
+
+    if let Some(path) = dirty_path {
+        if let Err(e) = update_dirty_state(&path, |st| {
+            st.nrpt_active = false;
+            st.interceptor_active = false;
+        }) {
+            warn!("Startup recovery failed to clear dirty-state.json: {e}");
+        }
+    }
+}
+
+struct SendHandleGuard(HANDLE);
+
+unsafe impl Send for SendHandleGuard {}
+unsafe impl Sync for SendHandleGuard {}
+
+impl Drop for SendHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct ClientCrashWatcher {
+    watched_pid: Option<u32>,
+    cancel_event: Option<Arc<SendHandleGuard>>,
+}
+
+impl ClientCrashWatcher {
+    fn new() -> Self {
+        Self {
+            watched_pid: None,
+            cancel_event: None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(ev) = self.cancel_event.take() {
+            let _ = unsafe { SetEvent(ev.0) };
+        }
+        self.watched_pid = None;
+    }
+
+    fn ensure_watching(&mut self, pid: u32, runtime: Arc<Mutex<ServiceRuntime>>) {
+        if pid == 0 {
+            return;
+        }
+        if self.watched_pid == Some(pid) && self.cancel_event.is_some() {
+            return;
+        }
+        self.cancel();
+
+        let proc_handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(h) if !h.is_invalid() && !h.0.is_null() => h,
+            Err(e) => {
+                warn!("Could not open client PID {pid} for crash watchdog: {e}");
+                return;
+            }
+            _ => return,
+        };
+        let proc_guard = SendHandleGuard(proc_handle);
+
+        let cancel_ev = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(h) if !h.is_invalid() && !h.0.is_null() => h,
+            Err(e) => {
+                warn!("CreateEventW(crash watchdog) failed: {e}");
+                return;
+            }
+            _ => return,
+        };
+        let cancel_arc = Arc::new(SendHandleGuard(cancel_ev));
+        let cancel_for_thread = Arc::clone(&cancel_arc);
+
+        self.watched_pid = Some(pid);
+        self.cancel_event = Some(cancel_arc);
+
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("lark-client-watch-{pid}"))
+            .spawn(move || {
+                let proc_guard = proc_guard;
+                let cancel_for_thread = cancel_for_thread;
+                let handles = [proc_guard.0, cancel_for_thread.0];
+                let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if res == WAIT_OBJECT_0 {
+                    if let Ok(mut rt) = runtime.lock() {
+                        rt.handle_client_crash(pid);
+                    }
+                }
+            });
+
+        if let Err(e) = spawn_res {
+            warn!("Failed to spawn client crash watchdog thread: {e}");
+            self.cancel();
+        }
+    }
+}
+
+impl Drop for ClientCrashWatcher {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run_service_loop(
+    stop_event: HANDLE,
+    mut on_pipe_ready: impl FnMut() -> Result<(), String>,
+    mut on_stopping: impl FnMut(),
+) -> Result<(), String> {
+    run_startup_crash_recovery();
+
+    let allowed_sid = read_helper_reg_string(REG_VAL_CALLER_SID);
+    let allowed_exe = read_helper_reg_string(REG_VAL_CALLER_EXE);
+    let pipe_guard = create_secured_named_pipe(allowed_sid.as_deref())?;
+
+    // Report SCM `Running` ONLY AFTER crash recovery finished and the Named Pipe exists.
+    on_pipe_ready()?;
+
+    let runtime = Arc::new(Mutex::new(ServiceRuntime::new()));
+    let mut crash_watcher = ClientCrashWatcher::new();
+
+    let res = run_pipe_server_with_handle(
+        pipe_guard,
+        stop_event,
+        allowed_exe.as_deref(),
+        |client_pid, req| {
+            let (resp, should_watch) = match runtime.lock() {
+                Ok(mut rt) => {
+                    let resp = rt.dispatch(req);
+                    (resp, rt.has_active_session())
+                }
+                Err(_) => (
+                    ServiceResponse::Error {
+                        code: "INTERNAL_LOCK_POISONED".to_string(),
+                        message: "Service runtime state mutex poisoned".to_string(),
+                    },
+                    false,
+                ),
+            };
+            if should_watch {
+                crash_watcher.ensure_watching(client_pid, Arc::clone(&runtime));
+            } else {
+                crash_watcher.cancel();
+            }
+            resp
+        },
+    );
+
+    // Stop watching client before shutting down service cleanly.
+    crash_watcher.cancel();
+
+    // Report SCM `StopPending` BEFORE graceful teardown (ProxiFyre stop + WFP + NRPT cleanup).
+    on_stopping();
+
+    // Graceful teardown: stop ProxiFyre (and clear app-config.json), release dynamic WFP filters, clear temporary managed NRPT.
+    if let Ok(mut rt) = runtime.lock() {
+        rt.wfp.clear_dynamic_filters();
+    }
+    let last_cfg = read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG);
+    let _ = proxifyre_mgr::stop_service(last_cfg.as_deref());
+    if nrpt::count_managed_rules() > 0 {
+        let _ = nrpt::clear_managed_rules();
+        nrpt::flush_dns_cache();
+    }
+
+    res
+}
+
+define_windows_service!(ffi_service_main, service_main);
+
+fn service_main(_arguments: Vec<OsString>) {
+    if let Err(e) = run_windows_service() {
+        error!("LarkHelperService fatal error: {e}");
+    }
+}
+
+fn run_windows_service() -> Result<(), String> {
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+        .map_err(|e| format!("CreateEventW(stop_event) failed: {e}"))?;
+    let stop_guard = HandleGuard(stop_event);
+
+    let stop_event_raw = stop_guard.0 .0 as usize;
+
+    let status_handle =
+        service_control_handler::register(SERVICE_NAME, move |control_event| match control_event {
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let h = HANDLE(stop_event_raw as *mut c_void);
+                let _ = unsafe { SetEvent(h) };
+                ServiceControlHandlerResult::NoError
+            }
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })
+        .map_err(|e| format!("Failed to register SCM control handler: {e}"))?;
+
+    // Report StartPending while running startup crash recovery and creating the Named Pipe.
+    let _ = status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::StartPending,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(15),
+        process_id: None,
+    });
+
+    let loop_result = run_service_loop(
+        stop_guard.0,
+        || {
+            status_handle
+                .set_service_status(ServiceStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: ServiceState::Running,
+                    controls_accepted: ServiceControlAccept::STOP
+                        | ServiceControlAccept::SHUTDOWN,
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 0,
+                    wait_hint: Duration::default(),
+                    process_id: None,
+                })
+                .map_err(|e| format!("Failed to report Running status to SCM: {e}"))
+        },
+        || {
+            let _ = status_handle.set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: ServiceState::StopPending,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::Win32(0),
+                checkpoint: 1,
+                wait_hint: Duration::from_secs(15),
+                process_id: None,
+            });
+        },
+    );
+
+    let exit_code = if loop_result.is_ok() {
+        ServiceExitCode::Win32(0)
+    } else {
+        ServiceExitCode::ServiceSpecific(1)
+    };
+
+    let _ = status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code,
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    });
+
+    loop_result
+}
+
+fn normalize_path_for_cmp(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', r"\").to_lowercase()
+}
+
+/// Strictly validates `--replace-target <PATH>` so an elevated install can ONLY overwrite
+/// `lark-service.exe` inside the exact same directory as the currently running staged binary.
+fn validate_replace_target(
+    current_exe: &std::path::Path,
+    raw_target: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_target.trim().trim_matches('"');
+    let target = std::path::PathBuf::from(trimmed);
+    if !target.is_absolute() {
+        return Err(format!("--replace-target must be an absolute path: '{trimmed}'"));
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "--replace-target must not contain parent traversal: '{trimmed}'"
+        ));
+    }
+    let file_ok = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("lark-service.exe"));
+    if !file_ok {
+        return Err(format!(
+            "--replace-target must point to lark-service.exe: '{trimmed}'"
+        ));
+    }
+    let Some(cur_dir) = current_exe.parent() else {
+        return Err("Current executable has no parent directory".to_string());
+    };
+    let Some(tgt_dir) = target.parent() else {
+        return Err(format!("--replace-target has no parent directory: '{trimmed}'"));
+    };
+    if normalize_path_for_cmp(cur_dir) != normalize_path_for_cmp(tgt_dir) {
+        return Err(format!(
+            "--replace-target must be in the same directory as '{}'",
+            current_exe.display()
+        ));
+    }
+    Ok(target)
+}
+
+fn copy_staged_binary_with_retry(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_err = None;
+    while Instant::now() < deadline {
+        match std::fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+    Err(format!(
+        "Failed to replace '{}' from '{}': {}",
+        dst.display(),
+        src.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "timeout".to_string())
+    ))
+}
+
+fn cmd_install(
+    caller_sid: Option<&str>,
+    caller_exe: Option<&str>,
+    replace_target: Option<&str>,
+) -> Result<(), String> {
+    // Validate arguments and open SCM BEFORE mutating HKLM caller authorization values.
+    if let Some(sid) = caller_sid {
+        if !is_valid_sid_string(sid) {
+            return Err(format!("Invalid --caller-sid format: '{sid}'"));
+        }
+    }
+    let clean_exe = if let Some(exe) = caller_exe {
+        let trimmed = exe.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return Err("--caller-exe must not be empty".to_string());
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Failed to resolve current_exe: {e}"))?;
+    let validated_replace = match replace_target {
+        Some(raw) => Some(validate_replace_target(&exe_path, raw)?),
+        None => None,
+    };
+    let final_service_exe = validated_replace
+        .clone()
+        .unwrap_or_else(|| exe_path.clone());
+
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|e| format!("Failed to open ServiceManager (are you elevated?): {e}"))?;
+
+    if let Some(sid) = caller_sid {
+        write_helper_reg_string(REG_VAL_CALLER_SID, sid)?;
+        info!("Saved AllowedCallerSid in HKLM\\SOFTWARE\\Lark\\Helper");
+    }
+
+    if let Some(exe) = clean_exe {
+        write_helper_reg_string(REG_VAL_CALLER_EXE, exe)?;
+        info!("Saved AllowedCallerExe in HKLM\\SOFTWARE\\Lark\\Helper");
+    }
+
+    // Ensure ProxiFyreService is NEVER left on Automatic start so reboots cannot break internet.
+    match proxifyre_mgr::ensure_manual_start_type() {
+        Ok(true) => info!("Verified ProxiFyreService start type is Manual"),
+        Ok(false) => info!("ProxiFyreService not installed yet; skipping start-type check"),
+        Err(e) => warn!("Warning setting ProxiFyreService to Manual: {e}"),
+    }
+
+    // Stop any existing LarkHelperService BEFORE copying a staged binary over `lark-service.exe`
+    // so Windows releases the executable image lock cleanly.
+    let existing_service = manager
+        .open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS
+                | ServiceAccess::CHANGE_CONFIG
+                | ServiceAccess::START
+                | ServiceAccess::STOP,
+        )
+        .ok();
+
+    if let Some(ref existing) = existing_service {
+        let stop_deadline = Instant::now() + Duration::from_secs(25);
+        let mut stopped = false;
+        while Instant::now() < stop_deadline {
+            match existing.query_status() {
+                Ok(st) if st.current_state == ServiceState::Stopped => {
+                    stopped = true;
+                    break;
+                }
+                Ok(st) if st.current_state == ServiceState::Running => {
+                    let _ = existing.stop();
+                }
+                Ok(_) => {
+                    // StartPending or StopPending — wait for state transition.
+                }
+                Err(_) => break,
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if !stopped {
+            if let Ok(st) = existing.query_status() {
+                if st.current_state != ServiceState::Stopped {
+                    return Err(format!(
+                        "Timed out stopping existing {SERVICE_NAME} before reinstall (state: {:?})",
+                        st.current_state
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(ref target_exe) = validated_replace {
+        if normalize_path_for_cmp(&exe_path) != normalize_path_for_cmp(target_exe) {
+            copy_staged_binary_with_retry(&exe_path, target_exe)?;
+            info!(
+                "Replaced '{}' from staged '{}'",
+                target_exe.display(),
+                exe_path.display()
+            );
+        }
+    }
+
+    let service_info = ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        // AutoStart guarantees crash-recovery cleanup runs automatically on Windows boot.
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: final_service_exe,
+        launch_arguments: Vec::new(),
+        dependencies: Vec::new(),
+        account_name: None, // LocalSystem
+        account_password: None,
+    };
+
+    let service = match existing_service {
+        Some(existing) => match existing.change_config(&service_info) {
+            Ok(()) => {
+                let _ = existing.set_description(
+                    "Lark privileged network helper for per-app interception, dynamic Kill-Switch, and crash-safe DNS recovery",
+                );
+                existing
+            }
+            Err(e) => {
+                // Handle ERROR_SERVICE_MARKED_FOR_DELETE (1072): drop handle, wait for SCM to finish removal, then create fresh.
+                drop(existing);
+                let wait_deadline = Instant::now() + Duration::from_secs(10);
+                let mut created_fresh = None;
+                while Instant::now() < wait_deadline {
+                    if let Ok(created) = manager.create_service(
+                        &service_info,
+                        ServiceAccess::QUERY_STATUS
+                            | ServiceAccess::START
+                            | ServiceAccess::CHANGE_CONFIG,
+                    ) {
+                        let _ = created.set_description(
+                            "Lark privileged network helper for per-app interception, dynamic Kill-Switch, and crash-safe DNS recovery",
+                        );
+                        created_fresh = Some(created);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                created_fresh.ok_or_else(|| {
+                    format!("Failed to update or recreate {SERVICE_NAME} config: {e}")
+                })?
+            }
+        },
+        None => {
+            let created = manager
+                .create_service(
+                    &service_info,
+                    ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG,
+                )
+                .map_err(|e| format!("Failed to create {SERVICE_NAME}: {e}"))?;
+            let _ = created.set_description(
+                "Lark privileged network helper for per-app interception, dynamic Kill-Switch, and crash-safe DNS recovery",
+            );
+            created
+        }
+    };
+
+    service
+        .start::<&str>(&[])
+        .map_err(|e| format!("Failed to start {SERVICE_NAME}: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_start_pending = false;
+    loop {
+        let status = service
+            .query_status()
+            .map_err(|e| format!("Failed to query {SERVICE_NAME} status: {e}"))?;
+        let state = status.current_state;
+        if state == ServiceState::Running {
+            info!("{SERVICE_NAME} installed and running");
+            return Ok(());
+        }
+        if state == ServiceState::StartPending {
+            saw_start_pending = true;
+        } else if saw_start_pending && state == ServiceState::Stopped {
+            return Err(format!(
+                "{SERVICE_NAME} aborted during startup (exit_code={:?})",
+                status.exit_code
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out waiting for {SERVICE_NAME} to start (current state: {:?})",
+                state
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn cmd_uninstall() -> Result<(), String> {
+    // 1. Stop and delete LarkHelperService FIRST so a running service can never race
+    // and recreate ProxiFyre/WFP/NRPT rules after cleanup.
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| format!("Failed to open ServiceManager: {e}"))?;
+
+    match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    ) {
+        Ok(service) => {
+            let stop_deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < stop_deadline {
+                match service.query_status() {
+                    Ok(st) if st.current_state == ServiceState::Stopped => break,
+                    Ok(st) if st.current_state == ServiceState::Running => {
+                        let _ = service.stop();
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+
+            service
+                .delete()
+                .map_err(|e| format!("Failed to delete {SERVICE_NAME}: {e}"))?;
+            drop(service);
+
+            // Wait until SCM fully removes the service entry so the UI immediately observes
+            // `installed = false` and an immediate reinstall never hits ERROR_SERVICE_MARKED_FOR_DELETE.
+            let delete_deadline = Instant::now() + Duration::from_secs(12);
+            let mut removed = false;
+            while Instant::now() < delete_deadline {
+                if manager
+                    .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+                    .is_err()
+                {
+                    removed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if !removed {
+                return Err(format!(
+                    "{SERVICE_NAME} was marked for deletion but remained present in SCM after 12s (close Services MMC or reboot)"
+                ));
+            }
+        }
+        Err(windows_service::Error::Winapi(ref io_err)) if io_err.raw_os_error() == Some(1060) => {
+            info!("{SERVICE_NAME} is not installed; continuing cleanup");
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed to open {SERVICE_NAME} for uninstall (are you elevated?): {e}"
+            ));
+        }
+    }
+
+    // 2. Full clean reset of managed system state now that LarkHelperService is stopped & deleted.
+    let dirty_path = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH);
+    let dirty_state = dirty_path.as_deref().and_then(read_dirty_state);
+    let cfg_path = resolve_last_proxifyre_cfg_path(dirty_state.as_ref());
+
+    if let Err(e) = proxifyre_mgr::stop_service(cfg_path.as_deref()) {
+        warn!("Uninstall warning stopping ProxiFyreService: {e}");
+    }
+
+    let removed_fw = WfpManager::cleanup_managed_firewall_rules_static();
+    info!("Uninstall removed {removed_fw} managed firewall rule(s)");
+
+    match nrpt::clear_managed_rules() {
+        Ok(n) => {
+            info!("Uninstall removed {n} managed NRPT rule(s)");
+            nrpt::flush_dns_cache();
+        }
+        Err(e) => warn!("Uninstall warning clearing NRPT rules: {e}"),
+    }
+
+    if let Some(path) = dirty_path {
+        let _ = update_dirty_state(&path, |st| {
+            st.nrpt_active = false;
+            st.interceptor_active = false;
+        });
+    }
+
+    info!("{SERVICE_NAME} uninstalled cleanly");
+    Ok(())
+}
+
+fn cmd_console() -> Result<(), String> {
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+        .map_err(|e| format!("CreateEventW(console stop_event) failed: {e}"))?;
+    let stop_guard = HandleGuard(stop_event);
+
+    CONSOLE_STOP_EVENT.store(stop_guard.0 .0, Ordering::SeqCst);
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+    let _ctrl_guard = ConsoleCtrlGuard;
+
+    info!("Running {SERVICE_NAME} in foreground console mode (Ctrl+C to stop)");
+    run_service_loop(stop_guard.0, || Ok(()), || {})
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MockServiceState {
+    #[serde(default = "default_true")]
+    installed: bool,
+    #[serde(default = "default_true")]
+    running: bool,
+    #[serde(default = "default_true")]
+    proxifyre_installed: bool,
+    #[serde(default)]
+    proxifyre_running: bool,
+    #[serde(default = "default_pf_version")]
+    proxifyre_version: Option<String>,
+    #[serde(default = "default_pf_start_type")]
+    proxifyre_start_type: Option<String>,
+    #[serde(default = "default_true")]
+    ndisrd_running: bool,
+    #[serde(default)]
+    wfp_dynamic_active: bool,
+    #[serde(default)]
+    active_nrpt_count: usize,
+    #[serde(default)]
+    udp_offload_disabled: bool,
+    #[serde(default)]
+    recorded_requests: Vec<String>,
+}
+
+#[cfg(feature = "test-hooks")]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(feature = "test-hooks")]
+fn default_pf_version() -> Option<String> {
+    Some("2.9.0".to_string())
+}
+
+#[cfg(feature = "test-hooks")]
+fn default_pf_start_type() -> Option<String> {
+    Some("Manual".to_string())
+}
+
+#[cfg(feature = "test-hooks")]
+impl Default for MockServiceState {
+    fn default() -> Self {
+        Self {
+            installed: true,
+            running: true,
+            proxifyre_installed: true,
+            proxifyre_running: false,
+            proxifyre_version: default_pf_version(),
+            proxifyre_start_type: default_pf_start_type(),
+            ndisrd_running: true,
+            wfp_dynamic_active: false,
+            active_nrpt_count: 0,
+            udp_offload_disabled: false,
+            recorded_requests: Vec::new(),
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn read_mock_state(path: &std::path::Path) -> MockServiceState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<MockServiceState>(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "test-hooks")]
+fn write_mock_state(path: &std::path::Path, state: &MockServiceState) {
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Dry-run isolated Named Pipe test server exercising the real Win32 overlapped pipe loop
+/// and `lark-ipc` framing without touching Windows SCM, ProxiFyre, WFP, NRPT, or `netsh`.
+#[cfg(feature = "test-hooks")]
+fn cmd_test_pipe(
+    pipe_name: &str,
+    state_path: &str,
+    caller_exe: Option<&str>,
+) -> Result<(), String> {
+    let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+        .map_err(|e| format!("CreateEventW(test stop_event) failed: {e}"))?;
+    let stop_guard = HandleGuard(stop_event);
+
+    CONSOLE_STOP_EVENT.store(stop_guard.0 .0, Ordering::SeqCst);
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+    let _ctrl_guard = ConsoleCtrlGuard;
+
+    let state_file = std::path::PathBuf::from(state_path);
+    if !state_file.exists() {
+        write_mock_state(&state_file, &MockServiceState::default());
+    }
+
+    let pipe_guard = create_test_named_pipe(pipe_name)?;
+    info!(
+        "Running isolated dry-run test pipe '{pipe_name}' (state='{}')",
+        state_file.display()
+    );
+
+    run_pipe_server_with_handle(pipe_guard, stop_guard.0, caller_exe, |_client_pid, req| {
+        let mut st = read_mock_state(&state_file);
+        if !st.installed || !st.running {
+            return ServiceResponse::Error {
+                code: "TEST_SERVICE_STOPPED".to_string(),
+                message: "Isolated test service is currently stopped".to_string(),
+            };
+        }
+
+        let resp = match req {
+            ServiceRequest::HealthCheck { .. } => {
+                st.recorded_requests.push("HealthCheck".to_string());
+                ServiceResponse::Health(ServiceHealthPayload {
+                    service_version: SERVICE_VERSION.to_string(),
+                    proxifyre_installed: st.proxifyre_installed,
+                    proxifyre_running: st.proxifyre_running,
+                    proxifyre_version: st.proxifyre_version.clone(),
+                    proxifyre_start_type: st.proxifyre_start_type.clone(),
+                    ndisrd_running: st.ndisrd_running,
+                    wfp_dynamic_active: st.wfp_dynamic_active,
+                    active_nrpt_count: st.active_nrpt_count,
+                })
+            }
+            ServiceRequest::ApplyInterceptorConfig(apply_req) => {
+                st.recorded_requests
+                    .push("ApplyInterceptorConfig".to_string());
+                st.proxifyre_running = apply_req.start_service
+                    && apply_req.proxies.iter().any(|p| !p.app_names.is_empty());
+                if apply_req.start_service {
+                    st.udp_offload_disabled = true;
+                }
+                ServiceResponse::Ok {
+                    message: "Dry-run interceptor config applied".to_string(),
+                }
+            }
+            ServiceRequest::StopInterceptor { .. } => {
+                st.recorded_requests.push("StopInterceptor".to_string());
+                st.proxifyre_running = false;
+                ServiceResponse::Ok {
+                    message: "Dry-run interceptor stopped".to_string(),
+                }
+            }
+            ServiceRequest::SetKillSwitchState(ks) => {
+                st.recorded_requests.push("SetKillSwitchState".to_string());
+                st.wfp_dynamic_active = ks.block_active;
+                ServiceResponse::Ok {
+                    message: "Dry-run kill-switch updated".to_string(),
+                }
+            }
+            ServiceRequest::SetNrptPolicy(nrpt_req) => {
+                st.recorded_requests.push("SetNrptPolicy".to_string());
+                st.active_nrpt_count = if nrpt_req.enabled {
+                    nrpt_req.rules.len()
+                } else {
+                    0
+                };
+                ServiceResponse::Ok {
+                    message: "Dry-run NRPT updated".to_string(),
+                }
+            }
+            ServiceRequest::SetInterfaceInboundBlock(_) => {
+                st.recorded_requests
+                    .push("SetInterfaceInboundBlock".to_string());
+                ServiceResponse::Ok {
+                    message: "Dry-run interface inbound block updated".to_string(),
+                }
+            }
+            ServiceRequest::SetUdpOffload { enabled } => {
+                st.recorded_requests.push("SetUdpOffload".to_string());
+                st.udp_offload_disabled = !*enabled;
+                ServiceResponse::Ok {
+                    message: "Dry-run UDP offload updated".to_string(),
+                }
+            }
+            ServiceRequest::ResetAllClean { .. } => {
+                st.recorded_requests.push("ResetAllClean".to_string());
+                st.proxifyre_running = false;
+                st.wfp_dynamic_active = false;
+                st.active_nrpt_count = 0;
+                ServiceResponse::Ok {
+                    message: "Dry-run clean reset completed".to_string(),
+                }
+            }
+        };
+
+        write_mock_state(&state_file, &st);
+        resp
+    })
+}
+
+fn init_logging() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_ansi(false)
+        .try_init();
+}
+
+fn main() {
+    init_logging();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        if let Err(e) = service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
+            error!("Failed to start Windows Service dispatcher: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let result = match args[0].as_str() {
+        "--install" => {
+            let mut caller_sid: Option<String> = None;
+            let mut caller_exe: Option<String> = None;
+            let mut replace_target: Option<String> = None;
+            let mut idx = 1usize;
+            let mut parse_err: Option<String> = None;
+
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--caller-sid" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            caller_sid = Some(val.clone());
+                            idx += 2;
+                        } else {
+                            parse_err = Some("Missing value for --caller-sid".to_string());
+                            break;
+                        }
+                    }
+                    "--caller-exe" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            caller_exe = Some(val.clone());
+                            idx += 2;
+                        } else {
+                            parse_err = Some("Missing value for --caller-exe".to_string());
+                            break;
+                        }
+                    }
+                    "--replace-target" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            replace_target = Some(val.clone());
+                            idx += 2;
+                        } else {
+                            parse_err = Some("Missing value for --replace-target".to_string());
+                            break;
+                        }
+                    }
+                    other => {
+                        parse_err = Some(format!("Unknown --install option: '{other}'"));
+                        break;
+                    }
+                }
+            }
+
+            match parse_err {
+                Some(e) => Err(e),
+                None => cmd_install(
+                    caller_sid.as_deref(),
+                    caller_exe.as_deref(),
+                    replace_target.as_deref(),
+                ),
+            }
+        }
+        "--uninstall" => cmd_uninstall(),
+        "--console" => cmd_console(),
+        #[cfg(feature = "test-hooks")]
+        "--test-pipe" => {
+            let Some(pipe_name) = args.get(1).cloned() else {
+                eprintln!("Error: Missing pipe name after --test-pipe");
+                std::process::exit(1);
+            };
+            let mut state_path: Option<String> = None;
+            let mut caller_exe: Option<String> = None;
+            let mut idx = 2usize;
+            let mut parse_err: Option<String> = None;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--test-state" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            state_path = Some(val.clone());
+                            idx += 2;
+                        } else {
+                            parse_err = Some("Missing value for --test-state".to_string());
+                            break;
+                        }
+                    }
+                    "--caller-exe" => {
+                        if let Some(val) = args.get(idx + 1) {
+                            caller_exe = Some(val.clone());
+                            idx += 2;
+                        } else {
+                            parse_err = Some("Missing value for --caller-exe".to_string());
+                            break;
+                        }
+                    }
+                    other => {
+                        parse_err = Some(format!("Unknown --test-pipe option: '{other}'"));
+                        break;
+                    }
+                }
+            }
+            match (parse_err, state_path) {
+                (Some(e), _) => Err(e),
+                (None, None) => Err("Missing required --test-state <path> for --test-pipe".to_string()),
+                (None, Some(st)) => cmd_test_pipe(&pipe_name, &st, caller_exe.as_deref()),
+            }
+        }
+        other => {
+            #[cfg(feature = "test-hooks")]
+            let usage = "lark-service [--install [--caller-sid <SID>] [--caller-exe <PATH>] | --uninstall | --console | --test-pipe <NAME> --test-state <PATH>]";
+            #[cfg(not(feature = "test-hooks"))]
+            let usage = "lark-service [--install [--caller-sid <SID>] [--caller-exe <PATH>] | --uninstall | --console]";
+            Err(format!("Unknown argument '{other}'. Usage: {usage}"))
+        }
+    };
+
+    if let Err(e) = result {
+        error!("{e}");
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn validates_replace_target_strictly_within_same_directory() {
+        let cur = Path::new(r"C:\Tools\Lark\lark-service.new.exe");
+        assert!(validate_replace_target(cur, r"C:\Tools\Lark\lark-service.exe").is_ok());
+        assert!(validate_replace_target(cur, r"\\?\C:\Tools\Lark\lark-service.exe").is_ok());
+        assert!(validate_replace_target(cur, r"C:\Windows\System32\lark-service.exe").is_err());
+        assert!(validate_replace_target(cur, r"C:\Tools\Lark\other.exe").is_err());
+        assert!(validate_replace_target(cur, r"C:\Tools\Lark\..\Lark\lark-service.exe").is_err());
+        assert!(validate_replace_target(cur, r"lark-service.exe").is_err());
+    }
+}
