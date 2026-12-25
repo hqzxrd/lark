@@ -1,18 +1,18 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::core::config_generator::{
-    generate_mihomo_config, validate_and_normalize_ipv4_cidr, validate_and_normalize_ipv6_cidr,
-    MihomoConfigInput,
+    generate_mihomo_config_with_geodb, normalize_domain_suffix, validate_and_normalize_ipv4_cidr,
+    validate_and_normalize_ipv6_cidr, GeoDbStatus, MihomoConfigInput,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::{
@@ -114,6 +114,8 @@ struct OrchestratorData {
 }
 
 pub struct Orchestrator {
+    weak_self: Weak<Self>,
+    runtime_handle: StdMutex<Option<tokio::runtime::Handle>>,
     storage: PortableStorage,
     service_client: ServiceClient,
     interceptor: Arc<dyn AppInterceptor>,
@@ -122,10 +124,18 @@ pub struct Orchestrator {
     /// Serializes `connect()`, `disconnect()`, and `shutdown()` to prevent concurrent
     /// `mihomo.exe` spawns or overlapping Kill-Switch/interceptor transitions.
     lifecycle_lock: Arc<AsyncMutex<()>>,
+    /// Serializes disk mutations (`settings.json`, `profiles/*`, `app_rules`, `network_rules`)
+    /// outside `data.write().await` so memory and disk never diverge or race.
+    persist_lock: AsyncMutex<()>,
+    /// Serializes on-demand component updates (`mihomo`, `ProxiFyre`, `GeoDB`) so concurrent
+    /// calls cannot clobber shared staging paths.
+    update_lock: AsyncMutex<()>,
     data: Arc<RwLock<OrchestratorData>>,
     live: Arc<RwLock<LiveRuntime>>,
-    /// Lock-free / contention-free caches for synchronous Tauri tray & close callbacks.
+    /// Lock-free / contention-free caches for synchronous Tauri tray, close, & 1 Hz `/connections` callbacks.
     profile_summaries_cache: std::sync::RwLock<Vec<(String, String)>>,
+    app_rules_light_cache: Arc<std::sync::RwLock<Arc<Vec<AppRule>>>>,
+    startup_warnings: Vec<HealthWarning>,
     minimize_to_tray_cache: AtomicBool,
     last_service_connected: AtomicBool,
     /// Monotonic generation counter for coalescing rapid rule/settings toggles into one background reload.
@@ -149,7 +159,16 @@ impl Orchestrator {
             }
         }
 
-        let mut settings = storage.load_settings().unwrap_or_default();
+        let mut corrupt_details: Vec<String> = Vec::new();
+        let mut settings = match storage.load_settings() {
+            Ok(s) => s,
+            Err(err) => {
+                error!("Failed to parse settings config, backing up corrupt file: {err}");
+                let bak = backup_corrupt_config_file(storage.base_dir(), &["settings.json"]);
+                corrupt_details.push(format_corrupt_backup_detail("settings.json", &err, bak.as_deref()));
+                AppSettings::default()
+            }
+        };
         if !is_isolated_test_mode() {
             if let Ok(actual_autostart) = autostart::is_autostart_enabled() {
                 settings.autostart = actual_autostart;
@@ -161,15 +180,41 @@ impl Orchestrator {
         for p in &mut profiles {
             p.latency_ms = None;
         }
-        let app_rules = storage.load_app_rules().unwrap_or_default();
-        let network_rules = storage.load_network_rules().unwrap_or_default();
+        let app_rules = match storage.load_app_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                error!("Failed to parse app rules config, backing up corrupt file: {err}");
+                let bak = backup_corrupt_config_file(
+                    storage.base_dir(),
+                    &["app_rules.json", "apps.json", "app-rules.json"],
+                );
+                corrupt_details.push(format_corrupt_backup_detail("apps.json", &err, bak.as_deref()));
+                Vec::new()
+            }
+        };
+        let network_rules = match storage.load_network_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                error!("Failed to parse network rules config, backing up corrupt file: {err}");
+                let bak = backup_corrupt_config_file(
+                    storage.base_dir(),
+                    &["network_rules.json", "rules.json", "network-rules.json"],
+                );
+                corrupt_details.push(format_corrupt_backup_detail("rules.json", &err, bak.as_deref()));
+                Vec::new()
+            }
+        };
 
-        // Probe mihomo version passively on startup if binary is already available.
-        let (mihomo_version, mihomo_meets_min) = resolve_mihomo_binary(&settings, &storage)
-            .ok()
-            .and_then(|bin| probe_version(&bin).ok())
-            .map(|(v, ok)| (Some(v), ok))
-            .unwrap_or((None, true));
+        let mut startup_warnings = Vec::new();
+        if !corrupt_details.is_empty() {
+            startup_warnings.push(HealthWarning {
+                code: "CONFIG_PARSE_ERROR".to_string(),
+                title: "Повреждён файл конфигурации (создана резервная копия .corrupt.bak)"
+                    .to_string(),
+                detail: corrupt_details.join("; "),
+                severity: HealthSeverity::Warn,
+            });
+        }
 
         let interceptor: Arc<dyn AppInterceptor> =
             Arc::new(ProxiFyreInterceptor::new(service_client.clone()));
@@ -179,22 +224,28 @@ impl Orchestrator {
             .iter()
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
+        let initial_light_rules = strip_app_rule_icons(&app_rules);
         let initial_minimize = settings.minimize_to_tray;
+        let initial_handle = tokio::runtime::Handle::try_current().ok();
 
         let live = LiveRuntime {
-            mihomo_version,
-            mihomo_meets_min_version: mihomo_meets_min,
+            mihomo_version: None,
+            mihomo_meets_min_version: true,
             interceptor_state: InterceptorState::default(),
             ..LiveRuntime::default()
         };
 
-        let orchestrator = Arc::new(Self {
+        let orchestrator = Arc::new_cyclic(|weak| Self {
+            weak_self: weak.clone(),
+            runtime_handle: StdMutex::new(initial_handle),
             storage,
             service_client,
             interceptor,
             kill_switch,
             modules,
             lifecycle_lock: Arc::new(AsyncMutex::new(())),
+            persist_lock: AsyncMutex::new(()),
+            update_lock: AsyncMutex::new(()),
             data: Arc::new(RwLock::new(OrchestratorData {
                 settings,
                 profiles,
@@ -205,6 +256,8 @@ impl Orchestrator {
             })),
             live: Arc::new(RwLock::new(live)),
             profile_summaries_cache: std::sync::RwLock::new(initial_summaries),
+            app_rules_light_cache: Arc::new(std::sync::RwLock::new(initial_light_rules)),
+            startup_warnings,
             minimize_to_tray_cache: AtomicBool::new(initial_minimize),
             last_service_connected: AtomicBool::new(false),
             reload_generation: Arc::new(AtomicU64::new(0)),
@@ -216,8 +269,96 @@ impl Orchestrator {
     }
 
     pub async fn set_event_sink(&self, sink: Arc<dyn RuntimeEventSink>) {
-        let mut guard = self.event_sink.write().await;
-        *guard = Some(sink);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(mut guard) = self.runtime_handle.lock() {
+                *guard = Some(handle);
+            }
+        }
+        {
+            let mut guard = self.event_sink.write().await;
+            *guard = Some(sink);
+        }
+
+        if let Some(runner) = self.weak_self.upgrade() {
+            let this = runner.clone();
+            runner.spawn_async(async move {
+                if this.live.read().await.mihomo_version.is_none() {
+                    let settings = this.data.read().await.settings.clone();
+                    let storage = this.storage.clone();
+                    let probed = tokio::task::spawn_blocking(move || {
+                        resolve_mihomo_binary(&settings, &storage)
+                            .ok()
+                            .and_then(|bin| probe_version(&bin).ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((ver, meets_min)) = probed {
+                        let mut live = this.live.write().await;
+                        if live.mihomo_version.is_none() {
+                            live.mihomo_version = Some(ver);
+                            live.mihomo_meets_min_version = meets_min;
+                        }
+                    }
+                }
+
+                let has_ks = {
+                    let data = this.data.read().await;
+                    KillSwitchManager::has_kill_switch_rules(&data.app_rules)
+                        || KillSwitchManager::has_persistent_rules(&data.app_rules)
+                };
+                if has_ks {
+                    this.reconcile_disconnected_kill_switch().await;
+                }
+
+                this.emit_status().await;
+            });
+        }
+    }
+
+    fn spawn_async<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else if let Some(handle) = self.runtime_handle.lock().ok().and_then(|g| g.clone()) {
+            handle.spawn(fut);
+        } else {
+            warn!("Cannot spawn background orchestrator task: no active Tokio runtime handle");
+        }
+    }
+
+    pub fn request_module_reload(self: &Arc<Self>, reason: &'static str) {
+        self.schedule_background_reload(reason);
+    }
+
+    pub fn request_module_status_refresh(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        self.spawn_async(async move {
+            this.emit_status().await;
+        });
+    }
+
+    pub fn request_module_safety_disconnect(self: &Arc<Self>, reason: String) {
+        self.reload_generation.fetch_add(1, Ordering::SeqCst);
+        let this = Arc::clone(self);
+        self.spawn_async(async move {
+            this.reload_generation.fetch_add(1, Ordering::SeqCst);
+            let _lifecycle_guard = this.lifecycle_lock.lock().await;
+            let is_active = matches!(
+                this.live.read().await.connection_state,
+                ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
+            );
+            if !is_active {
+                return;
+            }
+            warn!("Module triggered safety disconnect: {reason}");
+            if let Err(err) = this.disconnect_locked(Some(reason)).await {
+                warn!("Module safety disconnect error: {err}");
+            }
+        });
     }
 
     pub fn storage(&self) -> &PortableStorage {
@@ -245,6 +386,15 @@ impl Orchestrator {
         *guard = summaries;
     }
 
+    fn update_app_rules_cache(&self, rules: &[AppRule]) {
+        let light = strip_app_rule_icons(rules);
+        let mut guard = self
+            .app_rules_light_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = light;
+    }
+
     /// Non-blocking snapshot for synchronous tray menu updates (never returns empty under async
     /// `data` write lock contention and never panics inside Tokio).
     pub fn try_profile_summaries(&self) -> Vec<(String, String)> {
@@ -269,19 +419,38 @@ impl Orchestrator {
     /// Emits a lightweight transition status immediately (without blocking on SCM, Named Pipe,
     /// or `netsh.exe`) so UI transitions like `Connecting` render in <1ms with zero lag.
     async fn emit_transition_status(&self) {
-        let status = {
+        let (
+            active_profile_id,
+            active_profile_name,
+            active_protocol,
+            standard_port,
+            strict_port,
+            portable_writable,
+        ) = {
             let data = self.data.read().await;
-            let live = self.live.read().await;
             let active_profile = data
                 .settings
                 .active_profile_id
                 .as_deref()
                 .and_then(|id| data.profiles.iter().find(|p| p.id == id));
+            (
+                active_profile.map(|p| p.id.clone()),
+                active_profile.map(|p| p.name.clone()),
+                active_profile.map(|p| p.protocol.clone()),
+                data.settings.standard_port,
+                data.settings.strict_port,
+                data.portable_writable,
+            )
+        };
+        let status = {
+            let live = self.live.read().await;
+            let mut warnings = self.startup_warnings.clone();
+            warnings.extend(live.interceptor_state.warnings.iter().cloned());
             RuntimeStatus {
                 state: live.connection_state,
-                active_profile_id: active_profile.map(|p| p.id.clone()),
-                active_profile_name: active_profile.map(|p| p.name.clone()),
-                active_protocol: active_profile.map(|p| p.protocol.clone()),
+                active_profile_id,
+                active_profile_name,
+                active_protocol,
                 mihomo_version: live.mihomo_version.clone(),
                 mihomo_running: live.mihomo_process.is_some(),
                 interceptor_active: live.interceptor_state.active,
@@ -289,11 +458,11 @@ impl Orchestrator {
                 service_connected: self.last_service_connected.load(Ordering::Relaxed)
                     || live.interceptor_state.active,
                 kill_switch_active: live.kill_switch_blocked,
-                standard_port: data.settings.standard_port,
-                strict_port: data.settings.strict_port,
+                standard_port,
+                strict_port,
                 portable_dir: self.storage.base_dir().display().to_string(),
-                portable_writable: data.portable_writable,
-                warnings: live.interceptor_state.warnings.clone(),
+                portable_writable,
+                warnings,
                 last_error: live.last_error.clone(),
             }
         };
@@ -308,13 +477,22 @@ impl Orchestrator {
         }
     }
 
+    fn schedule_background_reload(self: &Arc<Self>, reason: &'static str) {
+        info!("Scheduling background VPN reload ({reason})");
+        self.schedule_background_reload_debounced(150, false);
+    }
+
     /// Schedules a debounced, coalesced background reload when VPN is active so rapid UI
     /// toggles (e.g. enabling 5 apps in a row) return in <2ms and trigger ONE reload.
-    fn schedule_background_reload(self: &Arc<Self>, debounce_ms: u64, reconcile_ks_when_idle: bool) {
+    fn schedule_background_reload_debounced(
+        self: &Arc<Self>,
+        debounce_ms: u64,
+        reconcile_ks_when_idle: bool,
+    ) {
         let generation = self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let this = Arc::clone(self);
 
-        tokio::spawn(async move {
+        self.spawn_async(async move {
             let initially_active = matches!(
                 this.live.read().await.connection_state,
                 ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
@@ -361,18 +539,46 @@ impl Orchestrator {
     }
 
     pub async fn get_status(&self) -> RuntimeStatus {
-        // Snapshot state under short locks, then DROP all locks before any blocking SCM / Named Pipe I/O.
+        // Snapshot `data` and `live` under separate short locks (never nested!) before any blocking I/O.
         let (
             active_profile_id,
             active_profile_name,
             active_protocol,
             standard_port,
             strict_port,
+            ru_direct,
+            mihomo_path_opt,
             portable_writable,
             portable_warning,
             has_enabled_apps,
             has_kill_switch_rules,
             proxifyre_exe,
+        ) = {
+            let data = self.data.read().await;
+            let active_profile = data
+                .settings
+                .active_profile_id
+                .as_deref()
+                .and_then(|id| data.profiles.iter().find(|p| p.id == id));
+            let proxifyre_exe =
+                crate::infra::interceptor::proxifyre::resolve_proxifyre_exe_path(&data.settings);
+            (
+                active_profile.map(|p| p.id.clone()),
+                active_profile.map(|p| p.name.clone()),
+                active_profile.map(|p| p.protocol.clone()),
+                data.settings.standard_port,
+                data.settings.strict_port,
+                data.settings.ru_direct,
+                data.settings.mihomo_path.clone(),
+                data.portable_writable,
+                data.portable_warning.clone(),
+                data.app_rules.iter().any(|r| r.enabled),
+                KillSwitchManager::has_kill_switch_rules(&data.app_rules),
+                proxifyre_exe,
+            )
+        };
+
+        let (
             connection_state,
             mihomo_version,
             mihomo_meets_min_version,
@@ -382,23 +588,12 @@ impl Orchestrator {
             kill_switch_blocked,
             last_error,
         ) = {
-            let data = self.data.read().await;
             let mut live = self.live.write().await;
-
-            let active_profile = data
-                .settings
-                .active_profile_id
-                .as_deref()
-                .and_then(|id| data.profiles.iter().find(|p| p.id == id));
-
             let mihomo_running = live
                 .mihomo_process
                 .as_mut()
                 .map(|p| p.is_running())
                 .unwrap_or(false);
-
-            let proxifyre_exe =
-                crate::infra::interceptor::proxifyre::resolve_proxifyre_exe_path(&data.settings);
 
             // Preserve runtime-specific warnings (e.g. APP_TARGET_UNRESOLVED, INTERCEPTOR_DEGRADED);
             // SCM-derived warnings are recomputed freshly below from `svc_status`.
@@ -419,16 +614,6 @@ impl Orchestrator {
                 .collect();
 
             (
-                active_profile.map(|p| p.id.clone()),
-                active_profile.map(|p| p.name.clone()),
-                active_profile.map(|p| p.protocol.clone()),
-                data.settings.standard_port,
-                data.settings.strict_port,
-                data.portable_writable,
-                data.portable_warning.clone(),
-                data.app_rules.iter().any(|r| r.enabled),
-                KillSwitchManager::has_kill_switch_rules(&data.app_rules),
-                proxifyre_exe,
                 live.connection_state,
                 live.mihomo_version.clone(),
                 live.mihomo_meets_min_version,
@@ -440,13 +625,14 @@ impl Orchestrator {
             )
         };
 
-        // Run blocking Win32 SCM / Named Pipe / PE version / system proxy / UDP offload queries on the blocking pool.
+        // Run blocking Win32 SCM / Named Pipe / PE version / system proxy / UDP offload / GeoDB queries on the blocking pool.
         let svc_client = self.service_client.clone();
         let pf_exe_for_query = proxifyre_exe.clone();
+        let storage_for_geo = self.storage.clone();
         let check_udp_offload = has_enabled_apps;
         let isolated_test = is_isolated_test_mode();
         let udp_cache = Arc::clone(&self.udp_offload_cache);
-        let (svc_status, pe_version, active_system_proxy, udp_offload_enabled) =
+        let (svc_status, pe_version, active_system_proxy, udp_offload_enabled, geodb_status) =
             tokio::task::spawn_blocking(move || {
                 let status = svc_client.query_status(pf_exe_for_query.to_str());
                 let pe_ver = if status.proxifyre_version.is_none() {
@@ -479,10 +665,20 @@ impl Orchestrator {
                 } else {
                     false
                 };
-                (status, pe_ver, sys_proxy, udp_offload)
+                let geodb =
+                    detect_available_geodb_status(&storage_for_geo, mihomo_path_opt.as_deref());
+                (status, pe_ver, sys_proxy, udp_offload, geodb)
             })
             .await
-            .unwrap_or_else(|_| (ServiceStatus::default(), None, None, false));
+            .unwrap_or_else(|_| {
+                (
+                    ServiceStatus::default(),
+                    None,
+                    None,
+                    false,
+                    GeoDbStatus::all_present(),
+                )
+            });
 
         let proxifyre_version = svc_status
             .proxifyre_version
@@ -491,7 +687,7 @@ impl Orchestrator {
             .or(live_interceptor_version);
         let interceptor_active = svc_status.proxifyre_running && svc_status.ndisrd_running;
 
-        let mut warnings: Vec<HealthWarning> = Vec::new();
+        let mut warnings: Vec<HealthWarning> = self.startup_warnings.clone();
         if !portable_writable {
             warnings.push(HealthWarning {
                 code: "PORTABLE_NOT_WRITABLE".to_string(),
@@ -501,6 +697,16 @@ impl Orchestrator {
                         .to_string()
                 }),
                 severity: HealthSeverity::Error,
+            });
+        }
+
+        if ru_direct && (!geodb_status.has_geosite || !geodb_status.has_any_geoip()) {
+            warnings.push(HealthWarning {
+                code: "GEODB_MISSING".to_string(),
+                title: "Отсутствуют Geo-базы маршрутизации (GeoSite / GeoIP)".to_string(),
+                detail: "Файлы geosite.dat / geoip.metadb не найдены: обход RU работает только для доменов .ru/.рф/.su. Загрузите Geo-базы в Настройках."
+                    .to_string(),
+                severity: HealthSeverity::Warn,
             });
         }
 
@@ -667,33 +873,45 @@ impl Orchestrator {
     }
 
     async fn connect_locked(self: &Arc<Self>) -> AppResult<RuntimeStatus> {
-        let (settings, profiles, app_rules, network_rules, profile) = {
-            let mut data = self.data.write().await;
-            let chosen = data
-                .settings
-                .active_profile_id
-                .as_deref()
-                .and_then(|id| data.profiles.iter().find(|p| p.id == id).cloned())
-                .or_else(|| data.profiles.first().cloned())
-                .ok_or_else(|| {
-                    AppError::NotFound(
-                        "Нет доступных профилей серверов. Импортируйте профиль на вкладке «Серверы»."
-                            .to_string(),
-                    )
-                })?;
+        self.abort_watchdog().await;
 
-            if data.settings.active_profile_id.as_deref() != Some(chosen.id.as_str()) {
-                data.settings.active_profile_id = Some(chosen.id.clone());
-                let _ = self.storage.save_settings(&data.settings);
+        let (settings, profiles, app_rules, network_rules, profile) = {
+            let _persist_guard = self.persist_lock.lock().await;
+            let (mut settings, profiles, app_rules, network_rules, chosen, need_save) = {
+                let data = self.data.read().await;
+                let chosen = data
+                    .settings
+                    .active_profile_id
+                    .as_deref()
+                    .and_then(|id| data.profiles.iter().find(|p| p.id == id).cloned())
+                    .or_else(|| data.profiles.first().cloned())
+                    .ok_or_else(|| {
+                        AppError::NotFound(
+                            "Нет доступных профилей серверов. Импортируйте профиль на вкладке «Серверы»."
+                                .to_string(),
+                        )
+                    })?;
+                let need_save = data.settings.active_profile_id.as_deref() != Some(chosen.id.as_str());
+                (
+                    data.settings.clone(),
+                    data.profiles.clone(),
+                    data.app_rules.clone(),
+                    data.network_rules.clone(),
+                    chosen,
+                    need_save,
+                )
+            };
+
+            if need_save {
+                settings.active_profile_id = Some(chosen.id.clone());
+                let storage = self.storage.clone();
+                let settings_to_save = settings.clone();
+                let _ = tokio::task::spawn_blocking(move || storage.save_settings(&settings_to_save))
+                    .await;
+                self.data.write().await.settings.active_profile_id = Some(chosen.id.clone());
             }
 
-            (
-                data.settings.clone(),
-                data.profiles.clone(),
-                data.app_rules.clone(),
-                data.network_rules.clone(),
-                chosen,
-            )
+            (settings, profiles, app_rules, network_rules, chosen)
         };
 
         // Module pre-connect safety check (e.g. Full Tunnel / route collision guards) on blocking pool.
@@ -725,6 +943,7 @@ impl Orchestrator {
         // Fail-closed: engage dynamic Kill-Switch block while transitioning, or clear any stale
         // Kill-Switch blocks when no Kill-Switch rules remain active.
         let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
+        let mut ks_engaged_ok = false;
         if has_ks {
             let ks = self.kill_switch.clone();
             let rules_clone = app_rules.clone();
@@ -738,10 +957,13 @@ impl Orchestrator {
             .and_then(|r| r);
 
             if let Err(err) = res {
-                warn!("Could not engage pre-connect Kill-Switch block: {err}");
-            } else {
-                self.live.write().await.kill_switch_blocked = true;
+                warn!("Pre-connect Kill-Switch engagement failed, aborting connect fail-closed: {err}");
+                self.live.write().await.kill_switch_blocked = false;
+                self.record_connect_error_with_ks(&err, false).await;
+                return Err(err);
             }
+            ks_engaged_ok = true;
+            self.live.write().await.kill_switch_blocked = true;
         } else {
             let was_blocked = self.live.read().await.kill_switch_blocked;
             let ks = self.kill_switch.clone();
@@ -834,8 +1056,8 @@ impl Orchestrator {
                 .map(|v| (v, live.mihomo_meets_min_version))
         };
         let (version, meets_min) = match cached_version {
-            Some(pair) if settings.mihomo_path.is_none() => pair,
-            _ => {
+            Some(pair) => pair,
+            None => {
                 let bin_for_probe = bin_path.clone();
                 tokio::task::spawn_blocking(move || probe_version(&bin_for_probe))
                     .await
@@ -878,19 +1100,33 @@ impl Orchestrator {
         let api_secret = generate_random_secret();
         let session_password = generate_random_secret();
 
-        let mut generated = match generate_mihomo_config(&MihomoConfigInput {
-            profile: &profile,
-            settings: &settings,
-            app_rules: &app_rules,
-            network_rules: &network_rules,
-            module_hooks: &module_hooks,
-            api_port,
-            app_standard_port: Some(app_standard_port),
-            app_strict_port: Some(app_strict_port),
-            api_secret: &api_secret,
-            session_auth_password: &session_password,
-            external_profiles: &profiles,
-        }) {
+        // Sync Geo databases into runtime_dir BEFORE generating mihomo.yaml so rules and
+        // `geodata-mode` match the exact GeoIP / GeoSite files available on disk.
+        let bin_for_geo = bin_path.clone();
+        let storage_for_geo = self.storage.clone();
+        let geo_db_status = tokio::task::spawn_blocking(move || {
+            sync_geo_databases(&bin_for_geo, &storage_for_geo);
+            detect_runtime_or_bin_geodb_status(&storage_for_geo, Some(&bin_for_geo))
+        })
+        .await
+        .unwrap_or_else(|_| GeoDbStatus::all_present());
+
+        let mut generated = match generate_mihomo_config_with_geodb(
+            &MihomoConfigInput {
+                profile: &profile,
+                settings: &settings,
+                app_rules: &app_rules,
+                network_rules: &network_rules,
+                module_hooks: &module_hooks,
+                api_port,
+                app_standard_port: Some(app_standard_port),
+                app_strict_port: Some(app_strict_port),
+                api_secret: &api_secret,
+                session_auth_password: &session_password,
+                external_profiles: &profiles,
+            },
+            geo_db_status,
+        ) {
             Ok(cfg) => cfg,
             Err(err) => {
                 self.record_connect_error(&err).await;
@@ -913,13 +1149,11 @@ impl Orchestrator {
                 };
 
                 let bin_for_spawn = bin_path.clone();
-                let storage_for_geo = self.storage.clone();
                 let config_dir_for_spawn = config_dir.clone();
                 let config_file_for_spawn = config_file.clone();
                 let log_file_for_spawn = log_file.clone();
 
                 let mut candidate_proc = match tokio::task::spawn_blocking(move || {
-                    sync_geo_databases(&bin_for_spawn, &storage_for_geo);
                     MihomoProcess::spawn(
                         &bin_for_spawn,
                         &config_dir_for_spawn,
@@ -967,19 +1201,22 @@ impl Orchestrator {
                                 generated.profile_proxy_names.len()
                             );
                             attempt_with_externals = false;
-                            if let Ok(minimal_cfg) = generate_mihomo_config(&MihomoConfigInput {
-                                profile: &profile,
-                                settings: &settings,
-                                app_rules: &app_rules,
-                                network_rules: &network_rules,
-                                module_hooks: &module_hooks,
-                                api_port,
-                                app_standard_port: Some(app_standard_port),
-                                app_strict_port: Some(app_strict_port),
-                                api_secret: &api_secret,
-                                session_auth_password: &session_password,
-                                external_profiles: &[],
-                            }) {
+                            if let Ok(minimal_cfg) = generate_mihomo_config_with_geodb(
+                                &MihomoConfigInput {
+                                    profile: &profile,
+                                    settings: &settings,
+                                    app_rules: &app_rules,
+                                    network_rules: &network_rules,
+                                    module_hooks: &module_hooks,
+                                    api_port,
+                                    app_standard_port: Some(app_standard_port),
+                                    app_strict_port: Some(app_strict_port),
+                                    api_secret: &api_secret,
+                                    session_auth_password: &session_password,
+                                    external_profiles: &[],
+                                },
+                                geo_db_status,
+                            ) {
                                 generated = minimal_cfg;
                                 continue;
                             }
@@ -1055,7 +1292,7 @@ impl Orchestrator {
                     interceptor_state = state;
                     if interceptor_state.active && interceptor_state.driver_running {
                         // Safe WFP-before-NDIS release: mihomo + ndisrd + ProxiFyre are verified live.
-                        if has_ks {
+                        if ks_engaged_ok {
                             let ks = self.kill_switch.clone();
                             let rules_clone = app_rules.clone();
                             let settings_clone = settings.clone();
@@ -1076,19 +1313,19 @@ impl Orchestrator {
                             if let Err(err) = release_res {
                                 warn!("Failed to release dynamic Kill-Switch block: {err}");
                                 final_state = ConnectionState::Degraded;
-                                ks_still_blocked = true;
+                                ks_still_blocked = ks_engaged_ok;
                                 last_error = Some(err.to_string());
                             }
                         }
                     } else {
                         final_state = ConnectionState::Degraded;
-                        ks_still_blocked = has_ks;
+                        ks_still_blocked = ks_engaged_ok;
                     }
                 }
                 Err(err) => {
                     warn!("Per-app interceptor activation degraded: {err}");
                     final_state = ConnectionState::Degraded;
-                    ks_still_blocked = has_ks;
+                    ks_still_blocked = ks_engaged_ok;
                     last_error = Some(err.to_string());
                     interceptor_state.warnings.push(HealthWarning {
                         code: "INTERCEPTOR_DEGRADED".to_string(),
@@ -1103,6 +1340,8 @@ impl Orchestrator {
             let settings_stop = settings.clone();
             let _ = tokio::task::spawn_blocking(move || interceptor.stop(&settings_stop)).await;
         }
+
+        self.live.write().await.last_traffic = TrafficSample::default();
 
         // Start live WebSocket traffic & connections streams.
         let sink_traffic = self.event_sink.clone();
@@ -1129,21 +1368,28 @@ impl Orchestrator {
             }
         });
 
-        let data_for_conn = self.data.clone();
+        let rules_cache_for_conn = Arc::clone(&self.app_rules_light_cache);
         let sink_conn = self.event_sink.clone();
         let live_conn = self.live.clone();
         let connections_stream = client.spawn_connections_stream(
             move || {
-                data_for_conn
-                    .try_read()
-                    .map(|d| d.app_rules.clone())
-                    .unwrap_or_default()
+                let arc = rules_cache_for_conn
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                (*arc).clone()
             },
             move |snapshot| {
                 let traffic_update = if let Ok(mut live_guard) = live_conn.try_write() {
                     live_guard.last_connections = snapshot.connections.clone();
-                    live_guard.last_traffic.total_upload = snapshot.total_upload;
-                    live_guard.last_traffic.total_download = snapshot.total_download;
+                    live_guard.last_traffic.total_upload = live_guard
+                        .last_traffic
+                        .total_upload
+                        .max(snapshot.total_upload);
+                    live_guard.last_traffic.total_download = live_guard
+                        .last_traffic
+                        .total_download
+                        .max(snapshot.total_download);
                     Some(live_guard.last_traffic.clone())
                 } else {
                     None
@@ -1174,11 +1420,16 @@ impl Orchestrator {
             })
             .map(|p| p.id.clone())
             .collect();
-        let watchdog = self.spawn_watchdog();
-        let latency_poller = self.spawn_latency_poller(profile.id.clone(), sibling_profile_ids);
+        let initially_degraded = has_enabled_apps && final_state == ConnectionState::Degraded;
 
         {
             let mut live = self.live.write().await;
+            if let Some(old_wd) = live.watchdog.take() {
+                old_wd.abort();
+            }
+            if let Some(old_lp) = live.latency_poller.take() {
+                old_lp.abort();
+            }
             live.connection_state = final_state;
             live.mihomo_process = Some(proc_handle);
             live.mihomo_client = Some(client);
@@ -1188,12 +1439,20 @@ impl Orchestrator {
             live.proxy_name_map = generated.profile_proxy_names;
             live.traffic_stream = Some(traffic_stream);
             live.connections_stream = Some(connections_stream);
-            live.watchdog = Some(watchdog);
-            live.latency_poller = Some(latency_poller);
             live.interceptor_state = interceptor_state;
             live.kill_switch_blocked = ks_still_blocked;
             live.last_mihomo_logs.clear();
             live.last_error = last_error;
+        }
+
+        // Spawn background pollers AFTER committing `mihomo_client` and `connection_state`
+        // so `AUTO_PING_INITIAL_DELAY` never sees `Connecting` or `mihomo_client: None`.
+        let watchdog = self.spawn_watchdog(initially_degraded);
+        let latency_poller = self.spawn_latency_poller(profile.id.clone(), sibling_profile_ids);
+        {
+            let mut live = self.live.write().await;
+            live.watchdog = Some(watchdog);
+            live.latency_poller = Some(latency_poller);
         }
 
         let status = self.get_status().await;
@@ -1206,6 +1465,11 @@ impl Orchestrator {
     pub async fn disconnect(&self) -> AppResult<RuntimeStatus> {
         self.reload_generation.fetch_add(1, Ordering::SeqCst);
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        self.disconnect_locked(None).await
+    }
+
+    async fn disconnect_locked(&self, error_override: Option<String>) -> AppResult<RuntimeStatus> {
+        self.abort_watchdog().await;
 
         let (settings, app_rules) = {
             let data = self.data.read().await;
@@ -1220,6 +1484,7 @@ impl Orchestrator {
 
         // Re-engage fail-closed WFP block for Kill-Switch apps before stopping interceptor.
         let mut ks_blocked = false;
+        let mut ks_error: Option<String> = None;
         if KillSwitchManager::has_kill_switch_rules(&app_rules) {
             let ks = self.kill_switch.clone();
             let rules_clone = app_rules.clone();
@@ -1234,6 +1499,7 @@ impl Orchestrator {
 
             if let Err(err) = res {
                 warn!("Could not engage disconnect Kill-Switch block: {err}");
+                ks_error = Some(err.to_string());
             } else {
                 ks_blocked = true;
             }
@@ -1248,6 +1514,13 @@ impl Orchestrator {
         let modules_disc = Arc::clone(&self.modules);
         let _ = tokio::task::spawn_blocking(move || modules_disc.notify_disconnected()).await;
 
+        let final_error = match (error_override, ks_error) {
+            (Some(reason), Some(ks_err)) => Some(format!("{reason} ({ks_err})")),
+            (Some(reason), None) => Some(reason),
+            (None, Some(ks_err)) => Some(ks_err),
+            (None, None) => None,
+        };
+
         {
             let mut live = self.live.write().await;
             live.connection_state = ConnectionState::Disconnected;
@@ -1257,7 +1530,7 @@ impl Orchestrator {
             live.proxy_name_map.clear();
             live.last_connections.clear();
             live.last_traffic = TrafficSample::default();
-            live.last_error = None;
+            live.last_error = final_error;
         }
 
         let status = self.get_status().await;
@@ -1273,6 +1546,7 @@ impl Orchestrator {
     pub async fn shutdown(&self) {
         self.reload_generation.fetch_add(1, Ordering::SeqCst);
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        self.abort_watchdog().await;
 
         let (settings, app_rules) = {
             let data = self.data.read().await;
@@ -1304,23 +1578,27 @@ impl Orchestrator {
     pub async fn switch_profile(self: &Arc<Self>, profile_id: &str) -> AppResult<RuntimeStatus> {
         self.reload_generation.fetch_add(1, Ordering::SeqCst);
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        let res = self.switch_profile_locked(profile_id).await;
+        self.emit_applying(false).await;
+        res
+    }
 
-        let (target_profile, is_active) = {
+    async fn switch_profile_locked(
+        self: &Arc<Self>,
+        profile_id: &str,
+    ) -> AppResult<RuntimeStatus> {
+        let target_profile = {
             let data = self.data.read().await;
-            let found = data
-                .profiles
+            data.profiles
                 .iter()
                 .find(|p| p.id == profile_id)
                 .cloned()
-                .ok_or_else(|| {
-                    AppError::NotFound(format!("Профиль '{profile_id}' не найден"))
-                })?;
-            let active = matches!(
-                self.live.read().await.connection_state,
-                ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
-            );
-            (found, active)
+                .ok_or_else(|| AppError::NotFound(format!("Профиль '{profile_id}' не найден")))?
         };
+        let is_active = matches!(
+            self.live.read().await.connection_state,
+            ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
+        );
 
         // When already connected, validate the target profile BEFORE mutating active_profile_id
         // or disturbing the healthy connection (e.g. optional module route collision refusal).
@@ -1334,34 +1612,50 @@ impl Orchestrator {
             .map_err(|e| AppError::ModuleBlocked(format!("Module pre-switch check failed: {e}")))??;
         }
 
-        let transitioning_to_new = {
-            let mut data = self.data.write().await;
-            data.settings.active_profile_id = Some(profile_id.to_string());
-            self.storage.save_settings(&data.settings)?;
-            if is_active {
-                let mut live = self.live.write().await;
-                if matches!(
-                    live.connection_state,
-                    ConnectionState::Connected | ConnectionState::Degraded
-                ) {
-                    live.connection_state = ConnectionState::Connecting;
-                    live.last_error = None;
-                    true
-                } else {
-                    false
+        {
+            let _persist_guard = self.persist_lock.lock().await;
+            let mut updated_settings = {
+                let data = self.data.read().await;
+                if !data.profiles.iter().any(|p| p.id == profile_id) {
+                    return Err(AppError::NotFound(format!(
+                        "Профиль '{profile_id}' не найден"
+                    )));
                 }
+                let mut s = data.settings.clone();
+                s.active_profile_id = Some(profile_id.to_string());
+                s
+            };
+            let storage = self.storage.clone();
+            let settings_for_disk = updated_settings.clone();
+            tokio::task::spawn_blocking(move || storage.save_settings(&settings_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("Settings save worker failed: {e}")))??;
+            let mut data = self.data.write().await;
+            updated_settings.active_profile_id = Some(profile_id.to_string());
+            data.settings.active_profile_id = updated_settings.active_profile_id;
+        }
+
+        let transitioning_to_new = if is_active {
+            let mut live = self.live.write().await;
+            if matches!(
+                live.connection_state,
+                ConnectionState::Connected | ConnectionState::Degraded
+            ) {
+                live.connection_state = ConnectionState::Connecting;
+                live.last_error = None;
+                true
             } else {
                 false
             }
+        } else {
+            false
         };
         if transitioning_to_new {
             self.emit_transition_status().await;
         }
 
         if is_active {
-            let res = self.connect_locked().await;
-            self.emit_applying(false).await;
-            res
+            self.connect_locked().await
         } else {
             {
                 let mut live = self.live.write().await;
@@ -1372,7 +1666,6 @@ impl Orchestrator {
             }
             let status = self.get_status().await;
             if let Some(sink) = self.event_sink.read().await.clone() {
-                sink.on_applying_changed(false);
                 sink.on_status_changed(&status);
             }
             Ok(status)
@@ -1387,16 +1680,58 @@ impl Orchestrator {
 
     pub async fn import_profiles(&self, input: &str) -> AppResult<Vec<Profile>> {
         let parsed = parse_import_input(input)?;
+        for profile in &parsed {
+            validate_profile_id(&profile.id)?;
+        }
+
         {
+            let _persist_guard = self.persist_lock.lock().await;
+            let settings_to_save = {
+                let data = self.data.read().await;
+                if data.settings.active_profile_id.is_none() {
+                    parsed.first().map(|first| {
+                        let mut s = data.settings.clone();
+                        s.active_profile_id = Some(first.id.clone());
+                        s
+                    })
+                } else {
+                    None
+                }
+            };
+
+            let storage = self.storage.clone();
+            let parsed_for_disk = parsed.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<()> {
+                let mut written_ids: Vec<String> = Vec::with_capacity(parsed_for_disk.len());
+                for profile in &parsed_for_disk {
+                    if let Err(err) = storage.save_profile(profile) {
+                        for id in &written_ids {
+                            let _ = storage.delete_profile(id);
+                        }
+                        return Err(err);
+                    }
+                    written_ids.push(profile.id.clone());
+                }
+                if let Some(ref settings) = settings_to_save {
+                    if let Err(err) = storage.save_settings(settings) {
+                        for id in &written_ids {
+                            let _ = storage.delete_profile(id);
+                        }
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::Storage(format!("Profile import worker failed: {e}")))??;
+
             let mut data = self.data.write().await;
             for profile in &parsed {
-                self.storage.save_profile(profile)?;
                 data.profiles.push(profile.clone());
             }
             if data.settings.active_profile_id.is_none() {
                 if let Some(first) = parsed.first() {
                     data.settings.active_profile_id = Some(first.id.clone());
-                    self.storage.save_settings(&data.settings)?;
                 }
             }
             self.update_profile_summaries_cache(&data.profiles);
@@ -1406,13 +1741,22 @@ impl Orchestrator {
     }
 
     pub async fn save_profile(self: &Arc<Self>, mut profile: Profile) -> AppResult<Profile> {
-        if profile.id.trim().is_empty() {
+        profile.id = profile.id.trim().to_string();
+        if profile.id.is_empty() {
             profile.id = Uuid::new_v4().to_string();
+        } else {
+            validate_profile_id(&profile.id)?;
         }
         profile.updated_at = chrono::Utc::now().to_rfc3339();
-        self.storage.save_profile(&profile)?;
 
         let is_active_profile = {
+            let _persist_guard = self.persist_lock.lock().await;
+            let storage = self.storage.clone();
+            let profile_for_disk = profile.clone();
+            tokio::task::spawn_blocking(move || storage.save_profile(&profile_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("Profile save worker failed: {e}")))??;
+
             let mut data = self.data.write().await;
             if let Some(existing) = data.profiles.iter_mut().find(|p| p.id == profile.id) {
                 *existing = profile.clone();
@@ -1468,36 +1812,72 @@ impl Orchestrator {
     }
 
     pub async fn delete_profile(self: &Arc<Self>, profile_id: &str) -> AppResult<()> {
-        self.storage.delete_profile(profile_id)?;
-        let (was_active, need_disconnect) = {
+        validate_profile_id(profile_id)?;
+        let was_active = {
+            let _persist_guard = self.persist_lock.lock().await;
+            let (was_active, updated_settings) = {
+                let data = self.data.read().await;
+                let was_active = data.settings.active_profile_id.as_deref() == Some(profile_id);
+                let updated = if was_active {
+                    let mut s = data.settings.clone();
+                    s.active_profile_id = data
+                        .profiles
+                        .iter()
+                        .filter(|p| p.id != profile_id)
+                        .map(|p| p.id.clone())
+                        .next();
+                    Some(s)
+                } else {
+                    None
+                };
+                (was_active, updated)
+            };
+
+            let storage = self.storage.clone();
+            let id_owned = profile_id.to_string();
+            tokio::task::spawn_blocking(move || -> AppResult<()> {
+                storage.delete_profile(&id_owned)?;
+                if let Some(ref settings) = updated_settings {
+                    storage.save_settings(settings)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::Storage(format!("Profile delete worker failed: {e}")))??;
+
             let mut data = self.data.write().await;
             data.profiles.retain(|p| p.id != profile_id);
-            self.update_profile_summaries_cache(&data.profiles);
-            let was_active = data.settings.active_profile_id.as_deref() == Some(profile_id);
-            if was_active {
+            if data.settings.active_profile_id.as_deref() == Some(profile_id) {
                 data.settings.active_profile_id = data.profiles.first().map(|p| p.id.clone());
-                self.storage.save_settings(&data.settings)?;
             }
+            self.update_profile_summaries_cache(&data.profiles);
+            was_active
+        };
+
+        if was_active {
+            self.reload_generation.fetch_add(1, Ordering::SeqCst);
+            let _lifecycle_guard = self.lifecycle_lock.lock().await;
             let active_conn = matches!(
                 self.live.read().await.connection_state,
                 ConnectionState::Connected
                     | ConnectionState::Connecting
                     | ConnectionState::Degraded
             );
-            (was_active, was_active && active_conn)
-        };
-        if need_disconnect {
-            if let Err(err) = self.disconnect().await {
-                warn!("Disconnect after delete_profile failed: {err}");
+            if active_conn {
+                if let Err(err) = self.disconnect_locked(None).await {
+                    warn!("Disconnect after delete_profile failed: {err}");
+                }
+            } else {
+                {
+                    let mut live = self.live.write().await;
+                    if live.connection_state == ConnectionState::Error {
+                        live.connection_state = ConnectionState::Disconnected;
+                        live.last_error = None;
+                    }
+                }
+                self.emit_status().await;
             }
         } else {
-            if was_active {
-                let mut live = self.live.write().await;
-                if live.connection_state == ConnectionState::Error {
-                    live.connection_state = ConnectionState::Disconnected;
-                    live.last_error = None;
-                }
-            }
             self.emit_status().await;
         }
         Ok(())
@@ -1711,31 +2091,52 @@ impl Orchestrator {
         }
 
         {
-            let mut data = self.data.write().await;
-            if let Some(existing) = data.app_rules.iter_mut().find(|r| r.id == rule.id) {
+            let _persist_guard = self.persist_lock.lock().await;
+            let mut next_rules = self.data.read().await.app_rules.clone();
+            if let Some(existing) = next_rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule.clone();
             } else {
-                data.app_rules.push(rule.clone());
+                next_rules.push(rule.clone());
             }
-            self.storage.save_app_rules(&data.app_rules)?;
+
+            let storage = self.storage.clone();
+            let rules_for_disk = next_rules.clone();
+            tokio::task::spawn_blocking(move || storage.save_app_rules(&rules_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("App rules save worker failed: {e}")))??;
+
+            let mut data = self.data.write().await;
+            data.app_rules = next_rules;
+            self.update_app_rules_cache(&data.app_rules);
         }
 
-        self.schedule_background_reload(250, true);
+        self.schedule_background_reload_debounced(250, true);
         Ok(rule)
     }
 
     pub async fn delete_app_rule(self: &Arc<Self>, app_id: &str) -> AppResult<()> {
         {
+            let _persist_guard = self.persist_lock.lock().await;
+            let mut next_rules = self.data.read().await.app_rules.clone();
+            next_rules.retain(|r| r.id != app_id);
+
+            let storage = self.storage.clone();
+            let rules_for_disk = next_rules.clone();
+            tokio::task::spawn_blocking(move || storage.save_app_rules(&rules_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("App rules delete worker failed: {e}")))??;
+
             let mut data = self.data.write().await;
-            data.app_rules.retain(|r| r.id != app_id);
-            self.storage.save_app_rules(&data.app_rules)?;
+            data.app_rules = next_rules;
+            self.update_app_rules_cache(&data.app_rules);
         }
-        self.schedule_background_reload(250, true);
+        self.schedule_background_reload_debounced(250, true);
         Ok(())
     }
 
     /// Reconciles WFP / persistent Kill-Switch blocks whenever app rules are edited or deleted
-    /// while VPN is disconnected so disabled/deleted Kill-Switch apps are never left permanently blocked.
+    /// while VPN is disconnected so disabled/deleted Kill-Switch apps are never left permanently blocked
+    /// and newly enabled Kill-Switch apps immediately block direct egress.
     async fn reconcile_disconnected_kill_switch(&self) {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let is_active = matches!(
@@ -1760,13 +2161,23 @@ impl Orchestrator {
             .unwrap_or_default();
         let ks = self.kill_switch.clone();
 
-        if has_ks && was_blocked {
+        if has_ks {
             let res = tokio::task::spawn_blocking(move || {
                 ks.engage_block(&app_rules, &settings, &hooks)
             })
             .await;
-            if let Ok(Err(err)) = res {
-                warn!("Disconnected Kill-Switch reconcile warning: {err}");
+            match res {
+                Ok(Ok(())) => {
+                    self.live.write().await.kill_switch_blocked = true;
+                }
+                Ok(Err(err)) => {
+                    warn!("Disconnected Kill-Switch reconcile warning: {err}");
+                    self.live.write().await.kill_switch_blocked = false;
+                }
+                Err(err) => {
+                    warn!("Disconnected Kill-Switch worker error: {err}");
+                    self.live.write().await.kill_switch_blocked = false;
+                }
             }
         } else if has_persistent {
             let res = tokio::task::spawn_blocking(move || {
@@ -1777,8 +2188,14 @@ impl Orchestrator {
                 Ok(Ok(())) => {
                     self.live.write().await.kill_switch_blocked = true;
                 }
-                Ok(Err(err)) => warn!("Disconnected persistent Kill-Switch sync warning: {err}"),
-                Err(err) => warn!("Disconnected persistent Kill-Switch worker error: {err}"),
+                Ok(Err(err)) => {
+                    warn!("Disconnected persistent Kill-Switch sync warning: {err}");
+                    self.live.write().await.kill_switch_blocked = false;
+                }
+                Err(err) => {
+                    warn!("Disconnected persistent Kill-Switch worker error: {err}");
+                    self.live.write().await.kill_switch_blocked = false;
+                }
             }
         } else {
             // Even if `was_blocked` is false (e.g. after an app restart with previously saved
@@ -1832,6 +2249,32 @@ impl Orchestrator {
             normalize_target_for_path(trimmed, None)
         };
 
+        let target_key = normalize_app_target_key(&target);
+        let existing_match = {
+            let data = self.data.read().await;
+            data.app_rules
+                .iter()
+                .find(|r| normalize_app_target_key(&r.target) == target_key)
+                .cloned()
+        };
+        if let Some(mut existing) = existing_match {
+            if existing.enabled && existing.pinned && (is_folder || existing.icon_data_url.is_some())
+            {
+                return Ok(existing);
+            }
+            existing.enabled = true;
+            existing.pinned = true;
+            if existing.icon_data_url.is_none() && !is_folder {
+                let owned = trimmed.to_string();
+                existing.icon_data_url =
+                    tokio::task::spawn_blocking(move || extract_icon_data_url(&owned))
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            return self.save_app_rule(existing).await;
+        }
+
         let icon_data_url = if !is_folder {
             let owned = trimmed.to_string();
             tokio::task::spawn_blocking(move || extract_icon_data_url(&owned))
@@ -1878,6 +2321,26 @@ impl Orchestrator {
             ));
         }
         match rule.match_type {
+            RuleMatchType::Domain | RuleMatchType::DomainSuffix | RuleMatchType::DomainKeyword => {
+                if trimmed.contains("://")
+                    || trimmed.contains('/')
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    return Err(AppError::Validation(
+                        "Укажите домен без протокола (http/https), пробелов и пути ('/')"
+                            .to_string(),
+                    ));
+                }
+                if matches!(
+                    rule.match_type,
+                    RuleMatchType::Domain | RuleMatchType::DomainSuffix
+                ) && normalize_domain_suffix(trimmed).is_empty()
+                {
+                    return Err(AppError::Validation(
+                        "Домен или суффикс домена не может быть пустым".to_string(),
+                    ));
+                }
+            }
             RuleMatchType::IpCidr => {
                 if validate_and_normalize_ipv4_cidr(trimmed).is_none() {
                     return Err(AppError::Validation(format!(
@@ -1892,7 +2355,6 @@ impl Orchestrator {
                     )));
                 }
             }
-            _ => {}
         }
         rule.value = trimmed.to_string();
         if rule.id.trim().is_empty() {
@@ -1900,26 +2362,44 @@ impl Orchestrator {
         }
 
         {
-            let mut data = self.data.write().await;
-            if let Some(existing) = data.network_rules.iter_mut().find(|r| r.id == rule.id) {
+            let _persist_guard = self.persist_lock.lock().await;
+            let mut next_rules = self.data.read().await.network_rules.clone();
+            if let Some(existing) = next_rules.iter_mut().find(|r| r.id == rule.id) {
                 *existing = rule.clone();
             } else {
-                data.network_rules.push(rule.clone());
+                next_rules.push(rule.clone());
             }
-            self.storage.save_network_rules(&data.network_rules)?;
+
+            let storage = self.storage.clone();
+            let rules_for_disk = next_rules.clone();
+            tokio::task::spawn_blocking(move || storage.save_network_rules(&rules_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("Network rules save worker failed: {e}")))??;
+
+            self.data.write().await.network_rules = next_rules;
         }
 
-        self.schedule_background_reload(120, false);
+        self.schedule_background_reload_debounced(120, false);
         Ok(rule)
     }
 
     pub async fn delete_network_rule(self: &Arc<Self>, rule_id: &str) -> AppResult<()> {
         {
-            let mut data = self.data.write().await;
-            data.network_rules.retain(|r| r.id != rule_id);
-            self.storage.save_network_rules(&data.network_rules)?;
+            let _persist_guard = self.persist_lock.lock().await;
+            let mut next_rules = self.data.read().await.network_rules.clone();
+            next_rules.retain(|r| r.id != rule_id);
+
+            let storage = self.storage.clone();
+            let rules_for_disk = next_rules.clone();
+            tokio::task::spawn_blocking(move || storage.save_network_rules(&rules_for_disk))
+                .await
+                .map_err(|e| {
+                    AppError::Storage(format!("Network rules delete worker failed: {e}"))
+                })??;
+
+            self.data.write().await.network_rules = next_rules;
         }
-        self.schedule_background_reload(120, false);
+        self.schedule_background_reload_debounced(120, false);
         Ok(())
     }
 
@@ -2002,21 +2482,30 @@ impl Orchestrator {
         }
 
         let routing_changed = {
+            let _persist_guard = self.persist_lock.lock().await;
+            let routing_changed = {
+                let data = self.data.read().await;
+                // Always preserve backend-authoritative `active_profile_id` so stale frontend state
+                // (e.g. after tray switch, import, or delete) can never wipe or revert the active server.
+                settings.active_profile_id = data.settings.active_profile_id.clone();
+
+                data.settings.ru_direct != settings.ru_direct
+                    || data.settings.ipv6_policy != settings.ipv6_policy
+                    || data.settings.block_quic != settings.block_quic
+                    || data.settings.standard_port != settings.standard_port
+                    || data.settings.strict_port != settings.strict_port
+                    || data.settings.log_level != settings.log_level
+                    || data.settings.mihomo_path != settings.mihomo_path
+                    || data.settings.proxifyre_dir != settings.proxifyre_dir
+            };
+
+            let storage = self.storage.clone();
+            let settings_for_disk = settings.clone();
+            tokio::task::spawn_blocking(move || storage.save_settings(&settings_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("Settings save worker failed: {e}")))??;
+
             let mut data = self.data.write().await;
-            // Always preserve backend-authoritative `active_profile_id` so stale frontend state
-            // (e.g. after tray switch, import, or delete) can never wipe or revert the active server.
-            settings.active_profile_id = data.settings.active_profile_id.clone();
-
-            let routing_changed = data.settings.ru_direct != settings.ru_direct
-                || data.settings.ipv6_policy != settings.ipv6_policy
-                || data.settings.block_quic != settings.block_quic
-                || data.settings.standard_port != settings.standard_port
-                || data.settings.strict_port != settings.strict_port
-                || data.settings.log_level != settings.log_level
-                || data.settings.mihomo_path != settings.mihomo_path
-                || data.settings.proxifyre_dir != settings.proxifyre_dir;
-
-            self.storage.save_settings(&settings)?;
             data.settings = settings.clone();
             self.minimize_to_tray_cache
                 .store(settings.minimize_to_tray, Ordering::Relaxed);
@@ -2047,7 +2536,7 @@ impl Orchestrator {
                 ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
             );
             if is_active {
-                self.schedule_background_reload(120, false);
+                self.schedule_background_reload_debounced(120, false);
             } else {
                 {
                     let mut live = self.live.write().await;
@@ -2070,7 +2559,11 @@ impl Orchestrator {
     pub async fn list_connections(&self) -> AppResult<Vec<EnrichedConnection>> {
         let client = self.live.read().await.mihomo_client.clone();
         if let Some(c) = client {
-            let rules = self.data.read().await.app_rules.clone();
+            let rules = self
+                .app_rules_light_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             c.list_connections(&rules).await
         } else {
             Ok(Vec::new())
@@ -2149,6 +2642,22 @@ impl Orchestrator {
     }
 
     pub async fn run_udp_diagnostics(&self) -> AppResult<UdpDiagnosticsReport> {
+        let is_active = {
+            let mut live = self.live.write().await;
+            matches!(
+                live.connection_state,
+                ConnectionState::Connected | ConnectionState::Degraded
+            ) && live
+                .mihomo_process
+                .as_mut()
+                .map(|p| p.is_running())
+                .unwrap_or(false)
+        };
+        if !is_active {
+            return Err(AppError::Validation(
+                "Для диагностики UDP необходимо активное VPN-подключение.".to_string(),
+            ));
+        }
         let port = self.data.read().await.settings.standard_port;
         run_udp_diagnostics(port, None).await
     }
@@ -2208,21 +2717,56 @@ impl Orchestrator {
     pub async fn check_component_updates(
         &self,
     ) -> crate::infra::updater::ComponentsCheckReport {
-        let (mihomo_ver, proxy_port) = {
+        // Read `live` first and DROP it before acquiring `data` so AB-BA deadlocks are impossible.
+        let (mut mihomo_ver, connected) = {
             let live = self.live.read().await;
             let connected = matches!(
                 live.connection_state,
                 ConnectionState::Connected | ConnectionState::Degraded
             );
-            let port = if connected {
-                Some(self.data.read().await.settings.standard_port)
-            } else {
-                None
-            };
-            (live.mihomo_version.clone(), port)
+            (live.mihomo_version.clone(), connected)
         };
-        let svc_status = self.get_service_status().await;
-        let proxifyre_ver = svc_status.proxifyre_version.clone();
+        let settings = self.data.read().await.settings.clone();
+        let proxy_port = if connected {
+            Some(settings.standard_port)
+        } else {
+            None
+        };
+
+        if mihomo_ver.is_none() {
+            let settings_for_probe = settings.clone();
+            let storage_for_probe = self.storage.clone();
+            if let Some((ver, meets_min)) = tokio::task::spawn_blocking(move || {
+                resolve_mihomo_binary(&settings_for_probe, &storage_for_probe)
+                    .ok()
+                    .and_then(|bin| probe_version(&bin).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                let mut live = self.live.write().await;
+                if live.mihomo_version.is_none() {
+                    live.mihomo_version = Some(ver.clone());
+                    live.mihomo_meets_min_version = meets_min;
+                }
+                mihomo_ver = live.mihomo_version.clone();
+            }
+        }
+
+        let proxifyre_exe =
+            crate::infra::interceptor::proxifyre::resolve_proxifyre_exe_path(&settings);
+        let svc_client = self.service_client.clone();
+        let (svc_status, proxifyre_ver) = tokio::task::spawn_blocking(move || {
+            let status = svc_client.query_status(proxifyre_exe.to_str());
+            let ver = status
+                .proxifyre_version
+                .clone()
+                .or_else(|| read_pe_file_version(&proxifyre_exe));
+            (status, ver)
+        })
+        .await
+        .unwrap_or_else(|_| (ServiceStatus::default(), None));
         let ready_for_msi = svc_status.proxifyre_installed && svc_status.ndisrd_running;
 
         crate::infra::updater::check_component_updates(
@@ -2242,6 +2786,7 @@ impl Orchestrator {
     where
         F: Fn(crate::infra::updater::ComponentProgressEvent) + Send + Sync + 'static,
     {
+        let _update_guard = self.update_lock.lock().await;
         self.storage.ensure_writable()?;
         self.storage.ensure_layout()?;
 
@@ -2266,8 +2811,11 @@ impl Orchestrator {
         });
 
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        self.abort_watchdog().await;
+
+        let conn_state = self.live.read().await.connection_state;
         let was_connected = matches!(
-            self.live.read().await.connection_state,
+            conn_state,
             ConnectionState::Connected | ConnectionState::Degraded
         );
 
@@ -2275,9 +2823,12 @@ impl Orchestrator {
             let data = self.data.read().await;
             (data.settings.clone(), data.app_rules.clone())
         };
+        let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
+        let has_apps = app_rules.iter().any(|r| r.enabled);
 
         // Preserve Kill-Switch fail-closed posture while briefly stopping mihomo for binary swap.
-        if was_connected && KillSwitchManager::has_kill_switch_rules(&app_rules) {
+        // If engaging Kill-Switch fails, abort BEFORE stopping `mihomo.exe`!
+        if has_ks {
             let modules_hooks = Arc::clone(&self.modules);
             let hooks = tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
                 .await
@@ -2285,8 +2836,21 @@ impl Orchestrator {
             let ks = self.kill_switch.clone();
             let rules_c = app_rules.clone();
             let settings_c = settings.clone();
-            let _ = tokio::task::spawn_blocking(move || ks.engage_block(&rules_c, &settings_c, &hooks))
-                .await;
+            let ks_res =
+                tokio::task::spawn_blocking(move || ks.engage_block(&rules_c, &settings_c, &hooks))
+                    .await
+                    .map_err(|e| AppError::Firewall(format!("Kill-Switch worker failed: {e}")))
+                    .and_then(|r| r);
+            if let Err(err) = ks_res {
+                let _ = std::fs::remove_file(&staged_exe);
+                if was_connected {
+                    let wd = self
+                        .spawn_watchdog(has_apps && conn_state == ConnectionState::Degraded);
+                    self.live.write().await.watchdog = Some(wd);
+                }
+                return Err(err);
+            }
+            self.live.write().await.kill_switch_blocked = true;
         }
 
         if was_connected {
@@ -2313,10 +2877,21 @@ impl Orchestrator {
 
         // Reset custom mihomo_path so Lark uses the freshly updated bundled bin/mihomo.exe.
         {
-            let mut data = self.data.write().await;
-            if data.settings.mihomo_path.is_some() {
-                data.settings.mihomo_path = None;
-                let _ = self.storage.save_settings(&data.settings);
+            let _persist_guard = self.persist_lock.lock().await;
+            let updated_settings = {
+                let data = self.data.read().await;
+                if data.settings.mihomo_path.is_some() {
+                    let mut s = data.settings.clone();
+                    s.mihomo_path = None;
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = updated_settings {
+                let storage = self.storage.clone();
+                let _ = tokio::task::spawn_blocking(move || storage.save_settings(&s)).await;
+                self.data.write().await.settings.mihomo_path = None;
             }
         }
         {
@@ -2360,6 +2935,7 @@ impl Orchestrator {
     where
         F: Fn(crate::infra::updater::ComponentProgressEvent) + Send + Sync + 'static,
     {
+        let _update_guard = self.update_lock.lock().await;
         let downloads_dir = if self.storage.check_writable().0 {
             self.storage.runtime_dir().join("downloads")
         } else {
@@ -2380,6 +2956,9 @@ impl Orchestrator {
             .await?;
 
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        // Pause watchdog immediately after acquiring lifecycle_lock so it cannot falsely flag Degraded mid-upgrade.
+        self.abort_watchdog().await;
+
         let was_connected = matches!(
             self.live.read().await.connection_state,
             ConnectionState::Connected | ConnectionState::Degraded
@@ -2389,11 +2968,6 @@ impl Orchestrator {
             (data.settings.clone(), data.app_rules.clone())
         };
         let has_apps = app_rules.iter().any(|r| r.enabled);
-
-        // Pause watchdog BEFORE stopping ProxiFyre so it cannot falsely flag Degraded mid-upgrade.
-        if let Some(watchdog) = self.live.write().await.watchdog.take() {
-            watchdog.abort();
-        }
 
         // Preserve Kill-Switch fail-closed posture BEFORE stopping ProxiFyreService so KS apps
         // have zero leak window while the elevated installer runs.
@@ -2443,7 +3017,7 @@ impl Orchestrator {
                 let _ = self.connect_locked().await;
             } else {
                 if was_connected {
-                    let wd = self.spawn_watchdog();
+                    let wd = self.spawn_watchdog(false);
                     self.live.write().await.watchdog = Some(wd);
                 }
                 self.emit_status().await;
@@ -2467,7 +3041,7 @@ impl Orchestrator {
             self.connect_locked().await?;
         } else {
             if was_connected {
-                let wd = self.spawn_watchdog();
+                let wd = self.spawn_watchdog(false);
                 self.live.write().await.watchdog = Some(wd);
             }
             self.emit_status().await;
@@ -2495,6 +3069,7 @@ impl Orchestrator {
     where
         F: Fn(crate::infra::updater::ComponentProgressEvent) + Send + Sync + 'static,
     {
+        let _update_guard = self.update_lock.lock().await;
         self.storage.ensure_writable()?;
         self.storage.ensure_layout()?;
 
@@ -2542,7 +3117,18 @@ impl Orchestrator {
 
     // ---- Internal lifecycle helpers ----
 
+    async fn abort_watchdog(&self) {
+        let watchdog = self.live.write().await.watchdog.take();
+        if let Some(handle) = watchdog {
+            handle.abort();
+        }
+    }
+
     async fn record_connect_error(&self, err: &AppError) {
+        self.record_connect_error_with_ks(err, true).await;
+    }
+
+    async fn record_connect_error_with_ks(&self, err: &AppError, try_engage_ks: bool) {
         // Ensure no half-started mihomo or ProxiFyreService remains running pointing at a dead port
         // (which would blackhole intercepted apps while UI reports Error/Disconnected).
         self.stop_streams_and_process().await;
@@ -2553,7 +3139,7 @@ impl Orchestrator {
         };
         let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
         let mut ks_blocked = self.live.read().await.kill_switch_blocked;
-        if has_ks && !ks_blocked {
+        if try_engage_ks && has_ks && !ks_blocked {
             let modules_hooks = Arc::clone(&self.modules);
             let hooks = tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
                 .await
@@ -2623,15 +3209,20 @@ impl Orchestrator {
         }
     }
 
-    fn spawn_watchdog(self: &Arc<Self>) -> JoinHandle<()> {
+    fn spawn_watchdog(self: &Arc<Self>, initially_degraded: bool) -> JoinHandle<()> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
             interval.tick().await;
-            let mut reported_interceptor_degraded = false;
+            let mut reported_interceptor_degraded = initially_degraded;
 
             loop {
                 interval.tick().await;
+
+                // Never race concurrently with `connect_locked`, `disconnect`, or `switch_profile`.
+                let Ok(_lifecycle_guard) = this.lifecycle_lock.try_lock() else {
+                    continue;
+                };
 
                 let (mihomo_alive, was_connected) = {
                     let mut live = this.live.write().await;
@@ -2774,12 +3365,175 @@ impl Orchestrator {
                         }
                         this.emit_status().await;
                     }
-                } else {
+                } else if reported_interceptor_degraded {
+                    let need_ks_release = has_ks || this.live.read().await.kill_switch_blocked;
+                    if need_ks_release {
+                        let ks = this.kill_switch.clone();
+                        let modules_hooks = Arc::clone(&this.modules);
+                        let hooks =
+                            tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
+                                .await
+                                .unwrap_or_default();
+                        let rules_clone = app_rules.clone();
+                        let settings_clone = settings.clone();
+                        let release_res = tokio::task::spawn_blocking(move || {
+                            ks.release_while_connected(&rules_clone, &settings_clone, &hooks)
+                        })
+                        .await
+                        .map_err(|e| {
+                            AppError::Firewall(format!("Kill-Switch release worker failed: {e}"))
+                        })
+                        .and_then(|r| r);
+
+                        if let Err(err) = release_res {
+                            warn!(
+                                "Watchdog could not release dynamic Kill-Switch after interceptor recovery: {err}"
+                            );
+                            continue;
+                        }
+                    }
+
+                    info!("Watchdog detected ProxiFyre interceptor recovery; restoring Connected state");
+                    {
+                        let mut live = this.live.write().await;
+                        live.kill_switch_blocked = false;
+                        live.interceptor_state.active = true;
+                        live.interceptor_state.driver_running = true;
+                        live.interceptor_state
+                            .warnings
+                            .retain(|w| w.code != "INTERCEPTOR_DEGRADED");
+                        live.connection_state = ConnectionState::Connected;
+                        live.last_error = None;
+                    }
                     reported_interceptor_degraded = false;
+                    this.emit_status().await;
                 }
             }
         })
     }
+}
+
+fn strip_app_rule_icons(rules: &[AppRule]) -> Arc<Vec<AppRule>> {
+    Arc::new(
+        rules
+            .iter()
+            .map(|r| {
+                let mut light = r.clone();
+                light.icon_data_url = None;
+                light
+            })
+            .collect(),
+    )
+}
+
+fn normalize_app_target_key(target: &AppTarget) -> String {
+    let normalize_win_path = |s: &str| {
+        s.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    match target {
+        AppTarget::ExactPath { path } => format!("exact:{}", normalize_win_path(path)),
+        AppTarget::PathPrefix { prefix } => format!("prefix:{}", normalize_win_path(prefix)),
+        other => serde_json::to_string(other)
+            .unwrap_or_else(|_| format!("{other:?}"))
+            .to_lowercase(),
+    }
+}
+
+fn validate_profile_id(id: &str) -> AppResult<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed != id
+        || matches!(trimmed, "." | "..")
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(AppError::Validation(format!(
+            "Некорректный идентификатор профиля: '{id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn backup_corrupt_config_file(base_dir: &Path, candidate_names: &[&str]) -> Option<PathBuf> {
+    let search_dirs = [
+        base_dir.join("config"),
+        base_dir.join("data"),
+        base_dir.join("data").join("config"),
+        base_dir.to_path_buf(),
+    ];
+    for dir in &search_dirs {
+        for name in candidate_names {
+            let src = dir.join(name);
+            if src.is_file() {
+                let bak = dir.join(format!("{name}.corrupt.bak"));
+                if let Err(err) = std::fs::copy(&src, &bak) {
+                    warn!(
+                        "Could not copy corrupt config '{}' to '{}': {err}",
+                        src.display(),
+                        bak.display()
+                    );
+                    return None;
+                }
+                return Some(bak);
+            }
+        }
+    }
+    None
+}
+
+fn format_corrupt_backup_detail(
+    default_name: &str,
+    err: &AppError,
+    backup_path: Option<&Path>,
+) -> String {
+    match backup_path.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some(bak_name) => format!("{default_name} повреждён ({err}) — копия сохранена в {bak_name}"),
+        None => format!("{default_name} повреждён ({err})"),
+    }
+}
+
+fn non_empty_file_exists(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn detect_geodb_in_dirs(dirs: &[PathBuf]) -> GeoDbStatus {
+    let any_has = |name: &str| dirs.iter().any(|d| non_empty_file_exists(&d.join(name)));
+    GeoDbStatus {
+        has_geosite: any_has("geosite.dat"),
+        has_mmdb: any_has("geoip.metadb") || any_has("Country.mmdb"),
+        has_geoip_dat: any_has("geoip.dat"),
+    }
+}
+
+fn detect_runtime_or_bin_geodb_status(
+    storage: &PortableStorage,
+    mihomo_bin: Option<&Path>,
+) -> GeoDbStatus {
+    let mut dirs = vec![storage.runtime_dir(), storage.bin_dir()];
+    if let Some(parent) = mihomo_bin.and_then(Path::parent) {
+        let p = parent.to_path_buf();
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    detect_geodb_in_dirs(&dirs)
+}
+
+fn detect_available_geodb_status(
+    storage: &PortableStorage,
+    custom_mihomo_path: Option<&str>,
+) -> GeoDbStatus {
+    let custom_bin = custom_mihomo_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    detect_runtime_or_bin_geodb_status(storage, custom_bin.as_deref())
 }
 
 fn build_mihomo_startup_error(
@@ -2921,5 +3675,94 @@ fn slugify_id(name: &str) -> String {
     } else {
         let suffix = &Uuid::new_v4().simple().to_string()[..4];
         format!("{trimmed}-{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_safe_profile_ids() {
+        assert!(validate_profile_id("11111111-2222-3333-4444-555555555555").is_ok());
+        assert!(validate_profile_id("node_1.prod").is_ok());
+        assert!(validate_profile_id("").is_err());
+        assert!(validate_profile_id("..").is_err());
+        assert!(validate_profile_id("../escape").is_err());
+        assert!(validate_profile_id("a..b").is_err());
+        assert!(validate_profile_id("id with space").is_err());
+    }
+
+    #[test]
+    fn normalizes_app_targets_case_insensitively_and_strips_icons() {
+        let t1 = AppTarget::ExactPath {
+            path: r"C:\Program Files\App\App.EXE".to_string(),
+        };
+        let t2 = AppTarget::ExactPath {
+            path: "c:/program files/app/app.exe".to_string(),
+        };
+        assert_eq!(normalize_app_target_key(&t1), normalize_app_target_key(&t2));
+
+        let p1 = AppTarget::PathPrefix {
+            prefix: r"C:\Games\MyGame\".to_string(),
+        };
+        let p2 = AppTarget::PathPrefix {
+            prefix: "c:/games/mygame".to_string(),
+        };
+        assert_eq!(normalize_app_target_key(&p1), normalize_app_target_key(&p2));
+
+        let rules = vec![AppRule {
+            id: "app-1".to_string(),
+            display_name: "App".to_string(),
+            target: t1,
+            enabled: true,
+            kill_switch: false,
+            kill_switch_persistent: false,
+            tcp_only: false,
+            pinned: true,
+            icon_data_url: Some("data:image/png;base64,AAAA".to_string()),
+        }];
+        let light = strip_app_rule_icons(&rules);
+        assert!(light[0].icon_data_url.is_none());
+        assert_eq!(light[0].id, "app-1");
+    }
+
+    #[test]
+    fn backs_up_corrupt_config_and_detects_geodb_files() {
+        let dir = std::env::temp_dir().join(format!("lark-orch-unit-{}", Uuid::new_v4()));
+        let cfg_dir = dir.join("config");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let corrupt_settings = cfg_dir.join("settings.json");
+        std::fs::write(&corrupt_settings, "{corrupt json").unwrap();
+        let bak = backup_corrupt_config_file(&dir, &["settings.json"]).unwrap();
+        assert_eq!(bak.file_name().and_then(|s| s.to_str()), Some("settings.json.corrupt.bak"));
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{corrupt json");
+
+        let empty_geo = detect_geodb_in_dirs(std::slice::from_ref(&bin_dir));
+        assert_eq!(
+            empty_geo,
+            GeoDbStatus {
+                has_geosite: false,
+                has_mmdb: false,
+                has_geoip_dat: false,
+            }
+        );
+
+        std::fs::write(bin_dir.join("geosite.dat"), b"geosite").unwrap();
+        std::fs::write(bin_dir.join("geoip.dat"), b"geoip").unwrap();
+        let dat_geo = detect_geodb_in_dirs(std::slice::from_ref(&bin_dir));
+        assert_eq!(
+            dat_geo,
+            GeoDbStatus {
+                has_geosite: true,
+                has_mmdb: false,
+                has_geoip_dat: true,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

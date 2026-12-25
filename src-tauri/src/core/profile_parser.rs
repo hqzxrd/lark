@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -14,6 +14,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::models::{Profile, StringOrInt};
 
 const MAX_DECOMPRESSED_VPN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BASE64_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 
 const SUPPORTED_URI_SCHEMES: &[&str] = &[
     "vless://",
@@ -321,7 +322,8 @@ fn split_short_id_key_prefix(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Pre-quote unquoted `short-id:` scalars inside flow-style YAML mappings such as
-/// `- {name: N, type: vless, reality-opts: {public-key: ..., short-id: 01234567}}`.
+/// `- {name: N, type: vless, reality-opts: {public-key: ..., short-id: 01234567}}`,
+/// while ignoring matches inside single/double-quoted strings or `#` comments.
 fn prequote_flow_short_id_in_line(line: &str) -> Option<String> {
     if !line.contains("short-id:") {
         return None;
@@ -331,14 +333,68 @@ fn prequote_flow_short_id_in_line(line: &str) -> Option<String> {
     let mut out = String::with_capacity(line.len() + 8);
     let mut i = 0usize;
     let mut changed = false;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
 
     while i < bytes.len() {
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = false;
+                out.push('\'');
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if in_double_quote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                i += 1;
+                let ch = line[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double_quote = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            let ch = line[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            in_single_quote = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_double_quote = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            out.push_str(&line[i..]);
+            break;
+        }
+
         if bytes[i..].starts_with(needle) {
-            let prev_ok = i == 0
-                || matches!(
-                    bytes[i - 1],
-                    b' ' | b'\t' | b'{' | b',' | b'['
-                );
+            let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'[');
             if prev_ok {
                 let after_key = i + needle.len();
                 let mut val_start = after_key;
@@ -350,7 +406,9 @@ fn prequote_flow_short_id_in_line(line: &str) -> Option<String> {
                 {
                     let mut val_end = val_start;
                     while val_end < bytes.len()
-                        && !matches!(bytes[val_end], b',' | b'}' | b']' | b'#')
+                        && !matches!(bytes[val_end], b',' | b'}' | b']')
+                        && !(bytes[val_end] == b'#'
+                            && matches!(bytes[val_end - 1], b' ' | b'\t'))
                     {
                         val_end += 1;
                     }
@@ -403,6 +461,17 @@ fn parse_import_inner(input: &str, allow_base64_sub: bool) -> AppResult<Vec<Prof
         return parse_uri_list(trimmed);
     }
 
+    if allow_base64_sub
+        && trimmed.len() > MAX_BASE64_SUBSCRIPTION_BYTES
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_whitespace() || is_base64_char(b))
+    {
+        return Err(AppError::ProfileParse(
+            "Base64 subscription exceeds 16 MB limit".to_string(),
+        ));
+    }
+
     match parse_yaml_profiles(trimmed) {
         Ok(profiles) if !profiles.is_empty() => return Ok(profiles),
         Ok(_) => {}
@@ -428,8 +497,23 @@ fn parse_import_inner(input: &str, allow_base64_sub: bool) -> AppResult<Vec<Prof
 }
 
 fn try_parse_base64_subscription(input: &str) -> AppResult<Option<Vec<Profile>>> {
+    if input.len() > MAX_BASE64_SUBSCRIPTION_BYTES {
+        if input
+            .bytes()
+            .all(|b| b.is_ascii_whitespace() || is_base64_char(b))
+        {
+            return Err(AppError::ProfileParse(
+                "Base64 subscription exceeds 16 MB limit".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+
     let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() < 8 || !compact.bytes().all(is_base64_char) {
+    if compact.len() < 8
+        || compact.len() > MAX_BASE64_SUBSCRIPTION_BYTES
+        || !compact.bytes().all(is_base64_char)
+    {
         return Ok(None);
     }
 
@@ -437,6 +521,11 @@ fn try_parse_base64_subscription(input: &str) -> AppResult<Option<Vec<Profile>>>
         Ok(bytes) => bytes,
         Err(_) => return Ok(None),
     };
+    if decoded.len() > MAX_BASE64_SUBSCRIPTION_BYTES {
+        return Err(AppError::ProfileParse(
+            "Decoded base64 subscription exceeds 16 MB limit".to_string(),
+        ));
+    }
 
     let decoded_str = match String::from_utf8(decoded) {
         Ok(s) => s,
@@ -466,12 +555,41 @@ fn is_base64_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
 }
 
+/// Strips inline `#` or `;` comments from a WireGuard/AmneziaWG `.conf` line while preserving
+/// any characters inside `<...>` AmneziaWG CPS tags or quoted values.
+fn strip_wg_inline_comment(line: &str) -> &str {
+    let mut angle_depth = 0usize;
+    let mut active_quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = active_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                active_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' if angle_depth == 0 => active_quote = Some(ch),
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            '#' | ';' if angle_depth == 0 => return line[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    line
+}
+
 fn looks_like_wireguard_conf(text: &str) -> bool {
     let mut has_interface = false;
     let mut has_peer_or_key = false;
 
-    for line in text.lines() {
-        let t = line.trim();
+    for raw_line in text.lines() {
+        let t = strip_wg_inline_comment(raw_line).trim();
         if t.eq_ignore_ascii_case("[interface]") {
             has_interface = true;
         } else if t.eq_ignore_ascii_case("[peer]") {
@@ -486,15 +604,25 @@ fn looks_like_wireguard_conf(text: &str) -> bool {
     has_interface && has_peer_or_key
 }
 
-fn looks_like_uri_list(text: &str) -> bool {
-    for line in text.lines() {
+fn looks_like_yaml_proxies_config(text: &str) -> bool {
+    text.lines().any(|line| {
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        return starts_with_supported_scheme(t);
+        !t.starts_with('#')
+            && t.strip_prefix("proxies:").is_some_and(|rest| {
+                let r = rest.trim_start();
+                r.is_empty() || r.starts_with('#') || r.starts_with('[')
+            })
+    })
+}
+
+fn looks_like_uri_list(text: &str) -> bool {
+    if looks_like_yaml_proxies_config(text) {
+        return false;
     }
-    false
+    text.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#') && starts_with_supported_scheme(t)
+    })
 }
 
 fn starts_with_supported_scheme(line: &str) -> bool {
@@ -557,7 +685,8 @@ fn parse_single_uri(raw: &str) -> AppResult<Vec<Profile>> {
 }
 
 fn parse_vless_uri(raw: &str) -> AppResult<Profile> {
-    let url = Url::parse(raw)
+    let sanitized = encode_unencoded_userinfo_slashes(raw);
+    let url = Url::parse(&sanitized)
         .map_err(|e| AppError::ProfileParse(format!("Invalid VLESS URI: {e}")))?;
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
@@ -660,7 +789,7 @@ fn parse_vless_uri(raw: &str) -> AppResult<Profile> {
 
     apply_vless_transport(&params, &mut extra)?;
 
-    let supports_ipv6 = query_is_truthy(&params, &["ipv6"]);
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "vless",
@@ -825,17 +954,20 @@ fn preprocess_hysteria2_port_hopping(raw: &str) -> (String, Option<String>) {
         return (raw.to_string(), None);
     };
     let after_scheme = &raw[scheme_end + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
+    let qf_end = after_scheme
+        .find(['?', '#'])
         .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let rest = &after_scheme[authority_end..];
+    let before_qf = &after_scheme[..qf_end];
 
-    let host_port = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
+    let (user_prefix, host_port_and_path) = match before_qf.rfind('@') {
+        Some(at) => (&before_qf[..=at], &before_qf[at + 1..]),
+        None => ("", before_qf),
     };
-    let user_prefix = &authority[..authority.len() - host_port.len()];
+    let host_port_end = host_port_and_path
+        .find('/')
+        .unwrap_or(host_port_and_path.len());
+    let host_port = &host_port_and_path[..host_port_end];
+    let rest = &after_scheme[user_prefix.len() + host_port_end..];
 
     // Locate port separator outside IPv6 brackets `[::1]:port`.
     let colon_pos = if let Some(bracket_end) = host_port.rfind(']') {
@@ -870,7 +1002,8 @@ fn preprocess_hysteria2_port_hopping(raw: &str) -> (String, Option<String>) {
 
 fn parse_hysteria2_uri(raw: &str) -> AppResult<Profile> {
     let (normalized_raw, authority_ports) = preprocess_hysteria2_port_hopping(raw);
-    let url = Url::parse(&normalized_raw)
+    let sanitized = encode_unencoded_userinfo_slashes(&normalized_raw);
+    let url = Url::parse(&sanitized)
         .map_err(|e| AppError::ProfileParse(format!("Invalid Hysteria2 URI: {e}")))?;
 
     let password = extract_userinfo_password(&url);
@@ -941,7 +1074,7 @@ fn parse_hysteria2_uri(raw: &str) -> AppResult<Profile> {
         }
     }
 
-    let supports_ipv6 = query_is_truthy(&params, &["ipv6"]);
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "hysteria2",
@@ -976,7 +1109,8 @@ fn format_hy2_bandwidth(raw: &str) -> Option<String> {
 }
 
 fn parse_trojan_uri(raw: &str) -> AppResult<Profile> {
-    let url = Url::parse(raw)
+    let sanitized = encode_unencoded_userinfo_slashes(raw);
+    let url = Url::parse(&sanitized)
         .map_err(|e| AppError::ProfileParse(format!("Invalid Trojan URI: {e}")))?;
 
     let password = extract_userinfo_password(&url);
@@ -1055,7 +1189,7 @@ fn parse_trojan_uri(raw: &str) -> AppResult<Profile> {
         }
     }
 
-    let supports_ipv6 = query_is_truthy(&params, &["ipv6"]);
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "trojan",
@@ -1068,11 +1202,12 @@ fn parse_trojan_uri(raw: &str) -> AppResult<Profile> {
 }
 
 fn parse_tuic_uri(raw: &str) -> AppResult<Profile> {
-    let url = Url::parse(raw)
+    let sanitized = encode_unencoded_userinfo_slashes(raw);
+    let url = Url::parse(&sanitized)
         .map_err(|e| AppError::ProfileParse(format!("Invalid TUIC URI: {e}")))?;
 
     let uuid = percent_decode(url.username());
-    let password = url.password().map(percent_decode).unwrap_or_default();
+    let raw_password = url.password().map(percent_decode);
     if uuid.is_empty() {
         return Err(AppError::ProfileParse(
             "TUIC URI is missing UUID or token".to_string(),
@@ -1085,9 +1220,13 @@ fn parse_tuic_uri(raw: &str) -> AppResult<Profile> {
     let params = parse_query_params(&url);
 
     let mut extra = Map::new();
-    extra.insert("uuid".to_string(), Value::String(uuid));
-    if !password.is_empty() {
-        extra.insert("password".to_string(), Value::String(password));
+    if raw_password.is_none() && Uuid::parse_str(&uuid).is_err() {
+        extra.insert("token".to_string(), Value::String(uuid));
+    } else {
+        extra.insert("uuid".to_string(), Value::String(uuid));
+        if let Some(password) = raw_password.filter(|p| !p.is_empty()) {
+            extra.insert("password".to_string(), Value::String(password));
+        }
     }
     extra.insert(
         "udp".to_string(),
@@ -1135,7 +1274,7 @@ fn parse_tuic_uri(raw: &str) -> AppResult<Profile> {
         extra.insert("token".to_string(), Value::String(token.to_string()));
     }
 
-    let supports_ipv6 = query_is_truthy(&params, &["ipv6"]);
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "tuic",
@@ -1183,8 +1322,8 @@ fn parse_shadowsocks_uri(raw: &str) -> AppResult<Profile> {
         (cipher, password, server, port)
     } else {
         // Legacy full-base64: ss://<base64(method:password@host:port)>
-        let encoded = authority_part.trim_end_matches('/');
-        let decoded_bytes = decode_base64_flexible(encoded)?;
+        let encoded = percent_decode(authority_part.trim_end_matches('/'));
+        let decoded_bytes = decode_base64_flexible(&encoded)?;
         let decoded = String::from_utf8(decoded_bytes).map_err(|_| {
             AppError::ProfileParse("Invalid UTF-8 in legacy Shadowsocks URI".to_string())
         })?;
@@ -1200,9 +1339,14 @@ fn parse_shadowsocks_uri(raw: &str) -> AppResult<Profile> {
         (m.to_string(), p.to_string(), server, port)
     };
 
-    if cipher.is_empty() {
+    if cipher.trim().is_empty() {
         return Err(AppError::ProfileParse(
             "Shadowsocks URI is missing cipher/method".to_string(),
+        ));
+    }
+    if password.is_empty() {
+        return Err(AppError::ProfileParse(
+            "Shadowsocks URI is missing password".to_string(),
         ));
     }
 
@@ -1210,27 +1354,44 @@ fn parse_shadowsocks_uri(raw: &str) -> AppResult<Profile> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("SS {server}"));
 
+    let params = query_str.map(parse_raw_query_string).unwrap_or_default();
     let mut extra = Map::new();
     extra.insert("cipher".to_string(), Value::String(cipher));
     extra.insert("password".to_string(), Value::String(password));
-    extra.insert("udp".to_string(), Value::Bool(true));
+    extra.insert(
+        "udp".to_string(),
+        Value::Bool(!query_is_falsy(&params, &["udp"])),
+    );
 
-    if let Some(q) = query_str {
-        let params = parse_raw_query_string(q);
-        if let Some(plugin_raw) = query_get_non_empty(&params, &["plugin"]) {
-            apply_ss_plugin(plugin_raw, &mut extra);
-        }
+    if let Some(plugin_raw) = query_get_non_empty(&params, &["plugin"]) {
+        apply_ss_plugin(plugin_raw, &mut extra);
     }
 
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "ss",
         server,
         port,
-        false,
+        supports_ipv6,
         "ss-uri",
         extra,
     ))
+}
+
+fn is_ss_plugin_bool_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "tls" | "mux" | "skip-cert-verify" | "v2ray-http-upgrade"
+    )
+}
+
+fn parse_ss_plugin_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn apply_ss_plugin(plugin_raw: &str, extra: &mut Map<String, Value>) {
@@ -1258,11 +1419,22 @@ fn apply_ss_plugin(plugin_raw: &str, extra: &mut Map<String, Value>) {
             let key = match (plugin_name, k.trim()) {
                 ("obfs", "obfs") => "mode".to_string(),
                 ("obfs", "obfs-host") => "host".to_string(),
+                (_, other) if is_ss_plugin_bool_key(other) => other.to_ascii_lowercase(),
                 (_, other) => other.to_string(),
             };
-            opts.insert(key, parse_scalar_value(v.trim()));
+            let val = if is_ss_plugin_bool_key(&key) {
+                parse_ss_plugin_bool(v).map_or_else(|| parse_scalar_value(v.trim()), Value::Bool)
+            } else {
+                parse_scalar_value(v.trim())
+            };
+            opts.insert(key, val);
         } else {
-            opts.insert(trimmed.to_string(), Value::Bool(true));
+            let key = if is_ss_plugin_bool_key(trimmed) {
+                trimmed.to_ascii_lowercase()
+            } else {
+                trimmed.to_string()
+            };
+            opts.insert(key, Value::Bool(true));
         }
     }
 
@@ -1272,7 +1444,8 @@ fn apply_ss_plugin(plugin_raw: &str, extra: &mut Map<String, Value>) {
 }
 
 fn parse_socks_uri(raw: &str) -> AppResult<Profile> {
-    let url = Url::parse(raw)
+    let sanitized = encode_unencoded_userinfo_slashes(raw);
+    let url = Url::parse(&sanitized)
         .map_err(|e| AppError::ProfileParse(format!("Invalid SOCKS URI: {e}")))?;
 
     let server = extract_url_host(&url)?;
@@ -1303,7 +1476,7 @@ fn parse_socks_uri(raw: &str) -> AppResult<Profile> {
         extra.insert("skip-cert-verify".to_string(), Value::Bool(true));
     }
 
-    let supports_ipv6 = query_is_truthy(&params, &["ipv6"]);
+    let supports_ipv6 = resolve_uri_supports_ipv6(&params, &server);
     Ok(make_profile(
         name,
         "socks5",
@@ -1349,17 +1522,39 @@ fn parse_wireguard_uri(raw: &str) -> AppResult<Profile> {
         extra.insert("pre-shared-key".to_string(), Value::String(psk.to_string()));
     }
 
-    let mut supports_ipv6 = false;
+    let mut ip_v4: Option<String> = None;
+    let mut ip_v6: Option<String> = None;
     if let Some(addr_raw) = query_get_non_empty(&params, &["address", "ip"]) {
         let (v4, v6) = parse_wg_addresses(addr_raw)?;
-        if let Some(ip4) = v4 {
-            extra.insert("ip".to_string(), Value::String(ip4));
-        }
-        if let Some(ip6) = v6 {
-            extra.insert("ipv6".to_string(), Value::String(ip6));
-            supports_ipv6 = true;
+        ip_v4 = v4;
+        ip_v6 = v6;
+    }
+    if ip_v6.is_none() {
+        if let Some(v6_raw) = query_get_non_empty(&params, &["ipv6"]) {
+            if !matches!(
+                v6_raw.to_ascii_lowercase().as_str(),
+                "0" | "1" | "true" | "false" | "yes" | "no"
+            ) {
+                let (_, v6) = parse_wg_addresses(v6_raw)?;
+                ip_v6 = v6;
+            }
         }
     }
+    if ip_v4.is_none() && ip_v6.is_none() {
+        return Err(AppError::ProfileParse(
+            "WireGuard URI is missing valid client 'address'".to_string(),
+        ));
+    }
+    if let Some(ip4) = ip_v4 {
+        extra.insert("ip".to_string(), Value::String(ip4));
+    }
+    let has_v6_addr = if let Some(ip6) = ip_v6 {
+        extra.insert("ipv6".to_string(), Value::String(ip6));
+        true
+    } else {
+        false
+    };
+    let supports_ipv6 = has_v6_addr || is_ipv6_literal(&server);
 
     if let Some(mtu_raw) = query_get_non_empty(&params, &["mtu"]) {
         let mtu: u16 = mtu_raw
@@ -1368,11 +1563,19 @@ fn parse_wireguard_uri(raw: &str) -> AppResult<Profile> {
         extra.insert("mtu".to_string(), Value::Number(JsonNumber::from(mtu)));
     }
 
-    if let Some(dns_raw) = query_get_non_empty(&params, &["dns"]) {
-        let dns_list = split_csv_values(dns_raw);
-        if !dns_list.is_empty() {
-            extra.insert("dns".to_string(), Value::Array(dns_list));
-        }
+    let dns_list = query_get_non_empty(&params, &["dns"])
+        .map(parse_wg_dns_ip_literals)
+        .unwrap_or_default();
+    if !dns_list.is_empty() {
+        extra.insert("dns".to_string(), Value::Array(dns_list));
+    } else {
+        extra.insert(
+            "dns".to_string(),
+            Value::Array(vec![
+                Value::String("1.1.1.1".to_string()),
+                Value::String("1.0.0.1".to_string()),
+            ]),
+        );
     }
 
     if let Some(reserved_raw) = query_get_non_empty(&params, &["reserved"]) {
@@ -1602,6 +1805,44 @@ enum WgSection {
     Peer,
 }
 
+#[derive(Default)]
+struct WgPeerBlock {
+    public_key: Option<String>,
+    preshared_key: Option<String>,
+    endpoint: Option<(String, u16)>,
+    keepalive: Option<u16>,
+    reserved: Option<Vec<Value>>,
+    extra_fields: Map<String, Value>,
+}
+
+impl WgPeerBlock {
+    fn is_complete(&self) -> bool {
+        self.public_key.is_some() && self.endpoint.is_some()
+    }
+}
+
+fn is_ignored_wg_interface_key(key_lower: &str) -> bool {
+    let normalized = key_lower.replace(['-', '_'], "");
+    matches!(
+        normalized.as_str(),
+        "listenport"
+            | "table"
+            | "preup"
+            | "postup"
+            | "predown"
+            | "postdown"
+            | "saveconfig"
+            | "fwmark"
+            | "includedapplications"
+            | "excludedapplications"
+            | "name"
+            | "description"
+            | "blockuntunneledtraffic"
+            | "netshield"
+            | "moderatenat"
+    )
+}
+
 fn parse_wireguard_conf(
     text: &str,
     name_hint: Option<&str>,
@@ -1609,30 +1850,31 @@ fn parse_wireguard_conf(
 ) -> AppResult<Profile> {
     let mut section = WgSection::None;
     let mut private_key: Option<String> = None;
-    let mut public_key: Option<String> = None;
-    let mut preshared_key: Option<String> = None;
-    let mut endpoint: Option<(String, u16)> = None;
     let mut ip_v4: Option<String> = None;
     let mut ip_v6: Option<String> = None;
     let mut dns_entries: Vec<Value> = Vec::new();
     let mut mtu: Option<u16> = None;
-    let mut keepalive: Option<u16> = None;
-    let mut reserved: Option<Vec<Value>> = None;
+    let mut interface_reserved: Option<Vec<Value>> = None;
     let mut awg_opts = Map::new();
-    let mut extra_peer_fields = Map::new();
+    let mut peers: Vec<WgPeerBlock> = Vec::new();
+    let mut current_peer: Option<WgPeerBlock> = None;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let line = strip_wg_inline_comment(raw_line).trim();
+        if line.is_empty() {
             continue;
         }
 
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec_name = line[1..line.len() - 1].trim();
+        if let Some(sec_raw) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(peer) = current_peer.take() {
+                peers.push(peer);
+            }
+            let sec_name = sec_raw.trim();
             if sec_name.eq_ignore_ascii_case("interface") {
                 section = WgSection::Interface;
             } else if sec_name.eq_ignore_ascii_case("peer") {
                 section = WgSection::Peer;
+                current_peer = Some(WgPeerBlock::default());
             } else {
                 section = WgSection::None;
             }
@@ -1662,7 +1904,7 @@ fn parse_wireguard_conf(
                     }
                 }
                 "dns" => {
-                    dns_entries.extend(split_csv_values(val));
+                    dns_entries.extend(parse_wg_dns_ip_literals(val));
                 }
                 "mtu" => {
                     let parsed: u16 = val.parse().map_err(|_| {
@@ -1671,45 +1913,61 @@ fn parse_wireguard_conf(
                     mtu = Some(parsed);
                 }
                 "reserved" => {
-                    reserved = parse_wg_reserved(val);
+                    interface_reserved = parse_wg_reserved(val);
                 }
-                "listenport" | "table" | "preup" | "postup" | "predown" | "postdown"
-                | "saveconfig" | "fwmark" => {}
+                _ if is_ignored_wg_interface_key(&key_lower) => {}
                 _ => {
                     insert_awg_option(&mut awg_opts, key, val);
                 }
             },
-            WgSection::Peer => match key_lower.as_str() {
-                "publickey" => public_key = Some(val.to_string()),
-                "presharedkey" => preshared_key = Some(val.to_string()),
-                "endpoint" => endpoint = Some(parse_host_port(val)?),
-                "persistentkeepalive" => {
-                    let parsed: u16 = val.parse().map_err(|_| {
-                        AppError::ProfileParse(format!(
-                            "Invalid PersistentKeepalive value '{val}'"
-                        ))
-                    })?;
-                    keepalive = Some(parsed);
+            WgSection::Peer => {
+                let peer = current_peer.get_or_insert_with(WgPeerBlock::default);
+                match key_lower.as_str() {
+                    "publickey" => peer.public_key = Some(val.to_string()),
+                    "presharedkey" => peer.preshared_key = Some(val.to_string()),
+                    "endpoint" => peer.endpoint = Some(parse_host_port(val)?),
+                    "persistentkeepalive" => {
+                        let parsed: u16 = val.parse().map_err(|_| {
+                            AppError::ProfileParse(format!(
+                                "Invalid PersistentKeepalive value '{val}'"
+                            ))
+                        })?;
+                        peer.keepalive = Some(parsed);
+                    }
+                    "allowedips" => {}
+                    "reserved" => {
+                        peer.reserved = parse_wg_reserved(val);
+                    }
+                    _ => {
+                        peer.extra_fields
+                            .insert(to_kebab_case(key), parse_scalar_value(val));
+                    }
                 }
-                "allowedips" => {}
-                "reserved" => {
-                    reserved = parse_wg_reserved(val);
-                }
-                _ => {
-                    extra_peer_fields.insert(to_kebab_case(key), parse_scalar_value(val));
-                }
-            },
+            }
             WgSection::None => {}
         }
+    }
+    if let Some(peer) = current_peer.take() {
+        peers.push(peer);
     }
 
     let private_key = private_key.ok_or_else(|| {
         AppError::ProfileParse("WireGuard .conf is missing [Interface] PrivateKey".to_string())
     })?;
-    let public_key = public_key.ok_or_else(|| {
+    if ip_v4.is_none() && ip_v6.is_none() {
+        return Err(AppError::ProfileParse(
+            "WireGuard .conf is missing valid [Interface] Address".to_string(),
+        ));
+    }
+
+    let chosen_peer = match peers.iter().position(WgPeerBlock::is_complete) {
+        Some(idx) => peers.swap_remove(idx),
+        None => peers.into_iter().next().unwrap_or_default(),
+    };
+    let public_key = chosen_peer.public_key.ok_or_else(|| {
         AppError::ProfileParse("WireGuard .conf is missing [Peer] PublicKey".to_string())
     })?;
-    let (server, port) = endpoint.ok_or_else(|| {
+    let (server, port) = chosen_peer.endpoint.ok_or_else(|| {
         AppError::ProfileParse("WireGuard .conf is missing [Peer] Endpoint".to_string())
     })?;
 
@@ -1719,36 +1977,45 @@ fn parse_wireguard_conf(
     extra.insert("udp".to_string(), Value::Bool(true));
     extra.insert("remote-dns-resolve".to_string(), Value::Bool(true));
 
-    if let Some(psk) = preshared_key {
+    if let Some(psk) = chosen_peer.preshared_key {
         extra.insert("pre-shared-key".to_string(), Value::String(psk));
     }
     if let Some(ip4) = ip_v4 {
         extra.insert("ip".to_string(), Value::String(ip4));
     }
 
-    let supports_ipv6 = if let Some(ip6) = ip_v6 {
+    let has_v6_addr = if let Some(ip6) = ip_v6 {
         extra.insert("ipv6".to_string(), Value::String(ip6));
         true
     } else {
         false
     };
+    let supports_ipv6 = has_v6_addr || is_ipv6_literal(&server);
 
     if !dns_entries.is_empty() {
         extra.insert("dns".to_string(), Value::Array(dns_entries));
+    } else {
+        extra.insert(
+            "dns".to_string(),
+            Value::Array(vec![
+                Value::String("1.1.1.1".to_string()),
+                Value::String("1.0.0.1".to_string()),
+            ]),
+        );
     }
     if let Some(m) = mtu {
         extra.insert("mtu".to_string(), Value::Number(JsonNumber::from(m)));
     }
-    if let Some(ka) = keepalive {
+    if let Some(ka) = chosen_peer.keepalive {
         extra.insert(
             "persistent-keepalive".to_string(),
             Value::Number(JsonNumber::from(ka)),
         );
     }
-    if let Some(res) = reserved {
+    if let Some(res) = chosen_peer.reserved.or(interface_reserved) {
         extra.insert("reserved".to_string(), Value::Array(res));
     }
-    for (k, v) in extra_peer_fields {
+    for (k, v) in chosen_peer.extra_fields {
         extra.entry(k).or_insert(v);
     }
 
@@ -1876,6 +2143,18 @@ fn parse_wg_addresses(raw: &str) -> AppResult<(Option<String>, Option<String>)> 
     Ok((v4, v6))
 }
 
+fn parse_wg_dns_ip_literals(raw: &str) -> Vec<Value> {
+    raw.split(',')
+        .filter_map(|part| {
+            let trimmed = strip_ipv6_brackets(part.trim());
+            trimmed
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| Value::String(ip.to_string()))
+        })
+        .collect()
+}
+
 fn parse_wg_reserved(raw: &str) -> Option<Vec<Value>> {
     let nums: Vec<Value> = raw
         .split(',')
@@ -1953,6 +2232,11 @@ fn parse_yaml_proxy_mapping(map: &YamlMapping, source_format: &str) -> AppResult
             ))
         }
     };
+    if server.is_empty() || server.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AppError::ProfileParse(format!(
+            "Invalid proxy server host '{server}'"
+        )));
+    }
 
     let port = match json_map.remove("port") {
         Some(Value::Number(n)) => n
@@ -1985,7 +2269,7 @@ fn parse_yaml_proxy_mapping(map: &YamlMapping, source_format: &str) -> AppResult
     if protocol == "wireguard" {
         normalize_awg_random_trailers_field(&mut json_map);
     }
-    let supports_ipv6 = detect_supports_ipv6(&json_map);
+    let supports_ipv6 = detect_supports_ipv6(&json_map, &server);
 
     Ok(make_profile(
         name,
@@ -2024,12 +2308,14 @@ fn normalize_reality_short_id(extra: &mut Map<String, Value>) {
 /// Accepts `sha256/<base64>`, `sha256/<hex>`, `sha256:<hex>`, colon-separated hex, or raw hex.
 fn normalize_sha256_fingerprint(raw: &str) -> String {
     let trimmed = raw.trim();
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256/") {
-        &trimmed[7..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
-        &trimmed[7..]
-    } else {
-        trimmed
+    let stripped = match trimmed.get(..7) {
+        Some(prefix)
+            if prefix.eq_ignore_ascii_case("sha256/")
+                || prefix.eq_ignore_ascii_case("sha256:") =>
+        {
+            trimmed.get(7..).unwrap_or("")
+        }
+        _ => trimmed,
     }
     .trim();
 
@@ -2091,11 +2377,27 @@ fn normalize_awg_random_trailers_field(extra: &mut Map<String, Value>) {
     }
 }
 
-fn detect_supports_ipv6(extra: &Map<String, Value>) -> bool {
+fn is_ipv6_literal(server: &str) -> bool {
+    strip_ipv6_brackets(server.trim())
+        .parse::<Ipv6Addr>()
+        .is_ok()
+}
+
+fn resolve_uri_supports_ipv6(params: &[(String, String)], server: &str) -> bool {
+    if query_is_falsy(params, &["ipv6"]) {
+        false
+    } else if query_is_truthy(params, &["ipv6"]) {
+        true
+    } else {
+        is_ipv6_literal(server)
+    }
+}
+
+fn detect_supports_ipv6(extra: &Map<String, Value>, server: &str) -> bool {
     match extra.get("ipv6") {
-        Some(Value::Bool(true)) => true,
+        Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => !s.trim().is_empty(),
-        _ => false,
+        _ => is_ipv6_literal(server),
     }
 }
 
@@ -2247,12 +2549,16 @@ fn parse_host_port(raw: &str) -> AppResult<(String, u16)> {
         let port: u16 = port_str.parse().map_err(|_| {
             AppError::ProfileParse(format!("Invalid port '{port_str}' in endpoint '{trimmed}'"))
         })?;
-        if host.trim().is_empty() || port == 0 {
+        let host_clean = host.trim();
+        if host_clean.is_empty()
+            || host_clean.chars().any(|c| c.is_whitespace() || c.is_control())
+            || port == 0
+        {
             return Err(AppError::ProfileParse(format!(
                 "Invalid IPv6 endpoint '{trimmed}'"
             )));
         }
-        return Ok((host.trim().to_string(), port));
+        return Ok((host_clean.to_string(), port));
     }
 
     let (host, port_str) = trimmed.rsplit_once(':').ok_or_else(|| {
@@ -2266,13 +2572,17 @@ fn parse_host_port(raw: &str) -> AppResult<(String, u16)> {
     let port: u16 = port_str.parse().map_err(|_| {
         AppError::ProfileParse(format!("Invalid port '{port_str}' in endpoint '{trimmed}'"))
     })?;
-    if host.trim().is_empty() || port == 0 {
+    let host_clean = host.trim();
+    if host_clean.is_empty()
+        || host_clean.chars().any(|c| c.is_whitespace() || c.is_control())
+        || port == 0
+    {
         return Err(AppError::ProfileParse(format!(
             "Invalid endpoint '{trimmed}'"
         )));
     }
 
-    Ok((host.trim().to_string(), port))
+    Ok((host_clean.to_string(), port))
 }
 
 fn extract_userinfo_password(url: &Url) -> String {
@@ -2852,5 +3162,132 @@ rules:
         assert!(out.contains("short-id: \"0x12\""), "got:\n{out}");
         assert!(out.contains("short-id: \"01234567\""), "got:\n{out}");
         assert!(out.contains("short-id: \"00a1b2\""), "got:\n{out}");
+    }
+
+    #[test]
+    fn handles_utf8_fingerprint_and_mixed_subscription_headers() {
+        // Multi-byte UTF-8 where byte index 7 is mid-character must never panic.
+        let hy2 = "hy2://pass@hy2.example.org:443?pinSHA256=пароль123#UTF8-Pin";
+        let p = &parse_import_input(hy2).unwrap()[0];
+        assert_eq!(p.extra_fields["fingerprint"], json!("пароль123"));
+
+        // Subscriptions starting with STATUS= / vmess:// must still parse supported URIs.
+        let sub = [
+            "STATUS=Remaining: 50GB",
+            "vmess://eyJ2IjoiMiIsInBzIjoidm1lc3MifQ==",
+            "vless://11111111-2222-3333-4444-555555555555@[2001:db8::9]:443?security=tls#IPv6-VLESS",
+        ]
+        .join("\n");
+        let parsed = parse_import_input(&sub).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "IPv6-VLESS");
+        assert!(
+            parsed[0].supports_ipv6,
+            "IPv6 literal server must default supports_ipv6 = true"
+        );
+    }
+
+    #[test]
+    fn wireguard_conf_handles_inline_comments_gui_keys_multi_peer_and_dns_defaults() {
+        let conf = r#"
+[Interface] # primary client
+PrivateKey = cHJpdmtleQ== ; inline comment
+Address = 10.66.66.2/32 # client v4
+DNS = corp.internal, 9.9.9.9 ; filter out search domain
+Name = Work WG
+Description = Corporate Tunnel
+IncludedApplications = chrome.exe
+ExcludedApplications = steam.exe
+BlockUntunneledTraffic = true
+NetShield = 1
+ModerateNAT = true
+I1 = <b 0xc700#001><r 16> # comment after CPS tag
+
+[Peer] ; main gateway
+PublicKey = Z2F0ZXdheV9wdWJrZXk=
+PresharedKey = Z2F0ZXdheV9wc2s=
+Endpoint = 198.51.100.10:51820 # endpoint comment
+
+[Peer]
+# Partial LAN peer without Endpoint must NOT overwrite gateway PublicKey
+PublicKey = bGFuX3BlZXJfcHVia2V5
+AllowedIPs = 10.66.66.3/32
+"#;
+        let p = &parse_import_input(conf).unwrap()[0];
+        assert_eq!(p.server, "198.51.100.10");
+        assert_eq!(p.port, 51820);
+        assert_eq!(p.extra_fields["public-key"], json!("Z2F0ZXdheV9wdWJrZXk="));
+        assert_eq!(p.extra_fields["pre-shared-key"], json!("Z2F0ZXdheV9wc2s="));
+        assert_eq!(p.extra_fields["dns"], json!(["9.9.9.9"]));
+        let awg = p.extra_fields["amnezia-wg-option"].as_object().unwrap();
+        assert_eq!(awg.len(), 1, "GUI keys must not leak into amnezia-wg-option: {awg:?}");
+        assert_eq!(awg["i1"], json!("<b 0xc700#001><r 16>"));
+
+        // When no DNS IPs are specified and remote-dns-resolve is true, default to 1.1.1.1 / 1.0.0.1.
+        let no_dns_conf = "[Interface]\nPrivateKey = cHJpdg==\nAddress = 10.0.0.2/32\nDNS = search.only.local\n[Peer]\nPublicKey = cHVi\nEndpoint = 198.51.100.1:51820\n";
+        let p_nodns = &parse_import_input(no_dns_conf).unwrap()[0];
+        assert_eq!(p_nodns.extra_fields["dns"], json!(["1.1.1.1", "1.0.0.1"]));
+
+        // Missing Address must be rejected in both .conf and wireguard:// URI.
+        let no_addr_conf = "[Interface]\nPrivateKey = cHJpdg==\n[Peer]\nPublicKey = cHVi\nEndpoint = 198.51.100.1:51820\n";
+        assert!(parse_import_input(no_addr_conf).is_err());
+        assert!(parse_import_input("wireguard://cHJpdg==@198.51.100.1:51820?publickey=cHVi#NoAddr").is_err());
+    }
+
+    #[test]
+    fn handles_userinfo_slashes_tuic_v4_token_ss_quirks_and_flow_yaml_quotes() {
+        // Unencoded '/' in userinfo + Hysteria2 port hopping
+        let hy2 = "hy2://ab/cd+ef=@hy2.example.org:443,20000-30000?sni=hy2.example.org#HY2-Slash";
+        let p_hy2 = &parse_import_input(hy2).unwrap()[0];
+        assert_eq!(p_hy2.extra_fields["password"], json!("ab/cd+ef="));
+        assert_eq!(p_hy2.port, 443);
+        assert_eq!(p_hy2.extra_fields["ports"], json!("443,20000-30000"));
+
+        let trojan = "trojan://pa/ss@trojan.example.com:443#Trojan-Slash";
+        assert_eq!(
+            parse_import_input(trojan).unwrap()[0].extra_fields["password"],
+            json!("pa/ss")
+        );
+
+        let socks = "socks5://us/er:pa/ss@[2001:db8::5]:1080#Socks-Slash";
+        let p_socks = &parse_import_input(socks).unwrap()[0];
+        assert_eq!(p_socks.extra_fields["username"], json!("us/er"));
+        assert_eq!(p_socks.extra_fields["password"], json!("pa/ss"));
+        assert!(p_socks.supports_ipv6);
+
+        // TUIC v4 token (no password and non-UUID username) -> stored as "token", not "uuid"
+        let tuic_v4 = "tuic://my-tuic/v4-token@tuic.example.com:443#TUIC-v4";
+        let p_tuic = &parse_import_input(tuic_v4).unwrap()[0];
+        assert_eq!(p_tuic.extra_fields["token"], json!("my-tuic/v4-token"));
+        assert!(!p_tuic.extra_fields.contains_key("uuid"));
+
+        // Legacy SS with percent-encoded base64 padding + plugin bools + udp=0 + ipv6=1
+        let ss_legacy_b64 = STANDARD
+            .encode("aes-256-gcm:sec@198.51.100.8:8388")
+            .replace('=', "%3D");
+        let ss_uri = format!(
+            "ss://{ss_legacy_b64}?udp=0&ipv6=1&plugin=v2ray-plugin%3Btls%3D1%3Bmux%3D0%3Bskip-cert-verify%3Dtrue%3Bv2ray-http-upgrade%3Dfalse#SS-Plugin"
+        );
+        let p_ss = &parse_import_input(&ss_uri).unwrap()[0];
+        assert_eq!(p_ss.extra_fields["udp"], json!(false));
+        assert!(p_ss.supports_ipv6);
+        let plugin_opts = p_ss.extra_fields["plugin-opts"].as_object().unwrap();
+        assert_eq!(plugin_opts["tls"], json!(true));
+        assert_eq!(plugin_opts["mux"], json!(false));
+        assert_eq!(plugin_opts["skip-cert-verify"], json!(true));
+        assert_eq!(plugin_opts["v2ray-http-upgrade"], json!(false));
+
+        // Empty SS password must be rejected
+        let empty_pw = STANDARD.encode("aes-256-gcm:@198.51.100.8:8388");
+        assert!(parse_import_input(&format!("ss://{empty_pw}#Bad")).is_err());
+
+        // Flow YAML quotes & comments tracking + invalid server whitespace rejection
+        let flow_yaml = "proxies:\n  - {name: \"Node, short-id: 0011\", type: vless, server: 198.51.100.9, port: 443, uuid: 11111111-2222-3333-4444-555555555555, reality-opts: {public-key: PK, short-id: 0099}} # short-id: 0123\n";
+        let p_flow = &parse_import_input(flow_yaml).unwrap()[0];
+        assert_eq!(p_flow.name, "Node, short-id: 0011");
+        assert_eq!(p_flow.extra_fields["reality-opts"]["short-id"], json!("0099"));
+
+        let bad_server_yaml = "name: Bad\ntype: socks5\nserver: \"bad host.example\"\nport: 1080\n";
+        assert!(parse_import_input(bad_server_yaml).is_err());
     }
 }
