@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
+import { useApp } from "@/app/providers";
 import type { Profile } from "@/shared/api/types";
 import { larkApi } from "@/shared/api/tauri";
-import { formatError, formatProtocol } from "@/shared/lib/format";
+import {
+  formatError,
+  formatHostPort,
+  formatProfileProtocol,
+} from "@/shared/lib/format";
 import { Button } from "@/shared/ui/Button";
 import { Modal } from "@/shared/ui/Modal";
 
@@ -17,6 +22,7 @@ export function EditProfileYamlModal({
   onClose,
   onSaved,
 }: EditProfileYamlModalProps) {
+  const { refreshProfiles, refreshStatus } = useApp();
   const [yaml, setYaml] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -72,6 +78,7 @@ export function EditProfileYamlModal({
       onClose();
     } catch (err) {
       setError(formatError(err));
+      void Promise.allSettled([refreshProfiles(), refreshStatus()]);
     } finally {
       setSaving(false);
     }
@@ -84,7 +91,7 @@ export function EditProfileYamlModal({
       title={profile ? profile.name : "YAML"}
       subtitle={
         profile
-          ? `${formatProtocol(profile.protocol)} · ${profile.server}:${profile.port}`
+          ? `${formatProfileProtocol(profile)} · ${formatHostPort(profile.server, profile.port)}`
           : undefined
       }
       widthClass="max-w-[600px]"

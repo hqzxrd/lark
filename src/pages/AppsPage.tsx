@@ -33,6 +33,8 @@ type LegacyMsixTarget = {
   kind: "msixPackageFamily";
   packageFamilyName?: string;
   package_family_name?: string;
+  extraDataPrefixes?: string[];
+  extra_data_prefixes?: string[];
 };
 
 function normalizePath(value: unknown): string {
@@ -126,20 +128,175 @@ function processMatchesRule(proc: RunningProcessInfo, rule: AppRule): boolean {
         typeof proc.packageFamilyName === "string"
           ? proc.packageFamilyName.trim().toLowerCase()
           : "";
-      return Boolean(procPfn && rulePfn) && procPfn === rulePfn;
+      if (procPfn && rulePfn && procPfn === rulePfn) {
+        return true;
+      }
+      const msix = target as unknown as LegacyMsixTarget;
+      const prefixes = msix.extraDataPrefixes ?? msix.extra_data_prefixes;
+      if (procPath && Array.isArray(prefixes)) {
+        for (const rawPrefix of prefixes) {
+          const prefix = normalizePath(rawPrefix);
+          if (
+            prefix &&
+            (procPath === prefix || procPath.startsWith(`${prefix}\\`))
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
     default:
       return false;
   }
 }
 
+function getTargetSpecificity(target: AppTarget): number {
+  switch (target.kind) {
+    case "exactPath":
+      return 4;
+    case "msixPackageFamily":
+      return 3;
+    case "wildcardPattern":
+      return 2;
+    case "pathPrefix":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function compareMatchingRules(a: AppRule, b: AppRule): number {
+  const specDiff =
+    getTargetSpecificity(b.target) - getTargetSpecificity(a.target);
+  if (specDiff !== 0) return specDiff;
+  if (a.enabled !== b.enabled) return b.enabled ? 1 : -1;
+  if (a.pinned !== b.pinned) return b.pinned ? 1 : -1;
+  if (a.target.kind === "pathPrefix" && b.target.kind === "pathPrefix") {
+    return (
+      normalizePath(b.target.prefix).length -
+      normalizePath(a.target.prefix).length
+    );
+  }
+  return 0;
+}
+
+function findBestMatchingRule(
+  proc: RunningProcessInfo,
+  rules: AppRule[]
+): AppRule | null {
+  let best: AppRule | null = null;
+  for (const r of rules) {
+    if (!r || typeof r !== "object" || !processMatchesRule(proc, r)) continue;
+    if (!best || compareMatchingRules(best, r) > 0) {
+      best = r;
+    }
+  }
+  return best;
+}
+
+const HELPER_EXACT_STEMS = new Set([
+  "update",
+  "updater",
+  "openconsole",
+  "rg",
+  "conhost",
+  "elevate",
+  "squirrel",
+  "uninstall",
+  "unins000",
+]);
+
+function isHelperProcessStem(stem: string): boolean {
+  if (!stem) return false;
+  if (HELPER_EXACT_STEMS.has(stem)) return true;
+  return (
+    stem.includes("language_server") ||
+    stem.includes("crashpad") ||
+    stem.includes("helper")
+  );
+}
+
+function compactIdentifier(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9а-яё]/gi, "");
+}
+
+function scoreProcessAsPrimary(
+  proc: RunningProcessInfo,
+  target: AppTarget
+): number {
+  const procPath = normalizePath(proc.executablePath);
+  const fileName =
+    procPath.split("\\").pop() || (proc.name ?? "").trim().toLowerCase();
+  const stem = fileName.replace(/\.exe$/i, "");
+  const compactStem = compactIdentifier(stem);
+  const isHelper = isHelperProcessStem(stem);
+
+  let score = isHelper ? -1000 : 0;
+  if (proc.iconDataUrl) {
+    score += 30;
+  }
+
+  if (target.kind === "pathPrefix") {
+    const prefix = normalizePath(target.prefix);
+    if (prefix && procPath.startsWith(`${prefix}\\`)) {
+      const rel = procPath.slice(prefix.length + 1);
+      const depth = rel.split("\\").length;
+      score -= depth * 25;
+    }
+    const folderName = prefix.split("\\").pop() ?? "";
+    const compactFolder = compactIdentifier(folderName);
+    if (!isHelper && compactStem.length >= 2 && compactFolder.length >= 2) {
+      if (compactStem === compactFolder) {
+        score += 400;
+      } else if (
+        compactStem.length >= 3 &&
+        (compactFolder.includes(compactStem) ||
+          compactStem.includes(compactFolder))
+      ) {
+        score += 200;
+      }
+    }
+  } else if (target.kind === "msixPackageFamily") {
+    const pfn = getMsixPackageFamilyName(target).toLowerCase();
+    const pkgId = pfn.split("_")[0] ?? "";
+    const pkgParts = pkgId
+      .split(".")
+      .map((s) => compactIdentifier(s))
+      .filter(Boolean);
+    const lastPart = pkgParts[pkgParts.length - 1] ?? "";
+    const compactPkg = compactIdentifier(pkgId);
+    if (!isHelper && compactStem.length >= 2) {
+      if (lastPart && compactStem === lastPart) {
+        score += 400;
+      } else if (
+        compactStem.length >= 3 &&
+        ((lastPart &&
+          (lastPart.includes(compactStem) ||
+            compactStem.includes(lastPart))) ||
+          (compactPkg && compactPkg.includes(compactStem)))
+      ) {
+        score += 200;
+      }
+    }
+    if (procPath) {
+      score -= procPath.split("\\").length * 10;
+    }
+  }
+
+  return score;
+}
+
 export function AppsPage() {
   const {
+    status,
     appRules,
     applyingChanges,
     busyAppKeys,
+    restartHintKeys,
     saveAppRuleOptimistic,
     deleteAppRuleOptimistic,
+    reportRunningProcesses,
     refreshAppRules,
     refreshStatus,
     notify,
@@ -161,35 +318,65 @@ export function AppsPage() {
     };
   }, []);
 
-  const loadRunning = useCallback(async () => {
-    const reqId = ++loadSeqRef.current;
-    setRefreshing(true);
-    try {
-      const list = await larkApi.listRunningApps();
-      if (!mountedRef.current || reqId !== loadSeqRef.current) return;
-      setRunning(Array.isArray(list) ? list : []);
-    } catch (err) {
-      if (!mountedRef.current || reqId !== loadSeqRef.current) return;
-      notify(formatError(err), "error");
-    } finally {
-      if (mountedRef.current && reqId === loadSeqRef.current) {
-        setRefreshing(false);
+  const loadRunning = useCallback(
+    async (silent = false) => {
+      const reqId = ++loadSeqRef.current;
+      if (!silent) {
+        setRefreshing(true);
       }
-    }
-  }, [notify]);
+      try {
+        const list = await larkApi.listRunningApps();
+        if (!mountedRef.current || reqId !== loadSeqRef.current) return;
+        const arr = Array.isArray(list) ? list : [];
+        setRunning(arr);
+        reportRunningProcesses(arr);
+      } catch (err) {
+        if (!mountedRef.current || reqId !== loadSeqRef.current) return;
+        if (!silent) {
+          notify(formatError(err), "error");
+        }
+      } finally {
+        if (!silent && mountedRef.current && reqId === loadSeqRef.current) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [notify, reportRunningProcesses]
+  );
 
   useEffect(() => {
     void loadRunning();
   }, [loadRunning]);
 
+  useEffect(() => {
+    const onFocus = () => {
+      void loadRunning(true);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadRunning(true);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [loadRunning]);
+
+  const isVpnActive =
+    status.state === "connected" || status.state === "degraded";
+
   const entries = useMemo<MergedAppEntry[]>(() => {
     const matchedRuleIds = new Set<string>();
     const byKey = new Map<string, MergedAppEntry>();
+    const bestScoreByKey = new Map<string, number>();
 
-    // Deduplicate running processes first and match against existing AppRules
+    // Deduplicate running processes first and match against the most specific AppRule
     for (const proc of running) {
       if (!proc || typeof proc !== "object") continue;
-      const rule = appRules.find((r) => processMatchesRule(proc, r)) ?? null;
+      const rule = findBestMatchingRule(proc, appRules);
       if (rule) matchedRuleIds.add(rule.id);
 
       const fallbackTarget: AppTarget = proc.suggestedTarget ?? {
@@ -204,6 +391,10 @@ export function AppsPage() {
           ? `rule:${rule.id}`
           : `proc:${proc.pid}:${normalizePath(proc.executablePath) || proc.name || "unknown"}`);
 
+      const procScore = scoreProcessAsPrimary(proc, canonicalTarget);
+      const procDisplayName =
+        proc.displayName || proc.name || proc.executablePath || "Приложение";
+
       const existing = byKey.get(key);
       if (existing) {
         existing.isRunning = true;
@@ -211,23 +402,32 @@ export function AppsPage() {
           existing.hasActiveSockets || Boolean(proc.hasActiveSockets);
         existing.isElevatedOrProtected =
           existing.isElevatedOrProtected || Boolean(proc.isElevatedOrProtected);
-        if (!existing.iconDataUrl && proc.iconDataUrl) {
+
+        const prevScore = bestScoreByKey.get(key) ?? Number.NEGATIVE_INFINITY;
+        if (procScore > prevScore) {
+          bestScoreByKey.set(key, procScore);
+          if (!rule) {
+            existing.displayName = procDisplayName;
+            if (proc.iconDataUrl) {
+              existing.iconDataUrl = proc.iconDataUrl;
+            }
+          } else if (!rule.iconDataUrl && proc.iconDataUrl) {
+            existing.iconDataUrl = proc.iconDataUrl;
+          }
+        } else if (!existing.iconDataUrl && proc.iconDataUrl) {
           existing.iconDataUrl = proc.iconDataUrl;
         }
       } else {
+        bestScoreByKey.set(key, procScore);
         byKey.set(key, {
           key,
           ruleId: rule?.id ?? null,
-          displayName:
-            rule?.displayName ||
-            proc.displayName ||
-            proc.name ||
-            proc.executablePath ||
-            "Приложение",
-          target: rule?.target ?? fallbackTarget,
+          displayName: rule?.displayName || procDisplayName,
+          target: canonicalTarget,
           iconDataUrl: rule?.iconDataUrl ?? proc.iconDataUrl ?? null,
           isRunning: true,
           hasActiveSockets: Boolean(proc.hasActiveSockets),
+          needsRestart: isVpnActive && restartHintKeys.has(key),
           isElevatedOrProtected: Boolean(proc.isElevatedOrProtected),
           enabled: rule?.enabled ?? false,
           killSwitch: rule?.killSwitch ?? false,
@@ -238,20 +438,48 @@ export function AppsPage() {
       }
     }
 
-    // Add pinned/saved AppRules not currently running
+    // Add pinned/saved AppRules not currently running (never overwrite running entries)
     for (const rule of appRules) {
       if (!rule || typeof rule !== "object" || matchedRuleIds.has(rule.id)) {
         continue;
       }
       const key = getAppTargetKey(rule.target) || `rule:${rule.id}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        if (!existing.iconDataUrl && rule.iconDataUrl) {
+          existing.iconDataUrl = rule.iconDataUrl;
+        }
+        if (
+          !existing.isRunning &&
+          (Number(Boolean(rule.enabled)) > Number(existing.enabled) ||
+            (Boolean(rule.enabled) === existing.enabled &&
+              Number(Boolean(rule.pinned)) > Number(existing.pinned)))
+        ) {
+          existing.ruleId = rule.id;
+          existing.displayName =
+            rule.displayName ||
+            safeTargetSummary(rule.target) ||
+            existing.displayName;
+          existing.target = rule.target;
+          existing.iconDataUrl = rule.iconDataUrl ?? existing.iconDataUrl;
+          existing.enabled = Boolean(rule.enabled);
+          existing.killSwitch = Boolean(rule.killSwitch);
+          existing.killSwitchPersistent = Boolean(rule.killSwitchPersistent);
+          existing.tcpOnly = Boolean(rule.tcpOnly);
+          existing.pinned = Boolean(rule.pinned);
+        }
+        continue;
+      }
       byKey.set(key, {
         key,
         ruleId: rule.id,
-        displayName: rule.displayName || safeTargetSummary(rule.target) || "Приложение",
+        displayName:
+          rule.displayName || safeTargetSummary(rule.target) || "Приложение",
         target: rule.target,
         iconDataUrl: rule.iconDataUrl ?? null,
         isRunning: false,
         hasActiveSockets: false,
+        needsRestart: false,
         isElevatedOrProtected: false,
         enabled: Boolean(rule.enabled),
         killSwitch: Boolean(rule.killSwitch),
@@ -269,7 +497,7 @@ export function AppsPage() {
         sensitivity: "base",
       });
     });
-  }, [appRules, running]);
+  }, [appRules, isVpnActive, restartHintKeys, running]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -325,7 +553,7 @@ export function AppsPage() {
               enabled: false,
               killSwitch: false,
               killSwitchPersistent: false,
-              pinned: false,
+              pinned: entry.pinned,
             }
       );
     },

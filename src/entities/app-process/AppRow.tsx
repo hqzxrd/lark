@@ -12,6 +12,7 @@ import {
   cn,
   formatTargetKind,
   formatTargetSummary,
+  getAppTargetKey,
   getInitials,
 } from "@/shared/lib/format";
 import { Switch } from "@/shared/ui/Switch";
@@ -47,6 +48,7 @@ export interface MergedAppEntry {
   iconDataUrl: string | null;
   isRunning: boolean;
   hasActiveSockets: boolean;
+  needsRestart?: boolean;
   isElevatedOrProtected: boolean;
   enabled: boolean;
   killSwitch: boolean;
@@ -63,6 +65,39 @@ interface AppRowProps {
   onTogglePersistent: (entry: MergedAppEntry, next: boolean) => void;
   onToggleTcpOnly: (entry: MergedAppEntry, next: boolean) => void;
   onRemoveRule?: (entry: MergedAppEntry) => void;
+}
+
+function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
+  if (
+    Boolean(prev.busy) !== Boolean(next.busy) ||
+    prev.onToggleVpn !== next.onToggleVpn ||
+    prev.onToggleKillSwitch !== next.onToggleKillSwitch ||
+    prev.onTogglePersistent !== next.onTogglePersistent ||
+    prev.onToggleTcpOnly !== next.onToggleTcpOnly ||
+    prev.onRemoveRule !== next.onRemoveRule
+  ) {
+    return false;
+  }
+  const a = prev.entry;
+  const b = next.entry;
+  if (a === b) return true;
+  return (
+    a.key === b.key &&
+    a.ruleId === b.ruleId &&
+    a.displayName === b.displayName &&
+    a.iconDataUrl === b.iconDataUrl &&
+    a.isRunning === b.isRunning &&
+    a.hasActiveSockets === b.hasActiveSockets &&
+    Boolean(a.needsRestart) === Boolean(b.needsRestart) &&
+    a.isElevatedOrProtected === b.isElevatedOrProtected &&
+    a.enabled === b.enabled &&
+    a.killSwitch === b.killSwitch &&
+    a.killSwitchPersistent === b.killSwitchPersistent &&
+    a.tcpOnly === b.tcpOnly &&
+    a.pinned === b.pinned &&
+    getAppTargetKey(a.target) === getAppTargetKey(b.target) &&
+    safeFormatTargetSummary(a.target) === safeFormatTargetSummary(b.target)
+  );
 }
 
 export const AppRow = memo(function AppRow({
@@ -83,7 +118,11 @@ export const AppRow = memo(function AppRow({
   const targetSummary = safeFormatTargetSummary(entry.target);
   const targetKind = safeFormatTargetKind(entry.target);
   const displayName = entry.displayName || targetSummary || "Приложение";
-  const showSocketWarn = entry.isRunning && entry.hasActiveSockets && entry.enabled;
+  const showSocketWarn =
+    Boolean(entry.needsRestart) &&
+    entry.isRunning &&
+    entry.hasActiveSockets &&
+    entry.enabled;
 
   return (
     <div
@@ -278,4 +317,4 @@ export const AppRow = memo(function AppRow({
       </div>
     </div>
   );
-});
+}, areAppRowPropsEqual);

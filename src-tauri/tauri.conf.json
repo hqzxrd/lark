@@ -22,11 +22,13 @@
         "resizable": true,
         "decorations": false,
         "shadow": true,
+        "dragDropEnabled": false,
         "backgroundColor": "#101113"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; font-src 'self'; img-src 'self' data: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'"
+      "csp": "default-src 'self'; font-src 'self'; img-src 'self' data: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'none'",
+      "freezePrototype": true
     }
   },
   "bundle": {

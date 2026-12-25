@@ -180,7 +180,14 @@ function AppShell() {
       if (document.querySelector('[role="dialog"]')) {
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= "1" && e.key <= "6") {
+      if (
+        e.altKey &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.key >= "1" &&
+        e.key <= "6"
+      ) {
         const target = TAB_ORDER[Number(e.key) - 1];
         if (target) {
           e.preventDefault();
