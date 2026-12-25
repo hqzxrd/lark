@@ -42,6 +42,16 @@ pub struct AppSettings {
     /// Does not affect Discord voice, calls, or games on non-443 UDP ports.
     #[serde(default = "default_true")]
     pub block_quic: bool,
+    /// Binds mihomo outbound proxies and public DIRECT traffic (`DIRECT-PHYS`) directly to the
+    /// active physical network adapter so traffic never leaks into third-party or corporate VPN
+    /// virtual adapters (OpenVPN, WireGuard, FortiClient, GlobalProtect, Cisco, ViPNet, etc.).
+    #[serde(default = "default_true")]
+    pub bind_physical_interface: bool,
+    /// Runs an encrypted DoH DNS listener inside mihomo on `127.0.0.1:53` (`enhanced-mode: normal`,
+    /// `respect-rules: true`) paired with a temporary scoped Windows NRPT catch-all rule
+    /// (`.` -> `127.0.0.1`) while VPN is connected to prevent ISP DNS leaks and DNS spoofing.
+    #[serde(default)]
+    pub protected_dns: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]
@@ -79,6 +89,8 @@ impl Default for AppSettings {
             proxifyre_dir: None,
             ipv6_policy: Ipv6Policy::default(),
             block_quic: true,
+            bind_physical_interface: true,
+            protected_dns: false,
             minimize_to_tray: true,
             autostart: false,
             theme: ThemeMode::System,

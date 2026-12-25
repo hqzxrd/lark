@@ -772,8 +772,8 @@ export function SettingsPage() {
                   <Tooltip
                     content={
                       serviceStatus
-                        ? `Установлена: ${serviceStatus.installed ? "да" : "нет"} · Запущена: ${serviceStatus.running ? "да" : "нет"} · Канал: ${serviceStatus.pipeConnected ? "подключён" : "нет"} · WFP: ${serviceStatus.wfpDynamicActive ? "активен" : "выкл"}${optionalModules.length > 0 ? ` · NRPT: ${serviceStatus.activeNrptCount}` : ""}`
-                        : "Привилегированная служба для Per-App перехвата и Kill-Switch без постоянного UAC"
+                        ? `Установлена: ${serviceStatus.installed ? "да" : "нет"} · Запущена: ${serviceStatus.running ? "да" : "нет"} · Канал: ${serviceStatus.pipeConnected ? "подключён" : "нет"} · WFP: ${serviceStatus.wfpDynamicActive ? "активен" : "выкл"}${optionalModules.length > 0 || settings.protectedDns || serviceStatus.activeNrptCount > 0 ? ` · NRPT: ${serviceStatus.activeNrptCount}` : ""}`
+                        : "Привилегированная служба для Per-App перехвата, Защищённого DNS и Kill-Switch без постоянного UAC"
                     }
                   >
                     <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -982,6 +982,40 @@ export function SettingsPage() {
                 size="sm"
                 tone="ok"
                 ariaLabel="Блокировать QUIC UDP 443"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <Tooltip content="Привязывает туннель mihomo и публичный прямой трафик (RU → Direct) напрямую к физическому адаптеру (Wi-Fi / Ethernet), исключая утечку в сторонние и корпоративные VPN">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  Привязывать к физическому адаптеру
+                </span>
+              </Tooltip>
+              <Switch
+                checked={settings.bindPhysicalInterface}
+                onChange={(bindPhysicalInterface) =>
+                  void updateSettings({ bindPhysicalInterface })
+                }
+                size="sm"
+                tone="ok"
+                ariaLabel="Привязывать к физическому адаптеру"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <Tooltip content="Шифрует системные DNS-запросы через локальный DoH-резолвер mihomo (127.0.0.1:53 + Windows NRPT) на время подключения VPN, защищая от перехвата и DNS-заглушек провайдера (требуется lark-service)">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  Защищённый DNS (DoH)
+                </span>
+              </Tooltip>
+              <Switch
+                checked={settings.protectedDns}
+                onChange={(protectedDns) =>
+                  void updateSettings({ protectedDns })
+                }
+                size="sm"
+                tone="ok"
+                ariaLabel="Защищённый DNS (DoH)"
               />
             </div>
           </section>

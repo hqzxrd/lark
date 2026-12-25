@@ -10,8 +10,11 @@ use crate::core::models::{
 use crate::core::profile_parser::{ensure_quoted_short_id_lines, profile_to_yaml_mapping};
 use crate::modules::ModuleHooksSnapshot;
 
+pub const DIRECT_PHYS_PROXY_NAME: &str = "DIRECT-PHYS";
+
 const RESERVED_PROXY_NAMES: &[&str] = &[
     "direct",
+    "direct-phys",
     "reject",
     "reject-drop",
     "pass",
@@ -87,6 +90,16 @@ pub fn generate_mihomo_config_with_geodb(
     input: &MihomoConfigInput<'_>,
     geo_db: GeoDbStatus,
 ) -> AppResult<GeneratedMihomoConfig> {
+    generate_mihomo_config_with_options(input, geo_db, false)
+}
+
+/// Generates the complete runtime `mihomo.yaml` configuration with optional Protected DNS
+/// (`127.0.0.1:53` encrypted DoH resolver with `enhanced-mode: normal` and `respect-rules: true`).
+pub fn generate_mihomo_config_with_options(
+    input: &MihomoConfigInput<'_>,
+    geo_db: GeoDbStatus,
+    enable_protected_dns: bool,
+) -> AppResult<GeneratedMihomoConfig> {
     validate_config_input(input)?;
 
     let effective_ipv6 = compute_effective_ipv6(input.settings.ipv6_policy, input.profile);
@@ -131,13 +144,27 @@ pub fn generate_mihomo_config_with_geodb(
         YamlValue::String(input.api_secret.to_string()),
     );
 
+    if enable_protected_dns {
+        insert_str(
+            &mut root,
+            "dns",
+            build_protected_dns(input, effective_ipv6, geo_db),
+        );
+    }
+
     insert_str(&mut root, "listeners", build_listeners(input));
     insert_str(&mut root, "sniffer", build_sniffer());
 
-    let (proxies_seq, active_proxy_name, profile_proxy_names) = build_proxies(input);
+    let use_direct_phys = should_emit_direct_phys(input);
+    let (proxies_seq, active_proxy_name, profile_proxy_names) =
+        build_proxies(input, use_direct_phys);
     insert_str(&mut root, "proxies", YamlValue::Sequence(proxies_seq));
     insert_str(&mut root, "proxy-groups", build_proxy_groups(&active_proxy_name));
-    insert_str(&mut root, "rules", build_rules(input, effective_ipv6, geo_db));
+    insert_str(
+        &mut root,
+        "rules",
+        build_rules(input, effective_ipv6, geo_db, use_direct_phys),
+    );
 
     let raw_yaml = serde_yaml::to_string(&YamlValue::Mapping(root))
         .map_err(|e| AppError::ConfigGeneration(format!("Failed to serialize mihomo YAML: {e}")))?;
@@ -409,7 +436,90 @@ fn build_sniffer() -> YamlValue {
     YamlValue::Mapping(sniffer)
 }
 
-fn is_loopback_server(server: &str) -> bool {
+fn build_protected_dns(
+    input: &MihomoConfigInput<'_>,
+    effective_ipv6: bool,
+    geo_db: GeoDbStatus,
+) -> YamlValue {
+    let mut dns = YamlMapping::new();
+    insert_str(&mut dns, "enable", YamlValue::Bool(true));
+    insert_str(
+        &mut dns,
+        "listen",
+        YamlValue::String("127.0.0.1:53".to_string()),
+    );
+    insert_str(&mut dns, "ipv6", YamlValue::Bool(effective_ipv6));
+    // Always use `normal` (real IPs), never `fake-ip`: OS-wide Dnscache is shared with
+    // unproxied apps that connect directly without entering mihomo.
+    insert_str(
+        &mut dns,
+        "enhanced-mode",
+        YamlValue::String("normal".to_string()),
+    );
+    insert_str(&mut dns, "respect-rules", YamlValue::Bool(true));
+
+    let mut fallback_filter = YamlMapping::new();
+    insert_str(&mut fallback_filter, "geoip", YamlValue::Bool(false));
+    insert_str(
+        &mut fallback_filter,
+        "geosite",
+        YamlValue::Sequence(Vec::new()),
+    );
+    insert_str(
+        &mut dns,
+        "fallback-filter",
+        YamlValue::Mapping(fallback_filter),
+    );
+
+    insert_str(
+        &mut dns,
+        "default-nameserver",
+        YamlValue::Sequence(vec![
+            YamlValue::String("1.1.1.1".to_string()),
+            YamlValue::String("8.8.8.8".to_string()),
+            YamlValue::String("77.88.8.8".to_string()),
+        ]),
+    );
+    insert_str(
+        &mut dns,
+        "proxy-server-nameserver",
+        YamlValue::Sequence(vec![
+            YamlValue::String("https://common.dot.dns.yandex.net/dns-query".to_string()),
+            YamlValue::String("https://1.1.1.1/dns-query".to_string()),
+            YamlValue::String("77.88.8.8".to_string()),
+        ]),
+    );
+    insert_str(
+        &mut dns,
+        "nameserver",
+        YamlValue::Sequence(vec![
+            YamlValue::String("https://1.1.1.1/dns-query".to_string()),
+            YamlValue::String("https://8.8.8.8/dns-query".to_string()),
+        ]),
+    );
+
+    if input.settings.ru_direct {
+        let mut policy = YamlMapping::new();
+        let ru_key = if geo_db.has_geosite {
+            "+.ru,+.xn--p1ai,+.su,geosite:category-ru"
+        } else {
+            "+.ru,+.xn--p1ai,+.su"
+        };
+        insert_str(
+            &mut policy,
+            ru_key,
+            YamlValue::Sequence(vec![
+                YamlValue::String("https://common.dot.dns.yandex.net/dns-query".to_string()),
+                YamlValue::String("77.88.8.8".to_string()),
+            ]),
+        );
+        insert_str(&mut dns, "nameserver-policy", YamlValue::Mapping(policy));
+    }
+
+    YamlValue::Mapping(dns)
+}
+
+pub(crate) fn is_loopback_server(server: &str) -> bool {
     let trimmed = server.trim().trim_matches(['[', ']']);
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
@@ -419,7 +529,67 @@ fn is_loopback_server(server: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn build_proxies(input: &MihomoConfigInput<'_>) -> (Vec<YamlValue>, String, HashMap<String, String>) {
+fn effective_physical_interface<'a>(input: &'a MihomoConfigInput<'_>) -> Option<&'a str> {
+    if is_loopback_server(&input.profile.server) {
+        return None;
+    }
+    input
+        .module_hooks
+        .outbound_interface_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_cgnat
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
+}
+
+fn rule_uses_public_direct(rule: &NetworkRule) -> bool {
+    if !rule.enabled || !matches!(rule.action, RuleAction::Direct) {
+        return false;
+    }
+    let raw_val = rule.value.trim();
+    if raw_val.is_empty() || raw_val.contains(',') || raw_val.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    match rule.match_type {
+        RuleMatchType::Domain | RuleMatchType::DomainKeyword => true,
+        RuleMatchType::DomainSuffix => !normalize_domain_suffix(raw_val).is_empty(),
+        RuleMatchType::IpCidr => validate_and_normalize_ipv4_cidr(raw_val)
+            .and_then(|cidr| cidr.split('/').next()?.parse::<Ipv4Addr>().ok())
+            .is_some_and(|ip| !is_non_public_ipv4(ip)),
+        RuleMatchType::IpCidr6 => validate_and_normalize_ipv6_cidr(raw_val)
+            .and_then(|cidr| cidr.split('/').next()?.parse::<Ipv6Addr>().ok())
+            .is_some_and(|ip| !is_non_public_ipv6(ip)),
+    }
+}
+
+fn should_emit_direct_phys(input: &MihomoConfigInput<'_>) -> bool {
+    effective_physical_interface(input).is_some()
+        && (input.settings.ru_direct
+            || input.network_rules.iter().any(rule_uses_public_direct))
+}
+
+fn build_proxies(
+    input: &MihomoConfigInput<'_>,
+    emit_direct_phys: bool,
+) -> (Vec<YamlValue>, String, HashMap<String, String>) {
     let iface_override = input
         .module_hooks
         .outbound_interface_override
@@ -428,7 +598,7 @@ fn build_proxies(input: &MihomoConfigInput<'_>) -> (Vec<YamlValue>, String, Hash
         .filter(|s| !s.is_empty());
 
     let mut used_names = HashSet::new();
-    let mut proxies = Vec::with_capacity(1 + input.external_profiles.len());
+    let mut proxies = Vec::with_capacity(2 + input.external_profiles.len());
     let mut name_map = HashMap::with_capacity(1 + input.external_profiles.len());
 
     let active_name = allocate_unique_proxy_name(input.profile, &mut used_names);
@@ -457,6 +627,28 @@ fn build_proxies(input: &MihomoConfigInput<'_>) -> (Vec<YamlValue>, String, Hash
         let ext_map = profile_to_yaml_mapping(ext, Some(&ext_name), ext_iface);
         proxies.push(YamlValue::Mapping(ext_map));
         name_map.insert(ext.id.clone(), ext_name);
+    }
+
+    if emit_direct_phys {
+        if let Some(phys_iface) = effective_physical_interface(input) {
+            let mut direct_phys = YamlMapping::new();
+            insert_str(
+                &mut direct_phys,
+                "name",
+                YamlValue::String(DIRECT_PHYS_PROXY_NAME.to_string()),
+            );
+            insert_str(
+                &mut direct_phys,
+                "type",
+                YamlValue::String("direct".to_string()),
+            );
+            insert_str(
+                &mut direct_phys,
+                "interface-name",
+                YamlValue::String(phys_iface.to_string()),
+            );
+            proxies.push(YamlValue::Mapping(direct_phys));
+        }
     }
 
     (proxies, active_name, name_map)
@@ -546,10 +738,18 @@ fn build_rules(
     input: &MihomoConfigInput<'_>,
     effective_ipv6: bool,
     geo_db: GeoDbStatus,
+    use_direct_phys: bool,
 ) -> YamlValue {
     let mut rules: Vec<YamlValue> = Vec::new();
+    let public_direct_target = if use_direct_phys {
+        DIRECT_PHYS_PROXY_NAME
+    } else {
+        "DIRECT"
+    };
 
     // 1. Optional module top-priority direct domains (above strict listener and RU -> Direct).
+    // Always use built-in `DIRECT` (OS routing table) so corporate intranet domains route
+    // through the corporate VPN virtual adapter rather than `DIRECT-PHYS`.
     let mut seen_top_domains = HashSet::new();
     for raw_domain in &input.module_hooks.top_priority_direct_domains {
         let domain = normalize_domain_suffix(raw_domain);
@@ -601,12 +801,13 @@ fn build_rules(
         if !rule.enabled {
             continue;
         }
-        if let Some(rendered) = format_network_rule(rule) {
+        if let Some(rendered) = format_network_rule(rule, use_direct_phys) {
             rules.push(YamlValue::String(rendered));
         }
     }
 
-    // 5. Private LAN ranges always bypass VPN without triggering local DNS lookups.
+    // 5. Private LAN ranges always bypass VPN via OS routing table (`DIRECT`, never `DIRECT-PHYS`)
+    // so loopback, LAN, Docker/WSL, and corporate split-tunnel RFC1918 subnets stay reachable.
     if geo_db.has_any_geoip() {
         rules.push(YamlValue::String("GEOIP,private,DIRECT,no-resolve".to_string()));
     } else {
@@ -629,20 +830,23 @@ fn build_rules(
         }
     }
 
-    // 6. Independent RU -> Direct bypass rules (no-resolve prevents ISP DNS latency/poisoning on foreign domains).
+    // 6. Independent RU -> Direct bypass rules (bound to `DIRECT-PHYS` when physical adapter
+    // binding is active so third-party/corporate VPNs cannot hijack Russian direct traffic).
     if input.settings.ru_direct {
-        for r in [
-            "DOMAIN-SUFFIX,ru,DIRECT",
-            "DOMAIN-SUFFIX,xn--p1ai,DIRECT",
-            "DOMAIN-SUFFIX,su,DIRECT",
-        ] {
-            rules.push(YamlValue::String(r.to_string()));
+        for suffix in ["ru", "xn--p1ai", "su"] {
+            rules.push(YamlValue::String(format!(
+                "DOMAIN-SUFFIX,{suffix},{public_direct_target}"
+            )));
         }
         if geo_db.has_geosite {
-            rules.push(YamlValue::String("GEOSITE,category-ru,DIRECT".to_string()));
+            rules.push(YamlValue::String(format!(
+                "GEOSITE,category-ru,{public_direct_target}"
+            )));
         }
         if geo_db.has_any_geoip() {
-            rules.push(YamlValue::String("GEOIP,RU,DIRECT,no-resolve".to_string()));
+            rules.push(YamlValue::String(format!(
+                "GEOIP,RU,{public_direct_target},no-resolve"
+            )));
         }
     }
 
@@ -652,14 +856,20 @@ fn build_rules(
     YamlValue::Sequence(rules)
 }
 
-fn format_network_rule(rule: &NetworkRule) -> Option<String> {
+fn format_network_rule(rule: &NetworkRule, use_direct_phys: bool) -> Option<String> {
     let raw_val = rule.value.trim();
     if raw_val.is_empty() || raw_val.contains(',') || raw_val.chars().any(|c| c.is_control()) {
         return None;
     }
 
     let action = match rule.action {
-        RuleAction::Direct => "DIRECT",
+        RuleAction::Direct => {
+            if use_direct_phys && rule_uses_public_direct(rule) {
+                DIRECT_PHYS_PROXY_NAME
+            } else {
+                "DIRECT"
+            }
+        }
         RuleAction::Proxy => "PROXY",
         RuleAction::Block => "REJECT",
     };
@@ -1592,5 +1802,152 @@ PersistentKeepalive = 25
         );
         assert!(!yaml.contains("bad(id)"), "YAML:\n{yaml}");
         assert!(!yaml.contains("bad id"), "YAML:\n{yaml}");
+    }
+
+    #[test]
+    fn emits_direct_phys_and_protected_dns_and_validates_with_mihomo() {
+        let active = parse_import_input(
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.7:443?security=reality&sni=www.example.com&pbk=5V5J4p5k-9r4j9K5p5J4p5k-9r4j9K5p5J4p5k-9r4g&sid=00a1b2&flow=xtls-rprx-vision&type=tcp#DIRECT-PHYS",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let settings = AppSettings {
+            ru_direct: true,
+            protected_dns: true,
+            bind_physical_interface: true,
+            ..AppSettings::default()
+        };
+        let hooks = ModuleHooksSnapshot {
+            top_priority_direct_domains: vec!["*.corp.internal".to_string()],
+            outbound_interface_override: Some("Wi-Fi".to_string()),
+            ..ModuleHooksSnapshot::default()
+        };
+        let network_rules = vec![
+            NetworkRule {
+                id: "priv-direct".to_string(),
+                match_type: RuleMatchType::IpCidr,
+                value: "10.50.0.0/16".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+            NetworkRule {
+                id: "pub-ip-direct".to_string(),
+                match_type: RuleMatchType::IpCidr,
+                value: "77.88.8.8/32".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+            NetworkRule {
+                id: "pub-dom-direct".to_string(),
+                match_type: RuleMatchType::DomainSuffix,
+                value: "gosuslugi.ru".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+        ];
+
+        let input = MihomoConfigInput {
+            profile: &active,
+            settings: &settings,
+            app_rules: &[],
+            network_rules: &network_rules,
+            module_hooks: &hooks,
+            api_port: 19090,
+            app_standard_port: None,
+            app_strict_port: None,
+            api_secret: "secret",
+            session_auth_password: "pw",
+            external_profiles: &[],
+        };
+
+        for geo_db in [
+            GeoDbStatus::all_present(),
+            GeoDbStatus {
+                has_geosite: false,
+                has_mmdb: false,
+                has_geoip_dat: false,
+            },
+        ] {
+            let generated =
+                generate_mihomo_config_with_options(&input, geo_db, true).expect("config built");
+            // Profile named "DIRECT-PHYS" must be disambiguated as reserved!
+            assert_eq!(generated.active_proxy_name, "DIRECT-PHYS (node)");
+
+            let parsed: YamlValue = serde_yaml::from_str(&generated.yaml).unwrap();
+            assert_eq!(parsed["dns"]["enable"].as_bool(), Some(true));
+            assert_eq!(parsed["dns"]["listen"].as_str(), Some("127.0.0.1:53"));
+            assert_eq!(parsed["dns"]["enhanced-mode"].as_str(), Some("normal"));
+            assert_eq!(parsed["dns"]["respect-rules"].as_bool(), Some(true));
+            assert_eq!(
+                parsed["dns"]["fallback-filter"]["geoip"].as_bool(),
+                Some(false)
+            );
+
+            let proxies = parsed["proxies"].as_sequence().unwrap();
+            assert_eq!(proxies.len(), 2);
+            assert_eq!(proxies[1]["name"].as_str(), Some("DIRECT-PHYS"));
+            assert_eq!(proxies[1]["type"].as_str(), Some("direct"));
+            assert_eq!(proxies[1]["interface-name"].as_str(), Some("Wi-Fi"));
+
+            let rules: Vec<&str> = parsed["rules"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            // Corporate top-priority domain and private RFC1918 CIDR stay on OS `DIRECT`,
+            // while public user Direct rules and RU -> Direct use `DIRECT-PHYS`.
+            assert!(rules.contains(&"DOMAIN-SUFFIX,corp.internal,DIRECT"));
+            assert!(rules.contains(&"IP-CIDR,10.50.0.0/16,DIRECT,no-resolve"));
+            assert!(rules.contains(&"IP-CIDR,77.88.8.8/32,DIRECT-PHYS,no-resolve"));
+            assert!(rules.contains(&"DOMAIN-SUFFIX,gosuslugi.ru,DIRECT-PHYS"));
+            assert!(rules.contains(&"DOMAIN-SUFFIX,ru,DIRECT-PHYS"));
+
+            let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            if let Some(workspace_root) = manifest_dir.parent() {
+                let bin_dir = workspace_root.join("bin");
+                let mihomo_exe = bin_dir.join("mihomo.exe");
+                if mihomo_exe.is_file() {
+                    let tmp_dir = std::env::temp_dir().join(format!(
+                        "lark_dns_phys_test_{}_{}",
+                        std::process::id(),
+                        u8::from(geo_db.has_geosite)
+                    ));
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    std::fs::create_dir_all(&tmp_dir).unwrap();
+                    if geo_db.has_geosite {
+                        for f in ["geosite.dat", "geoip.metadb", "Country.mmdb", "geoip.dat"] {
+                            let src = bin_dir.join(f);
+                            if src.is_file() {
+                                let _ = std::fs::copy(&src, tmp_dir.join(f));
+                            }
+                        }
+                    }
+                    let cfg_path = tmp_dir.join("mihomo.yaml");
+                    std::fs::write(&cfg_path, &generated.yaml).unwrap();
+                    let output = std::process::Command::new(&mihomo_exe)
+                        .arg("-t")
+                        .arg("-d")
+                        .arg(&tmp_dir)
+                        .arg("-f")
+                        .arg(&cfg_path)
+                        .output()
+                        .unwrap();
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    assert!(
+                        output.status.success(),
+                        "mihomo -t failed (has_geosite={})!\nstdout:\n{}\nstderr:\n{}\nYAML:\n{}",
+                        geo_db.has_geosite,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr),
+                        generated.yaml
+                    );
+                }
+            }
+        }
     }
 }

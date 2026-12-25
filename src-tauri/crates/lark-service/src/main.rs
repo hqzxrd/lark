@@ -432,6 +432,7 @@ impl ServiceRuntime {
             warn!("Crash cleanup ProxiFyre stop warning: {e}");
         }
         self.interceptor_active = false;
+        self.wfp.remove_proxifyre_inbound_rules();
         self.wfp.clear_all_interface_inbound_blocks();
 
         if self.nrpt_active || nrpt::count_managed_rules() > 0 {
@@ -472,19 +473,23 @@ impl ServiceRuntime {
                 // Cancel any previous ProxiFyre watcher BEFORE stopping/restarting ProxiFyreService.
                 self.cancel_proxifyre_watch();
 
-                // Guarantee ProxiFyre.exe Inbound Allow rules & virtual interface inbound blocks
-                // BEFORE starting/restarting ProxiFyreService.
-                if !apply_req.proxifyre_exe_path.trim().is_empty() {
-                    if let Err(e) = self
-                        .wfp
-                        .ensure_proxifyre_inbound_allow(&apply_req.proxifyre_exe_path)
-                    {
+                // Guarantee hardened ProxiFyre.exe Inbound Allow + LAN/virtual-interface Block rules
+                // BEFORE starting/restarting ProxiFyreService (or clean them when not starting).
+                let will_be_active = apply_req.start_service
+                    && apply_req.proxies.iter().any(|p| !p.app_names.is_empty());
+                if will_be_active && !apply_req.proxifyre_exe_path.trim().is_empty() {
+                    if let Err(e) = self.wfp.ensure_proxifyre_inbound_allow(
+                        &apply_req.proxifyre_exe_path,
+                        &apply_req.virtual_interface_aliases,
+                    ) {
                         return ServiceResponse::Error {
                             code: "FIREWALL_PROXIFYRE_ALLOW_FAILED".to_string(),
                             message: e,
                         };
                     }
                     self.last_proxifyre_exe = Some(apply_req.proxifyre_exe_path.clone());
+                } else if !will_be_active {
+                    self.wfp.remove_proxifyre_inbound_rules();
                 }
                 if !apply_req.block_inbound_interfaces.is_empty() {
                     if let Err(e) = self
@@ -539,6 +544,7 @@ impl ServiceRuntime {
                 proxifyre_config_path,
             } => {
                 self.cancel_proxifyre_watch();
+                self.wfp.remove_proxifyre_inbound_rules();
                 match proxifyre_mgr::stop_service(proxifyre_config_path.as_deref()) {
                     Ok(msg) => {
                         self.interceptor_active = false;
@@ -605,7 +611,7 @@ impl ServiceRuntime {
 
             ServiceRequest::SetNrptPolicy(nrpt_req) => match nrpt::apply_policy(nrpt_req) {
                 Ok(msg) => {
-                    self.nrpt_active = nrpt_req.enabled && !nrpt_req.rules.is_empty();
+                    self.nrpt_active = nrpt::count_managed_rules() > 0;
                     ServiceResponse::Ok { message: msg }
                 }
                 Err(e) => ServiceResponse::Error {
@@ -769,6 +775,10 @@ fn run_startup_crash_recovery() {
     let removed_if = WfpManager::cleanup_inbound_block_rules_static();
     if removed_if > 0 {
         info!("Startup recovery: removed {removed_if} orphaned Lark-Managed-InboundBlock-* rule(s)");
+    }
+    let removed_pf = WfpManager::cleanup_proxifyre_inbound_rules_static();
+    if removed_pf > 0 {
+        info!("Startup recovery: removed {removed_pf} orphaned Lark-Managed-ProxiFyre-* rule(s)");
     }
 
     let dirty_path = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH);
@@ -1105,6 +1115,7 @@ fn run_service_loop(
             }
         }
         rt.wfp.clear_dynamic_filters();
+        rt.wfp.remove_proxifyre_inbound_rules();
         rt.wfp.clear_all_interface_inbound_blocks();
     } else {
         let persisted = read_persisted_ks_state();
@@ -1118,6 +1129,7 @@ fn run_service_loop(
                 });
             }
         }
+        WfpManager::cleanup_proxifyre_inbound_rules_static();
         WfpManager::cleanup_inbound_block_rules_static();
     }
 

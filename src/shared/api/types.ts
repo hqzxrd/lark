@@ -10,6 +10,8 @@ export interface AppSettings {
   proxifyreDir: string | null;
   ipv6Policy: Ipv6Policy;
   blockQuic: boolean;
+  bindPhysicalInterface: boolean;
+  protectedDns: boolean;
   minimizeToTray: boolean;
   autostart: boolean;
   theme: ThemeMode;

@@ -37,6 +37,8 @@ class MockLarkBackend {
     proxifyreDir: null,
     ipv6Policy: "rejectWhenUnsupported",
     blockQuic: true,
+    bindPhysicalInterface: true,
+    protectedDns: false,
     minimizeToTray: true,
     autostart: false,
     theme: "dark",

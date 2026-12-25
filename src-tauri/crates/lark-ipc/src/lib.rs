@@ -12,6 +12,13 @@ pub const SERVICE_DISPLAY_NAME: &str = "Lark Privileged Network Helper";
 /// Used for safe startup cleanup after crashes or power loss.
 pub const NRPT_MANAGED_TAG: &str = "Lark-NRPT-Managed";
 
+/// Comment tag for base Protected DNS NRPT rules (starts with `NRPT_MANAGED_TAG` so crash
+/// recovery cleans it automatically, while remaining distinct from optional module NRPT rules).
+pub const NRPT_PROTECTED_DNS_TAG: &str = "Lark-NRPT-Managed:ProtectedDns";
+
+/// Scope identifier for base Protected DNS NRPT requests (`NrptPolicyRequest::scope`).
+pub const NRPT_SCOPE_PROTECTED_DNS: &str = "protected-dns";
+
 /// Managed prefix for persistent Windows Firewall rules created by Lark.
 pub const FIREWALL_RULE_PREFIX: &str = "Lark-Managed-";
 
@@ -45,8 +52,12 @@ pub struct InterceptorApplyRequest {
     pub excludes: Vec<String>,
     pub proxies: Vec<InterceptorProxyEntry>,
     pub start_service: bool,
-    /// Optional interface aliases where inbound connections to wildcard listeners must be blocked.
+    /// Optional interface aliases where ALL inbound connections must be blocked.
     pub block_inbound_interfaces: Vec<String>,
+    /// Virtual/VPN adapter aliases where inbound connections specifically to `ProxiFyre.exe`
+    /// must be blocked (preventing exposure on third-party VPNs without disrupting WSL/Docker).
+    #[serde(default)]
+    pub virtual_interface_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +97,10 @@ pub struct NrptPolicyRequest {
     pub rules: Vec<NrptZoneRule>,
     /// Path to `runtime/dirty-state.json` so the service records managed state for crash recovery.
     pub dirty_state_path: String,
+    /// Optional NRPT scope (`None` / `"module"` for optional modules vs `Some("protected-dns")`
+    /// for base Protected DNS) so both can coexist without clobbering each other.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

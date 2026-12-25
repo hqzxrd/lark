@@ -78,6 +78,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   proxifyreDir: null,
   ipv6Policy: "rejectWhenUnsupported",
   blockQuic: true,
+  bindPhysicalInterface: true,
+  protectedDns: false,
   minimizeToTray: true,
   autostart: false,
   theme: "system",

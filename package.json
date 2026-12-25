@@ -1,7 +1,7 @@
 {
   "name": "lark",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r=Bun.spawnSync([process.execPath,'x','vite'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",

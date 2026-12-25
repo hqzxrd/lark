@@ -96,10 +96,26 @@ impl Drop for AppContainerSidGuard {
 const FIREWALL_RULES_REG_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
 
+const PROXIFYRE_RULE_PREFIX: &str = "Lark-Managed-ProxiFyre-";
 const PROXIFYRE_TCP_IN_RULE: &str = "Lark-Managed-ProxiFyre-TCP-In";
 const PROXIFYRE_UDP_IN_RULE: &str = "Lark-Managed-ProxiFyre-UDP-In";
+const PROXIFYRE_LAN_BLOCK_IN_RULE: &str = "Lark-Managed-ProxiFyre-LAN-Block-In";
+const PROXIFYRE_VIRT_IF_BLOCK_PREFIX: &str = "Lark-Managed-ProxiFyre-VirtIf-Block-";
 const PERSISTENT_KS_PREFIX: &str = "Lark-Managed-KS-";
 const INBOUND_BLOCK_PREFIX: &str = "Lark-Managed-InboundBlock-";
+
+/// Remote IP ranges explicitly BLOCKED from connecting inbound to `ProxiFyre.exe`'s wildcard
+/// listeners (`0.0.0.0:61160..` / `[::]:61161..`). Because `ProxiFyre` runs with `bypass_lan: true`,
+/// redirected connections to internet targets carry the spoofed public destination IP as
+/// `RemoteAddress` (plus `127.0.0.1` loopback control sockets), whereas any neighbor on a
+/// public Wi-Fi (`LocalSubnet`), home/office RFC1918 LAN, Link-Local, CGNAT/Tailscale, or IPv6 ULA
+/// falls into these blocked ranges and is rejected by Windows Firewall.
+const PROXIFYRE_BLOCKED_LAN_REMOTES: &str = "LocalSubnet,0.0.0.0-0.255.255.255,10.0.0.0-10.255.255.255,100.64.0.0-100.127.255.255,169.254.0.0-169.254.255.255,172.16.0.0-172.31.255.255,192.168.0.0-192.168.255.255,224.0.0.0-255.255.255.255,fc00::/7,fe80::/10,ff00::/8";
+
+/// Strictly scoped `RemoteAddresses` permitted on `ProxiFyre.exe` TCP/UDP Inbound Allow rules:
+/// only loopback (`127.0.0.0/8`, `::1/128`) and public unicast IPv4/IPv6 ranges (excluding all
+/// RFC1918, CGNAT, Link-Local, ULA, and Multicast ranges).
+const PROXIFYRE_ALLOWED_INBOUND_REMOTES: &str = "1.0.0.0-9.255.255.255,11.0.0.0-100.63.255.255,100.128.0.0-169.253.255.255,169.255.0.0-172.15.255.255,172.32.0.0-192.167.255.255,192.169.0.0-223.255.255.255,::1/128,2000::/3";
 
 /// Fixed sublayer GUID owned by Lark's dynamic WFP session.
 /// Because the WFP engine session is opened with `FWPM_SESSION_FLAG_DYNAMIC`, the Windows
@@ -573,10 +589,15 @@ impl WfpManager {
         Ok(added)
     }
 
-    /// Guarantee program-scoped `Inbound Allow` rules (TCP & UDP) for `ProxiFyre.exe` so
-    /// Windows Defender Firewall never blocks redirected local wildcard listener packets
-    /// (`FWPM_LAYER_ALE_AUTH_RECV_ACCEPT`) when firewall profiles are enabled.
-    pub fn ensure_proxifyre_inbound_allow(&mut self, exe_path: &str) -> Result<(), String> {
+    /// Guarantee strictly scoped `Inbound Allow` + `LAN/Virtual-Interface Block` rules for
+    /// `ProxiFyre.exe` while interception is active so Windows Firewall allows local NDIS
+    /// packet redirection without exposing `ProxiFyre.exe`'s `0.0.0.0` / `[::]` wildcard ports
+    /// to café Wi-Fi neighbors (`LocalSubnet` / RFC1918 / Link-Local / CGNAT) or virtual VPN peers.
+    pub fn ensure_proxifyre_inbound_allow(
+        &mut self,
+        exe_path: &str,
+        virtual_interfaces: &[String],
+    ) -> Result<(), String> {
         // Prefer the authoritative ProxiFyreService executable path from SCM so an unprivileged
         // IPC caller cannot request Inbound Allow firewall rules for arbitrary executables.
         let scm_exe = crate::proxifyre_mgr::resolve_scm_proxifyre_exe()
@@ -597,37 +618,77 @@ impl WfpManager {
             ));
         }
 
-        if self
-            .last_proxifyre_exe
-            .as_deref()
-            .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed))
-        {
-            let existing = find_firewall_rules_with_prefix("Lark-Managed-ProxiFyre-");
-            if existing.iter().any(|r| r == PROXIFYRE_TCP_IN_RULE)
-                && existing.iter().any(|r| r == PROXIFYRE_UDP_IN_RULE)
+        let mut valid_virt_ifs = Vec::new();
+        let mut seen_virt = HashSet::new();
+        for raw_alias in virtual_interfaces {
+            if let Ok(clean) = validate_interface_alias(raw_alias) {
+                if seen_virt.insert(clean.to_lowercase()) {
+                    valid_virt_ifs.push(clean);
+                }
+            }
+        }
+        valid_virt_ifs.sort();
+
+        let session = FwComSession::open()?;
+        for name in find_firewall_rules_with_prefix(PROXIFYRE_RULE_PREFIX) {
+            let _ = session.remove_rule(&name);
+        }
+
+        // 1. Explicit Inbound BLOCK for LocalSubnet + private/CGNAT/link-local/ULA/multicast
+        //    (in Windows Firewall, BLOCK always overrides ALLOW).
+        session.add_program_ks_block_rule(
+            PROXIFYRE_LAN_BLOCK_IN_RULE,
+            trimmed,
+            NET_FW_RULE_DIR_IN,
+            PROXIFYRE_BLOCKED_LAN_REMOTES,
+        )?;
+
+        // 2. Program-scoped Inbound BLOCK on every active virtual/VPN adapter so corporate or
+        //    third-party VPN peers (even on public split-tunnel IPs) cannot probe ProxiFyre.exe,
+        //    without blocking WSL2/Docker/Tailscale traffic for any other application.
+        for (idx, alias) in valid_virt_ifs.iter().enumerate() {
+            let rule_name = format!(
+                "{PROXIFYRE_VIRT_IF_BLOCK_PREFIX}{idx}-{}",
+                sanitize_rule_token(alias)
+            );
+            if let Err(e) =
+                session.add_program_interface_inbound_block_rule(&rule_name, trimmed, alias)
             {
-                return Ok(());
+                warn!("Best-effort ProxiFyre virtual-interface block warning on '{alias}': {e}");
             }
         }
 
-        let session = FwComSession::open()?;
-        session.remove_all_by_exact_name(PROXIFYRE_TCP_IN_RULE);
-        session.remove_all_by_exact_name(PROXIFYRE_UDP_IN_RULE);
-
+        // 3. Narrowed TCP & UDP Inbound ALLOW restricted strictly to loopback + public unicast IPs.
         session.add_program_allow_rule(
             PROXIFYRE_TCP_IN_RULE,
             trimmed,
             NET_FW_IP_PROTOCOL_TCP.0,
+            PROXIFYRE_ALLOWED_INBOUND_REMOTES,
         )?;
         session.add_program_allow_rule(
             PROXIFYRE_UDP_IN_RULE,
             trimmed,
             NET_FW_IP_PROTOCOL_UDP.0,
+            PROXIFYRE_ALLOWED_INBOUND_REMOTES,
         )?;
 
         self.last_proxifyre_exe = Some(trimmed.to_string());
-        info!("Ensured ProxiFyre TCP/UDP Inbound Allow firewall rules for '{trimmed}'");
+        info!(
+            "Ensured hardened ProxiFyre firewall rules for '{trimmed}' (virtual_if_blocks={})",
+            valid_virt_ifs.len()
+        );
         Ok(())
+    }
+
+    /// Remove all `Lark-Managed-ProxiFyre-*` rules when interception stops so zero firewall
+    /// allow rules linger while VPN is disconnected.
+    pub fn remove_proxifyre_inbound_rules(&mut self) -> usize {
+        self.last_proxifyre_exe = None;
+        delete_firewall_rules_with_prefix(PROXIFYRE_RULE_PREFIX)
+    }
+
+    pub fn cleanup_proxifyre_inbound_rules_static() -> usize {
+        delete_firewall_rules_with_prefix(PROXIFYRE_RULE_PREFIX)
     }
 
     /// Create or remove `Lark-Managed-InboundBlock-<alias>` rules blocking inbound exposure
@@ -743,8 +804,8 @@ impl WfpManager {
         // is NEVER aborted by a ProxiFyre path or COM Firewall error.
         if !req.block_active {
             if let Some(ref exe) = req.proxifyre_exe_path {
-                if !exe.trim().is_empty() {
-                    self.ensure_proxifyre_inbound_allow(exe)?;
+                if !exe.trim().is_empty() && self.last_proxifyre_exe.is_none() {
+                    self.ensure_proxifyre_inbound_allow(exe, &[])?;
                 }
             }
         }
@@ -1301,11 +1362,13 @@ impl FwComSession {
         rule_name: &str,
         program_path: &str,
         protocol: i32,
+        remote_ranges: &str,
     ) -> Result<(), String> {
         let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
         let name_bstr = BSTR::from(rule_name);
         let app_bstr = BSTR::from(program_path);
+        let remote_bstr = BSTR::from(remote_ranges);
         unsafe {
             rule.SetName(&name_bstr)
                 .map_err(|e| format!("INetFwRule::SetName('{rule_name}') failed: {e}"))?;
@@ -1318,6 +1381,8 @@ impl FwComSession {
                 .map_err(|e| format!("INetFwRule::SetDirection failed: {e}"))?;
             rule.SetAction(NET_FW_ACTION_ALLOW)
                 .map_err(|e| format!("INetFwRule::SetAction failed: {e}"))?;
+            rule.SetRemoteAddresses(&remote_bstr)
+                .map_err(|e| format!("INetFwRule::SetRemoteAddresses failed: {e}"))?;
             rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
                 .map_err(|e| format!("INetFwRule::SetProfiles failed: {e}"))?;
             rule.SetEnabled(VARIANT_TRUE)
@@ -1327,6 +1392,75 @@ impl FwComSession {
                 .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
         }
         Ok(())
+    }
+
+    fn add_program_interface_inbound_block_rule(
+        &self,
+        rule_name: &str,
+        program_path: &str,
+        alias: &str,
+    ) -> Result<(), String> {
+        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
+
+        let psa = unsafe { SafeArrayCreateVector(VT_VARIANT, 0, 1) };
+        if psa.is_null() {
+            return Err("SafeArrayCreateVector(VT_VARIANT) returned null".to_string());
+        }
+
+        let elem_var = VARIANT::from(BSTR::from(alias));
+        let index: i32 = 0;
+        let put_res = unsafe {
+            SafeArrayPutElement(
+                psa,
+                &index,
+                (&elem_var as *const VARIANT).cast::<c_void>(),
+            )
+        };
+        drop(elem_var);
+        if let Err(e) = put_res {
+            let _ = unsafe { SafeArrayDestroy(psa) };
+            return Err(format!(
+                "SafeArrayPutElement(interface='{alias}') failed: {e}"
+            ));
+        }
+
+        let mut raw_array_var = *VARIANT::default().as_raw();
+        raw_array_var.Anonymous.Anonymous.vt = VT_ARRAY.0 | VT_VARIANT.0;
+        raw_array_var.Anonymous.Anonymous.Anonymous.parray = psa.cast();
+        let array_var = unsafe { VARIANT::from_raw(raw_array_var) };
+
+        let name_bstr = BSTR::from(rule_name);
+        let app_bstr = BSTR::from(program_path);
+        let cfg_res = (|| -> Result<(), String> {
+            unsafe {
+                rule.SetName(&name_bstr)
+                    .map_err(|e| format!("INetFwRule::SetName('{rule_name}') failed: {e}"))?;
+                rule.SetApplicationName(&app_bstr).map_err(|e| {
+                    format!("INetFwRule::SetApplicationName('{program_path}') failed: {e}")
+                })?;
+                rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)
+                    .map_err(|e| format!("INetFwRule::SetProtocol failed: {e}"))?;
+                rule.SetDirection(NET_FW_RULE_DIR_IN)
+                    .map_err(|e| format!("INetFwRule::SetDirection failed: {e}"))?;
+                rule.SetAction(NET_FW_ACTION_BLOCK)
+                    .map_err(|e| format!("INetFwRule::SetAction failed: {e}"))?;
+                rule.SetInterfaces(&array_var).map_err(|e| {
+                    format!("INetFwRule::SetInterfaces('{alias}') failed: {e}")
+                })?;
+                rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+                    .map_err(|e| format!("INetFwRule::SetProfiles failed: {e}"))?;
+                rule.SetEnabled(VARIANT_TRUE)
+                    .map_err(|e| format!("INetFwRule::SetEnabled failed: {e}"))?;
+                self.rules
+                    .Add(&rule)
+                    .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
+            }
+            Ok(())
+        })();
+
+        drop(array_var);
+        cfg_res
     }
 
     fn add_program_ks_block_rule(
@@ -1732,5 +1866,61 @@ mod tests {
         // Opening INetFwPolicy2 for read/inspection works even non-elevated.
         let session = FwComSession::open();
         assert!(session.is_ok(), "FwComSession::open failed: {:?}", session.err());
+    }
+
+    #[test]
+    fn proxifyre_inbound_remote_allowlist_excludes_all_private_lan_cgnat_and_link_local_ips() {
+        use std::net::Ipv4Addr;
+
+        let allowed_v4_ranges: Vec<(u32, u32)> = PROXIFYRE_ALLOWED_INBOUND_REMOTES
+            .split(',')
+            .filter_map(|part| {
+                let (lo, hi) = part.split_once('-')?;
+                let a = u32::from(lo.parse::<Ipv4Addr>().ok()?);
+                let b = u32::from(hi.parse::<Ipv4Addr>().ok()?);
+                assert!(a <= b, "inverted IPv4 range: {part}");
+                Some((a, b))
+            })
+            .collect();
+        assert_eq!(allowed_v4_ranges.len(), 6);
+
+        let is_allowed_v4 = |ip: Ipv4Addr| -> bool {
+            let n = u32::from(ip);
+            allowed_v4_ranges.iter().any(|&(lo, hi)| n >= lo && n <= hi)
+        };
+
+        // Loopback + public internet target IPs (used by ProxiFyre socket redirection) MUST be allowed:
+        for allowed_ip in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(77, 88, 8, 8),
+            Ipv4Addr::new(140, 82, 121, 4),
+            Ipv4Addr::new(223, 255, 255, 254),
+        ] {
+            assert!(is_allowed_v4(allowed_ip), "expected {allowed_ip} to be allowed");
+        }
+
+        // All RFC1918 LAN, CGNAT/Tailscale, Link-Local, 0.0.0.0/8, and Multicast/Broadcast MUST be excluded:
+        for blocked_ip in [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 255, 255, 254),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 100, 100, 100),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 168, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 100),
+            Ipv4Addr::new(224, 0, 0, 251),
+            Ipv4Addr::new(255, 255, 255, 255),
+        ] {
+            assert!(
+                !is_allowed_v4(blocked_ip),
+                "private/LAN/CGNAT/multicast IP {blocked_ip} must NOT be in PROXIFYRE_ALLOWED_INBOUND_REMOTES"
+            );
+        }
+        assert!(PROXIFYRE_BLOCKED_LAN_REMOTES.contains("LocalSubnet"));
     }
 }

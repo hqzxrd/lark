@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::UdpDiagnosticsReport;
 
-/// Generic virtual / tunnel / loopback adapter keywords.
+/// Generic virtual / tunnel / corporate VPN / loopback adapter keywords.
 /// Optional modules may supply additional keywords via `extra_virtual_keywords`.
 const GENERIC_VIRTUAL_KEYWORDS: &[&str] = &[
     "hyper-v",
@@ -18,11 +18,48 @@ const GENERIC_VIRTUAL_KEYWORDS: &[&str] = &[
     "wintun",
     "wireguard",
     "tap-",
+    "tap0901",
+    "openvpn",
     "loopback",
     "vmware",
     "virtualbox",
     "teredo",
     "isatap",
+    "cisco anyconnect",
+    "cisco secure client",
+    "anyconnect",
+    "vpnva",
+    "pangp",
+    "palo alto",
+    "globalprotect",
+    "fortinet",
+    "fortissl",
+    "forticlient",
+    "tailscale",
+    "zerotier",
+    "vipnet",
+    "continent",
+    "континент",
+    "check point",
+    "checkpoint",
+    "juniper",
+    "pulse secure",
+    "ivanti",
+    "zscaler",
+    "cloudflare",
+    "amnezia",
+    "sing-box",
+    "tun2socks",
+    "nekoray",
+    "nekobox",
+    "hiddify",
+    "outline",
+    "radmin vpn",
+    "hamachi",
+    "nordlynx",
+    "protonvpn",
+    "mullvad",
+    "clash",
 ];
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -149,6 +186,247 @@ pub fn disable_windows_udp_offload_elevated() -> AppResult<()> {
     #[cfg(not(windows))]
     {
         Ok(())
+    }
+}
+
+struct NetWatcherSignal {
+    dirty: std::sync::Mutex<bool>,
+    stopped: std::sync::atomic::AtomicBool,
+    cv: std::sync::Condvar,
+}
+
+impl NetWatcherSignal {
+    fn new() -> Self {
+        Self {
+            dirty: std::sync::Mutex::new(false),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn request_stop(&self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut dirty) = self.dirty.lock() {
+            *dirty = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn trigger(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        if let Ok(mut dirty) = self.dirty.lock() {
+            *dirty = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait_debounced(&self) -> bool {
+        const FALLBACK_POLL: Duration = Duration::from_secs(30);
+        const DEBOUNCE: Duration = Duration::from_millis(300);
+        const MAX_DEBOUNCE: Duration = Duration::from_millis(1_500);
+
+        if self.is_stopped() {
+            return false;
+        }
+
+        let Ok(mut dirty) = self.dirty.lock() else {
+            std::thread::sleep(FALLBACK_POLL);
+            return !self.is_stopped();
+        };
+
+        if !*dirty && !self.is_stopped() {
+            dirty = match self.cv.wait_timeout(dirty, FALLBACK_POLL) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+
+        if self.is_stopped() {
+            return false;
+        }
+        if !*dirty {
+            return true;
+        }
+
+        let burst_start = std::time::Instant::now();
+        loop {
+            *dirty = false;
+            if self.is_stopped() {
+                return false;
+            }
+            let remaining_cap = MAX_DEBOUNCE.saturating_sub(burst_start.elapsed());
+            if remaining_cap.is_zero() {
+                break;
+            }
+            let wait_for = DEBOUNCE.min(remaining_cap);
+            dirty = match self.cv.wait_timeout(dirty, wait_for) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+            if self.is_stopped() {
+                return false;
+            }
+            if !*dirty {
+                break;
+            }
+        }
+        true
+    }
+}
+
+/// Reactive Win32 `NotifyRouteChange2` + `NotifyIpInterfaceChange` background watcher
+/// that coalesces adapter/route bursts (Wi-Fi <-> Ethernet roaming, corporate VPN connect/disconnect)
+/// and invokes `on_change`. Automatically unregisters and joins on drop.
+pub struct NetworkChangeWatcher {
+    signal: std::sync::Arc<NetWatcherSignal>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NetworkChangeWatcher {
+    pub fn start<F>(on_change: F) -> AppResult<Self>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let signal = std::sync::Arc::new(NetWatcherSignal::new());
+        let signal_thread = std::sync::Arc::clone(&signal);
+        let cb: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(on_change);
+
+        let handle = std::thread::Builder::new()
+            .name("lark-net-watcher".to_string())
+            .spawn(move || {
+                run_network_watcher_loop(signal_thread, cb);
+            })
+            .map_err(|e| AppError::Network(format!("Failed to spawn network watcher thread: {e}")))?;
+
+        Ok(Self {
+            signal,
+            join: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.signal.request_stop();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for NetworkChangeWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(windows)]
+fn run_network_watcher_loop(
+    signal: std::sync::Arc<NetWatcherSignal>,
+    on_change: std::sync::Arc<dyn Fn() + Send + Sync>,
+) {
+    use std::ffi::c_void;
+    use tracing::{info, warn};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2, NotifyIpInterfaceChange, NotifyRouteChange2, MIB_IPFORWARD_ROW2,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    struct MibNotifyGuard(HANDLE);
+    impl Drop for MibNotifyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0 .0.is_null() {
+                // SAFETY: `CancelMibChangeNotify2` synchronously unregisters and waits for any
+                // in-flight OS callbacks to complete before returning.
+                let _ = unsafe { CancelMibChangeNotify2(self.0) };
+                self.0 = HANDLE::default();
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_route_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPFORWARD_ROW2,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            // SAFETY: `caller_context` points to `signal`, which strictly outlives `_route_guard`.
+            let sig = &*(caller_context.cast::<NetWatcherSignal>());
+            sig.trigger();
+        }
+    }
+
+    unsafe extern "system" fn on_interface_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            // SAFETY: `caller_context` points to `signal`, which strictly outlives `_iface_guard`.
+            let sig = &*(caller_context.cast::<NetWatcherSignal>());
+            sig.trigger();
+        }
+    }
+
+    let ctx_ptr = std::sync::Arc::as_ptr(&signal).cast::<c_void>();
+
+    let mut route_handle = HANDLE::default();
+    let route_status = unsafe {
+        NotifyRouteChange2(
+            AF_UNSPEC,
+            Some(on_route_change),
+            ctx_ptr,
+            false,
+            &mut route_handle,
+        )
+    };
+    let _route_guard = if route_status == ERROR_SUCCESS {
+        info!("Registered Win32 NotifyRouteChange2 watcher for physical adapter binding");
+        Some(MibNotifyGuard(route_handle))
+    } else {
+        warn!("NotifyRouteChange2 registration failed: {:?}", route_status);
+        None
+    };
+
+    let mut iface_handle = HANDLE::default();
+    let iface_status = unsafe {
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(on_interface_change),
+            Some(ctx_ptr),
+            false,
+            &mut iface_handle,
+        )
+    };
+    let _iface_guard = if iface_status == ERROR_SUCCESS {
+        info!("Registered Win32 NotifyIpInterfaceChange watcher for physical adapter binding");
+        Some(MibNotifyGuard(iface_handle))
+    } else {
+        warn!(
+            "NotifyIpInterfaceChange registration failed: {:?}",
+            iface_status
+        );
+        None
+    };
+
+    while signal.wait_debounced() {
+        on_change();
+    }
+}
+
+#[cfg(not(windows))]
+fn run_network_watcher_loop(
+    signal: std::sync::Arc<NetWatcherSignal>,
+    on_change: std::sync::Arc<dyn Fn() + Send + Sync>,
+) {
+    while signal.wait_debounced() {
+        on_change();
     }
 }
 
@@ -1708,11 +1986,30 @@ mod tests {
             "Wintun Userspace Tunnel",
             &[]
         ));
-        assert!(!is_virtual_adapter_name(
-            "Wi-Fi",
-            "Intel(R) Wi-Fi 6E AX211 160MHz",
-            &[]
-        ));
+        for (alias, desc) in [
+            ("Ethernet 4", "Fortinet SSL VPN Virtual Ethernet Adapter"),
+            ("Ethernet 5", "PANGP Virtual Ethernet Adapter"),
+            ("OpenVPN DCO", "OpenVPN Data Channel Offload"),
+            ("Cisco", "Cisco Secure Client Virtual Miniport Adapter for Windows x64"),
+            ("ViPNet", "ViPNet VPN Adapter"),
+            ("Tailscale", "Tailscale Tunnel"),
+        ] {
+            assert!(
+                is_virtual_adapter_name(alias, desc, &[]),
+                "expected virtual classification for {alias} / {desc}"
+            );
+        }
+        for (alias, desc) in [
+            ("Wi-Fi", "Intel(R) Wi-Fi 6E AX211 160MHz"),
+            ("Ethernet", "Realtek PCIe GbE Family Controller"),
+            ("Ethernet 2", "Broadcom NetXtreme Gigabit Ethernet"),
+            ("Беспроводная сеть", "Qualcomm Atheros QCA61x4A Wireless Network Adapter"),
+        ] {
+            assert!(
+                !is_virtual_adapter_name(alias, desc, &[]),
+                "physical NIC must NOT be classified as virtual: {alias} / {desc}"
+            );
+        }
 
         let extra = vec!["custom-vpn-adapter".to_string()];
         assert!(is_virtual_adapter_name(

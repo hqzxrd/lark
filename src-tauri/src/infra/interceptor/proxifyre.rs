@@ -781,6 +781,19 @@ impl AppInterceptor for ProxiFyreInterceptor {
 
         let excludes = build_excludes(settings, module_hooks, recursive_globs);
         let start_service = !proxies.is_empty();
+        let virtual_interface_aliases = if start_service {
+            crate::infra::network::list_adapters(&module_hooks.virtual_adapter_keywords)
+                .map(|adapters| {
+                    adapters
+                        .into_iter()
+                        .filter(|a| a.is_virtual)
+                        .map(|a| a.alias)
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let apply_req = InterceptorApplyRequest {
             proxifyre_config_path: config_str,
@@ -790,6 +803,7 @@ impl AppInterceptor for ProxiFyreInterceptor {
             proxies,
             start_service,
             block_inbound_interfaces: module_hooks.block_inbound_interfaces.clone(),
+            virtual_interface_aliases,
         };
 
         info!(

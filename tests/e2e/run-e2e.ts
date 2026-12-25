@@ -836,6 +836,40 @@ async function main(): Promise<void> {
       await quicSwitch.click();
       await sleep(150);
       await quicSwitch.click();
+
+      const physBindSwitch = page.getByRole("switch", {
+        name: "Привязывать к физическому адаптеру",
+        exact: true,
+      });
+      assert(
+        (await physBindSwitch.getAttribute("aria-checked")) === "true",
+        "Expected bindPhysicalInterface switch to default to true"
+      );
+      await physBindSwitch.click();
+      await sleep(120);
+      assert(
+        (await physBindSwitch.getAttribute("aria-checked")) === "false",
+        "Expected bindPhysicalInterface switch to toggle off"
+      );
+      await physBindSwitch.click();
+      await sleep(120);
+
+      const protectedDnsSwitch = page.getByRole("switch", {
+        name: "Защищённый DNS (DoH)",
+        exact: true,
+      });
+      assert(
+        (await protectedDnsSwitch.getAttribute("aria-checked")) === "false",
+        "Expected protectedDns switch to default to false"
+      );
+      await protectedDnsSwitch.click();
+      await sleep(120);
+      assert(
+        (await protectedDnsSwitch.getAttribute("aria-checked")) === "true",
+        "Expected protectedDns switch to toggle on"
+      );
+      await protectedDnsSwitch.click();
+      await sleep(120);
       await assertHealthyUi("Settings -> Network tab");
 
       // Diagnostics tab: UDP diagnostics + mihomo log viewer

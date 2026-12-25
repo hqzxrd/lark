@@ -5,10 +5,14 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
-use lark_ipc::{DirtyState, NrptPolicyRequest, NRPT_MANAGED_TAG};
+use lark_ipc::{
+    DirtyState, NrptPolicyRequest, NRPT_MANAGED_TAG, NRPT_PROTECTED_DNS_TAG,
+    NRPT_SCOPE_PROTECTED_DNS,
+};
 use tracing::{info, warn};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -562,9 +566,33 @@ pub fn count_managed_rules() -> usize {
         .count()
 }
 
-/// Delete ONLY NRPT subkeys whose `Comment` starts with `Lark-NRPT-Managed`.
-/// Corporate or OS-managed NRPT entries are never touched.
+#[derive(Default)]
+struct ScopedNrptCache {
+    module_rules: Vec<(String, Vec<String>)>,
+    protected_dns_rules: Vec<(String, Vec<String>)>,
+}
+
+fn scoped_nrpt_cache() -> &'static Mutex<ScopedNrptCache> {
+    static CACHE: OnceLock<Mutex<ScopedNrptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ScopedNrptCache::default()))
+}
+
+fn is_protected_dns_scope(scope: Option<&str>) -> bool {
+    scope.is_some_and(|s| s.trim().eq_ignore_ascii_case(NRPT_SCOPE_PROTECTED_DNS))
+}
+
+/// Delete ONLY NRPT subkeys whose `Comment` starts with `Lark-NRPT-Managed`
+/// (covering both optional module NRPT rules and base Protected DNS NRPT rules),
+/// and reset in-memory scoped NRPT state.
 pub fn clear_managed_rules() -> Result<usize, String> {
+    if let Ok(mut cache) = scoped_nrpt_cache().lock() {
+        cache.module_rules.clear();
+        cache.protected_dns_rules.clear();
+    }
+    clear_managed_registry_subkeys()
+}
+
+fn clear_managed_registry_subkeys() -> Result<usize, String> {
     let root = match open_hklm(NRPT_ROOT_SUBKEY, KEY_ALL_ACCESS) {
         Ok(k) => k,
         Err(_) => {
@@ -644,7 +672,40 @@ fn validate_dns_servers(servers: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Apply or clear Lark-managed NRPT policy rules cleanly, flush DNS cache, and record dirty state.
+fn compose_scoped_nrpt_plan(
+    module_rules: &[(String, Vec<String>)],
+    protected_dns_rules: &[(String, Vec<String>)],
+) -> Vec<(String, &'static str, String, Vec<String>)> {
+    let protected_has_catch_all = protected_dns_rules.iter().any(|(ns, _)| ns == ".");
+    let mut plan = Vec::with_capacity(module_rules.len() + protected_dns_rules.len());
+
+    for (idx, (ns, servers)) in module_rules.iter().enumerate() {
+        if protected_has_catch_all && ns == "." {
+            // Suppress module catch-all while Protected DNS owns `.` -> `127.0.0.1`
+            // so Dnscache never evaluates two competing `.` NRPT rules.
+            continue;
+        }
+        plan.push((
+            format!(r"{NRPT_ROOT_SUBKEY}\Lark-NRPT-{idx}"),
+            NRPT_MANAGED_TAG,
+            ns.clone(),
+            servers.clone(),
+        ));
+    }
+    for (idx, (ns, servers)) in protected_dns_rules.iter().enumerate() {
+        plan.push((
+            format!(r"{NRPT_ROOT_SUBKEY}\Lark-NRPT-ProtectedDns-{idx}"),
+            NRPT_PROTECTED_DNS_TAG,
+            ns.clone(),
+            servers.clone(),
+        ));
+    }
+    plan
+}
+
+/// Apply or clear Lark-managed NRPT policy rules cleanly, composing optional module rules
+/// (`scope = None` / `"module"`) with base Protected DNS rules (`scope = Some("protected-dns")`)
+/// without clobbering or creating duplicate `"."` catch-all rules in Windows `Dnscache`.
 pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
     // Validate ALL requested rules upfront BEFORE mutating or clearing active Registry entries.
     let mut validated = Vec::new();
@@ -657,20 +718,33 @@ pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
         }
     }
 
-    // Clear previous Lark-managed rules only after validation succeeded.
-    let cleared = clear_managed_rules()?;
+    let is_protected = is_protected_dns_scope(req.scope.as_deref());
+
+    let render_plan: Vec<(String, &'static str, String, Vec<String>)> = {
+        let mut cache = scoped_nrpt_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if is_protected {
+            cache.protected_dns_rules = validated;
+        } else {
+            cache.module_rules = validated;
+        }
+        compose_scoped_nrpt_plan(&cache.module_rules, &cache.protected_dns_rules)
+    };
+
+    // Clear previous Lark-managed registry subkeys only after validation succeeded.
+    let cleared = clear_managed_registry_subkeys()?;
 
     let mut created = 0usize;
-    if !validated.is_empty() {
+    if !render_plan.is_empty() {
         let _root = create_hklm(NRPT_ROOT_SUBKEY, KEY_ALL_ACCESS)?;
 
-        for (idx, (ns, servers)) in validated.into_iter().enumerate() {
-            let subkey_path = format!(r"{NRPT_ROOT_SUBKEY}\Lark-NRPT-{idx}");
+        for (subkey_path, comment_tag, ns, servers) in render_plan {
             let write_res = (|| -> Result<(), String> {
                 let subkey = create_hklm(&subkey_path, KEY_WRITE)?;
                 // Write Name and GenericDNSServers BEFORE enabling ConfigOptions = 8 so Dnscache
                 // never observes a half-populated NRPT rule (prevents Event ID 1023).
-                write_reg_sz(subkey.0, "Comment", NRPT_MANAGED_TAG)?;
+                write_reg_sz(subkey.0, "Comment", comment_tag)?;
                 write_reg_dword(subkey.0, "Version", 2u32)?;
                 write_reg_multi_sz(subkey.0, "Name", &[ns.as_str()])?;
                 write_reg_sz(subkey.0, "GenericDNSServers", &servers.join(";"))?;
@@ -782,5 +856,32 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn composes_module_and_protected_dns_nrpt_without_duplicate_catch_all() {
+        let module_rules = vec![
+            (".".to_string(), vec!["192.168.1.1".to_string()]),
+            (".corp.internal".to_string(), vec!["10.10.0.53".to_string()]),
+        ];
+        let protected_rules = vec![(".".to_string(), vec!["127.0.0.1".to_string()])];
+
+        let both = compose_scoped_nrpt_plan(&module_rules, &protected_rules);
+        assert_eq!(both.len(), 2);
+        // Module domain suffix stays pinned to module DNS with NRPT_MANAGED_TAG:
+        assert_eq!(both[0].1, NRPT_MANAGED_TAG);
+        assert_eq!(both[0].2, ".corp.internal");
+        assert_eq!(both[0].3, vec!["10.10.0.53"]);
+        // Catch-all `.` is owned solely by Protected DNS (`127.0.0.1`) with NRPT_PROTECTED_DNS_TAG:
+        assert_eq!(both[1].1, NRPT_PROTECTED_DNS_TAG);
+        assert_eq!(both[1].2, ".");
+        assert_eq!(both[1].3, vec!["127.0.0.1"]);
+
+        // Once Protected DNS disconnects (`protected_rules = []`), module catch-all `.` is restored!
+        let restored = compose_scoped_nrpt_plan(&module_rules, &[]);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].2, ".");
+        assert_eq!(restored[0].3, vec!["192.168.1.1"]);
+        assert_eq!(restored[1].2, ".corp.internal");
     }
 }

@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
+use lark_ipc::{NrptPolicyRequest, NrptZoneRule, ServiceRequest, NRPT_SCOPE_PROTECTED_DNS};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::core::config_generator::{
-    generate_mihomo_config_with_geodb, normalize_domain_suffix, validate_and_normalize_ipv4_cidr,
-    validate_and_normalize_ipv6_cidr, GeoDbStatus, MihomoConfigInput,
+    generate_mihomo_config_with_options, is_loopback_server, normalize_domain_suffix,
+    validate_and_normalize_ipv4_cidr, validate_and_normalize_ipv6_cidr, GeoDbStatus,
+    MihomoConfigInput,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::{
@@ -31,8 +33,9 @@ use crate::infra::mihomo::{
     MihomoClient, MihomoProcess, MihomoStreamHandle,
 };
 use crate::infra::network::{
-    disable_windows_system_proxy, disable_windows_udp_offload_elevated, find_tcp_port_owner,
-    is_windows_udp_offload_enabled, read_windows_system_proxy, run_udp_diagnostics,
+    detect_physical_adapter, disable_windows_system_proxy, disable_windows_udp_offload_elevated,
+    find_tcp_port_owner, is_windows_udp_offload_enabled, list_adapters, read_windows_system_proxy,
+    run_udp_diagnostics, NetworkChangeWatcher,
 };
 use crate::infra::processes::{
     extract_icon_data_url, list_running_processes, normalize_target_for_path,
@@ -101,6 +104,10 @@ struct LiveRuntime {
     latency_poller: Option<JoinHandle<()>>,
     interceptor_state: InterceptorState,
     kill_switch_blocked: bool,
+    bound_physical_interface: Option<String>,
+    bound_virtual_interfaces: Vec<String>,
+    protected_dns_active: bool,
+    protected_dns_warning: Option<HealthWarning>,
     last_connections: Vec<EnrichedConnection>,
     last_traffic: TrafficSample,
     last_mihomo_logs: Vec<String>,
@@ -146,6 +153,7 @@ pub struct Orchestrator {
     /// Short-TTL cache for `netsh int udp show global` so rapid `get_status()` calls never
     /// spawn `netsh.exe` repeatedly during connect/disconnect/UI interactions.
     udp_offload_cache: Arc<StdMutex<Option<(Instant, bool)>>>,
+    net_watcher: StdMutex<Option<NetworkChangeWatcher>>,
     event_sink: Arc<RwLock<Option<Arc<dyn RuntimeEventSink>>>>,
 }
 
@@ -265,6 +273,7 @@ impl Orchestrator {
             last_service_connected: AtomicBool::new(false),
             reload_generation: Arc::new(AtomicU64::new(0)),
             udp_offload_cache: Arc::new(StdMutex::new(None)),
+            net_watcher: StdMutex::new(None),
             event_sink: Arc::new(RwLock::new(None)),
         });
 
@@ -283,6 +292,25 @@ impl Orchestrator {
         }
 
         if let Some(runner) = self.weak_self.upgrade() {
+            if !is_isolated_test_mode() {
+                if let Ok(mut guard) = self.net_watcher.lock() {
+                    if guard.is_none() {
+                        let weak = self.weak_self.clone();
+                        match NetworkChangeWatcher::start(move || {
+                            if let Some(orch) = weak.upgrade() {
+                                let orch_clone = Arc::clone(&orch);
+                                orch.spawn_async(async move {
+                                    orch_clone.handle_network_change_event().await;
+                                });
+                            }
+                        }) {
+                            Ok(watcher) => *guard = Some(watcher),
+                            Err(err) => warn!("Could not start physical adapter watcher: {err}"),
+                        }
+                    }
+                }
+            }
+
             let this = runner.clone();
             runner.spawn_async(async move {
                 if this.live.read().await.mihomo_version.is_none() {
@@ -457,6 +485,9 @@ impl Orchestrator {
             let live = self.live.read().await;
             let mut warnings = self.startup_warnings.clone();
             warnings.extend(live.interceptor_state.warnings.iter().cloned());
+            if let Some(ref dns_warn) = live.protected_dns_warning {
+                warnings.push(dns_warn.clone());
+            }
             RuntimeStatus {
                 state: live.connection_state,
                 active_profile_id,
@@ -608,7 +639,7 @@ impl Orchestrator {
 
             // Preserve runtime-specific warnings (e.g. APP_TARGET_UNRESOLVED, INTERCEPTOR_DEGRADED);
             // SCM-derived warnings are recomputed freshly below from `svc_status`.
-            let runtime_warnings: Vec<HealthWarning> = live
+            let mut runtime_warnings: Vec<HealthWarning> = live
                 .interceptor_state
                 .warnings
                 .iter()
@@ -623,6 +654,14 @@ impl Orchestrator {
                 })
                 .cloned()
                 .collect();
+            if matches!(
+                live.connection_state,
+                ConnectionState::Connected | ConnectionState::Degraded
+            ) {
+                if let Some(ref dns_warn) = live.protected_dns_warning {
+                    runtime_warnings.push(dns_warn.clone());
+                }
+            }
 
             (
                 live.connection_state,
@@ -957,9 +996,67 @@ impl Orchestrator {
         }
 
         let modules_for_hooks = Arc::clone(&self.modules);
-        let module_hooks = tokio::task::spawn_blocking(move || modules_for_hooks.collect_hooks())
+        let mut module_hooks = tokio::task::spawn_blocking(move || modules_for_hooks.collect_hooks())
             .await
             .unwrap_or_default();
+
+        let (resolved_phys_alias, resolved_virt_aliases) = {
+            let need_phys = settings.bind_physical_interface
+                && module_hooks
+                    .outbound_interface_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                && !is_loopback_server(&profile.server);
+            let need_virt = app_rules.iter().any(|r| r.enabled);
+            if need_phys || need_virt {
+                let extra_kw = module_hooks.virtual_adapter_keywords.clone();
+                tokio::task::spawn_blocking(move || {
+                    let phys = if need_phys {
+                        detect_physical_adapter(&extra_kw)
+                            .ok()
+                            .flatten()
+                            .map(|a| a.alias)
+                    } else {
+                        None
+                    };
+                    let virt = if need_virt {
+                        let mut v: Vec<String> = list_adapters(&extra_kw)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|a| a.is_virtual)
+                            .map(|a| a.alias)
+                            .collect();
+                        v.sort();
+                        v.dedup();
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    (phys, virt)
+                })
+                .await
+                .unwrap_or((None, Vec::new()))
+            } else {
+                (None, Vec::new())
+            }
+        };
+
+        if let Some(ref phys_alias) = resolved_phys_alias {
+            info!("Binding mihomo outbound & DIRECT-PHYS to physical adapter '{phys_alias}'");
+            module_hooks.outbound_interface_override = Some(phys_alias.clone());
+        }
+        let effective_bound_phys = if is_loopback_server(&profile.server) {
+            None
+        } else {
+            module_hooks
+                .outbound_interface_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
 
         {
             let mut live = self.live.write().await;
@@ -1050,6 +1147,55 @@ impl Orchestrator {
             return Err(err);
         }
 
+        // Optional Protected DNS pre-flight: verify lark-service pipe connectivity and 127.0.0.1:53
+        // availability. Falls back gracefully with a warning instead of blocking VPN connectivity.
+        let (enable_protected_dns, mut protected_dns_warning) = if settings.protected_dns {
+            let svc_for_dns = self.service_client.clone();
+            tokio::task::spawn_blocking(move || {
+                let svc_st = svc_for_dns.query_status(None);
+                if !svc_st.pipe_connected {
+                    return (
+                        false,
+                        Some(HealthWarning {
+                            code: "PROTECTED_DNS_SERVICE_UNAVAILABLE".to_string(),
+                            title: "Защищённый DNS не активен (требуется lark-service)".to_string(),
+                            detail: "Для переключения системного DNS через Windows NRPT установите и запустите службу lark-service на вкладке «Настройки → Компоненты». VPN подключён с обычным системным DNS."
+                                .to_string(),
+                            severity: HealthSeverity::Warn,
+                        }),
+                    );
+                }
+                let tcp_busy =
+                    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 53)).is_err();
+                let udp_busy =
+                    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 53)).is_err();
+                if tcp_busy || udp_busy {
+                    let proto = if tcp_busy { "TCP" } else { "UDP" };
+                    let owner_info = find_tcp_port_owner(53)
+                        .map(|(pid, name)| format!("процессом {name} (PID {pid})"))
+                        .unwrap_or_else(|| "другой службой или программой".to_string());
+                    return (
+                        false,
+                        Some(HealthWarning {
+                            code: "PROTECTED_DNS_PORT_BUSY".to_string(),
+                            title: format!(
+                                "Защищённый DNS не активен (порт {proto} 127.0.0.1:53 занят)"
+                            ),
+                            detail: format!(
+                                "Локальный DNS-порт 127.0.0.1:53 уже занят {owner_info}. Закройте сторонний DNS-фильтр (например, AdGuard / YogaDNS / ICS) или отключите «Защищённый DNS». VPN подключён с обычным системным DNS."
+                            ),
+                            severity: HealthSeverity::Warn,
+                        }),
+                    );
+                }
+                (true, None)
+            })
+            .await
+            .unwrap_or((false, None))
+        } else {
+            (false, None)
+        };
+
         // Auto-clear stale loopback Windows System Proxy (e.g. left enabled by v2rayN)
         // so per-app interception works out-of-the-box in one click without extra prompts.
         if !is_isolated_test_mode() {
@@ -1138,7 +1284,7 @@ impl Orchestrator {
         .await
         .unwrap_or_else(|_| GeoDbStatus::all_present());
 
-        let mut generated = match generate_mihomo_config_with_geodb(
+        let mut generated = match generate_mihomo_config_with_options(
             &MihomoConfigInput {
                 profile: &profile,
                 settings: &settings,
@@ -1153,6 +1299,7 @@ impl Orchestrator {
                 external_profiles: &profiles,
             },
             geo_db_status,
+            enable_protected_dns,
         ) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -1228,7 +1375,7 @@ impl Orchestrator {
                                 generated.profile_proxy_names.len()
                             );
                             attempt_with_externals = false;
-                            if let Ok(minimal_cfg) = generate_mihomo_config_with_geodb(
+                            if let Ok(minimal_cfg) = generate_mihomo_config_with_options(
                                 &MihomoConfigInput {
                                     profile: &profile,
                                     settings: &settings,
@@ -1243,6 +1390,7 @@ impl Orchestrator {
                                     external_profiles: &[],
                                 },
                                 geo_db_status,
+                                enable_protected_dns,
                             ) {
                                 generated = minimal_cfg;
                                 continue;
@@ -1286,6 +1434,58 @@ impl Orchestrator {
             "mihomo core ready (version {}, profile '{}', API port {})",
             version, profile.name, api_port
         );
+
+        let mut protected_dns_active = false;
+        if enable_protected_dns {
+            if let Some(dns_err_line) = startup_logs
+                .iter()
+                .find(|line| line.contains("Start DNS server error"))
+                .cloned()
+            {
+                warn!("mihomo Protected DNS listener failed to bind: {dns_err_line}");
+                protected_dns_warning = Some(HealthWarning {
+                    code: "PROTECTED_DNS_PORT_BUSY".to_string(),
+                    title: "Защищённый DNS не активен (ошибка запуска DNS-сервера)".to_string(),
+                    detail: format!(
+                        "Ядро mihomo не смогло открыть 127.0.0.1:53 ({dns_err_line}). Системный DNS оставлен без изменений."
+                    ),
+                    severity: HealthSeverity::Warn,
+                });
+            } else {
+                let svc_for_nrpt = self.service_client.clone();
+                let dirty_path = self.storage.dirty_state_path().to_string_lossy().to_string();
+                let nrpt_res = tokio::task::spawn_blocking(move || {
+                    svc_for_nrpt.send_ok(ServiceRequest::SetNrptPolicy(NrptPolicyRequest {
+                        enabled: true,
+                        rules: vec![NrptZoneRule {
+                            namespace: ".".to_string(),
+                            dns_servers: vec!["127.0.0.1".to_string()],
+                        }],
+                        dirty_state_path: dirty_path,
+                        scope: Some(NRPT_SCOPE_PROTECTED_DNS.to_string()),
+                    }))
+                })
+                .await
+                .map_err(|e| AppError::Service(format!("Protected DNS NRPT worker failed: {e}")))
+                .and_then(|r| r);
+
+                match nrpt_res {
+                    Ok(msg) => {
+                        info!("Protected DNS NRPT catch-all active (127.0.0.1:53 DoH): {msg}");
+                        protected_dns_active = true;
+                    }
+                    Err(err) => {
+                        warn!("Failed to apply Protected DNS NRPT rule: {err}");
+                        protected_dns_warning = Some(HealthWarning {
+                            code: "PROTECTED_DNS_NRPT_FAILED".to_string(),
+                            title: "Не удалось применить NRPT для Защищённого DNS".to_string(),
+                            detail: err.to_string(),
+                            severity: HealthSeverity::Warn,
+                        });
+                    }
+                }
+            }
+        }
 
         // Apply per-app interceptor when any app rules are enabled.
         let has_enabled_apps = app_rules.iter().any(|r| r.enabled);
@@ -1478,6 +1678,10 @@ impl Orchestrator {
             live.connections_stream = Some(connections_stream);
             live.interceptor_state = interceptor_state;
             live.kill_switch_blocked = ks_still_blocked;
+            live.bound_physical_interface = effective_bound_phys;
+            live.bound_virtual_interfaces = resolved_virt_aliases;
+            live.protected_dns_active = protected_dns_active;
+            live.protected_dns_warning = protected_dns_warning;
             live.last_mihomo_logs.clear();
             live.last_error = last_error;
         }
@@ -1563,6 +1767,10 @@ impl Orchestrator {
             live.connection_state = ConnectionState::Disconnected;
             live.interceptor_state.active = false;
             live.kill_switch_blocked = ks_blocked;
+            live.bound_physical_interface = None;
+            live.bound_virtual_interfaces.clear();
+            live.protected_dns_active = false;
+            live.protected_dns_warning = None;
             live.session_auth_password = None;
             live.app_standard_port = None;
             live.app_strict_port = None;
@@ -1584,6 +1792,11 @@ impl Orchestrator {
     }
 
     pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.net_watcher.lock() {
+            if let Some(mut watcher) = guard.take() {
+                watcher.stop();
+            }
+        }
         self.reload_generation.fetch_add(1, Ordering::SeqCst);
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         self.abort_watchdog().await;
@@ -2536,6 +2749,8 @@ impl Orchestrator {
                 settings.active_profile_id = data.settings.active_profile_id.clone();
 
                 data.settings.ru_direct != settings.ru_direct
+                    || data.settings.bind_physical_interface != settings.bind_physical_interface
+                    || data.settings.protected_dns != settings.protected_dns
                     || data.settings.ipv6_policy != settings.ipv6_policy
                     || data.settings.block_quic != settings.block_quic
                     || data.settings.standard_port != settings.standard_port
@@ -3245,14 +3460,129 @@ impl Orchestrator {
         self.emit_status().await;
     }
 
+    async fn clear_protected_dns_nrpt_best_effort(&self) {
+        let svc = self.service_client.clone();
+        let dirty_path = self.storage.dirty_state_path().to_string_lossy().to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            match svc.send_ok(ServiceRequest::SetNrptPolicy(NrptPolicyRequest {
+                enabled: false,
+                rules: Vec::new(),
+                dirty_state_path: dirty_path,
+                scope: Some(NRPT_SCOPE_PROTECTED_DNS.to_string()),
+            })) {
+                Ok(msg) => info!("Cleared Protected DNS NRPT scope: {msg}"),
+                Err(err) => warn!("Could not clear Protected DNS NRPT scope: {err}"),
+            }
+        })
+        .await;
+    }
+
+    async fn handle_network_change_event(self: &Arc<Self>) {
+        let (is_active, prev_phys, prev_virt) = {
+            let live = self.live.read().await;
+            let active = matches!(
+                live.connection_state,
+                ConnectionState::Connected | ConnectionState::Degraded
+            );
+            (
+                active,
+                live.bound_physical_interface.clone(),
+                live.bound_virtual_interfaces.clone(),
+            )
+        };
+        if !is_active {
+            return;
+        }
+
+        let (bind_phys, has_enabled_apps, active_server_is_loopback) = {
+            let data = self.data.read().await;
+            let is_loopback = data
+                .settings
+                .active_profile_id
+                .as_deref()
+                .and_then(|id| data.profiles.iter().find(|p| p.id == id))
+                .is_some_and(|p| is_loopback_server(&p.server));
+            (
+                data.settings.bind_physical_interface,
+                data.app_rules.iter().any(|r| r.enabled),
+                is_loopback,
+            )
+        };
+        if (!bind_phys || active_server_is_loopback) && !has_enabled_apps {
+            return;
+        }
+
+        let modules_ref = Arc::clone(&self.modules);
+        let probed = tokio::task::spawn_blocking(move || {
+            let hooks = modules_ref.collect_hooks();
+            let module_owns_iface = hooks
+                .outbound_interface_override
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let desired_phys = if active_server_is_loopback {
+                None
+            } else if module_owns_iface {
+                hooks.outbound_interface_override.clone()
+            } else if bind_phys {
+                detect_physical_adapter(&hooks.virtual_adapter_keywords)
+                    .ok()
+                    .flatten()
+                    .map(|a| a.alias)
+            } else {
+                None
+            };
+            let desired_virt = if has_enabled_apps {
+                let mut v: Vec<String> = list_adapters(&hooks.virtual_adapter_keywords)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.is_virtual)
+                    .map(|a| a.alias)
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            } else {
+                Vec::new()
+            };
+            (module_owns_iface, desired_phys, desired_virt)
+        })
+        .await;
+
+        let Ok((module_owns_iface, desired_phys, desired_virt)) = probed else {
+            return;
+        };
+
+        // Rebind on real physical adapter change (e.g. Wi-Fi <-> Ethernet); never unbind to None
+        // during a transient Wi-Fi drop so traffic cannot fall open onto a virtual VPN adapter.
+        let phys_drifted = !module_owns_iface
+            && !active_server_is_loopback
+            && bind_phys
+            && desired_phys.is_some()
+            && desired_phys != prev_phys;
+        let virt_drifted = has_enabled_apps && desired_virt != prev_virt;
+
+        if phys_drifted || virt_drifted {
+            info!(
+                "Network adapter change detected while connected (phys: {:?} -> {:?}, virt_changed: {}); scheduling reload",
+                prev_phys, desired_phys, virt_drifted
+            );
+            self.schedule_background_reload("network_adapter_changed");
+        }
+    }
+
     async fn stop_streams_and_process(&self) {
         // Extract handles under a brief lock, then drop `live` BEFORE blocking process teardown.
-        let (watchdog, latency_poller, traffic_stream, connections_stream, proc) = {
+        let (watchdog, latency_poller, traffic_stream, connections_stream, proc, had_protected_dns) = {
             let mut live = self.live.write().await;
             let watchdog = live.watchdog.take();
             let latency_poller = live.latency_poller.take();
             let traffic_stream = live.traffic_stream.take();
             let connections_stream = live.connections_stream.take();
+            let had_protected_dns = live.protected_dns_active;
+            live.protected_dns_active = false;
+            live.protected_dns_warning = None;
+            live.bound_physical_interface = None;
+            live.bound_virtual_interfaces.clear();
             live.mihomo_client = None;
             live.session_auth_password = None;
             live.app_standard_port = None;
@@ -3265,7 +3595,14 @@ impl Orchestrator {
             if let Some(ref p) = proc {
                 live.last_mihomo_logs = p.recent_logs();
             }
-            (watchdog, latency_poller, traffic_stream, connections_stream, proc)
+            (
+                watchdog,
+                latency_poller,
+                traffic_stream,
+                connections_stream,
+                proc,
+                had_protected_dns,
+            )
         };
 
         if let Some(handle) = watchdog {
@@ -3279,6 +3616,11 @@ impl Orchestrator {
         }
         if let Some(mut s) = connections_stream {
             s.stop();
+        }
+        // Always release Protected DNS NRPT BEFORE stopping mihomo so Windows Dnscache
+        // is never left pointing at a closed 127.0.0.1:53 port during teardown/reload.
+        if had_protected_dns {
+            self.clear_protected_dns_nrpt_best_effort().await;
         }
         if let Some(mut proc) = proc {
             let _ = tokio::task::spawn_blocking(move || proc.stop()).await;
@@ -3344,6 +3686,10 @@ impl Orchestrator {
 
                 if !mihomo_alive {
                     warn!("Watchdog detected mihomo process exit");
+                    let had_protected_dns = this.live.read().await.protected_dns_active;
+                    if had_protected_dns {
+                        this.clear_protected_dns_nrpt_best_effort().await;
+                    }
                     let mut ks_ok = false;
                     if has_ks {
                         let ks = this.kill_switch.clone();
@@ -3392,6 +3738,10 @@ impl Orchestrator {
                         live.last_connections.clear();
                         live.last_traffic = TrafficSample::default();
                         live.interceptor_state.active = false;
+                        live.bound_physical_interface = None;
+                        live.bound_virtual_interfaces.clear();
+                        live.protected_dns_active = false;
+                        live.protected_dns_warning = None;
                         live.connection_state = ConnectionState::Error;
                         live.kill_switch_blocked = ks_ok;
                         live.last_error = Some(if has_ks && !ks_ok {

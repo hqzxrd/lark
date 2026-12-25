@@ -22,7 +22,7 @@ function resolveRoute(conn: EnrichedConnection): {
   if (chains.includes("PROXY")) {
     return { label: "PROXY", tone: "accent" };
   }
-  if (chains.includes("DIRECT")) {
+  if (chains.includes("DIRECT") || chains.includes("DIRECT-PHYS")) {
     return { label: "DIRECT", tone: "neutral" };
   }
   if (chains.length > 0) {
