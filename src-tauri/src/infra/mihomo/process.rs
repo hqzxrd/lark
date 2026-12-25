@@ -266,38 +266,91 @@ fn parse_semver_prefix(token: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Picks an ephemeral unused port on `127.0.0.1` verified free on both TCP and UDP.
+/// Picks an unused port on `127.0.0.1` verified free on both TCP and UDP.
+///
+/// On Windows 10/11 with Hyper-V / WSL2 / Docker / Windows Sandbox enabled, WinNAT reserves
+/// contiguous 100-port blocks separately for TCP and UDP within the ephemeral range (49152–65535),
+/// so sequential TCP-only `bind(0)` calls can walk into a 600-port UDP exclusion block and fail
+/// with `WSAEACCES (10013)`. We probe OS-ephemeral TCP, then OS-ephemeral UDP, and finally
+/// random ports in the non-ephemeral user range `20000..49000` (outside WinNAT exclusions).
 pub fn pick_free_local_port() -> AppResult<u16> {
-    let mut rejected_tcp = Vec::new();
-    let mut last_udp_err = None;
+    let mut last_err: Option<(u16, String)> = None;
 
-    for _ in 0..16 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
-            AppError::Mihomo(format!("Failed to bind ephemeral loopback port: {err}"))
-        })?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| AppError::Mihomo(format!("Failed to inspect ephemeral port: {err}")))?
-            .port();
+    // 1. Fast path: OS-ephemeral TCP port checked against UDP.
+    {
+        let mut rejected = Vec::new();
+        for _ in 0..8 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
+                AppError::Mihomo(format!("Failed to bind ephemeral loopback port: {err}"))
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|err| AppError::Mihomo(format!("Failed to inspect ephemeral port: {err}")))?
+                .port();
 
-        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(udp) => {
-                drop(udp);
-                drop(listener);
-                return Ok(port);
-            }
-            Err(err) => {
-                last_udp_err = Some((port, err));
-                rejected_tcp.push(listener);
+            match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(udp) => {
+                    drop(udp);
+                    drop(listener);
+                    return Ok(port);
+                }
+                Err(err) => {
+                    last_err = Some((port, format!("UDP bind failed: {err}")));
+                    rejected.push(listener);
+                }
             }
         }
     }
 
-    let detail = last_udp_err
-        .map(|(p, e)| format!(" (last port {p} UDP bind failed: {e})"))
+    // 2. Fallback: OS-ephemeral UDP port (automatically skips Windows UDP exclusion ranges)
+    //    checked against TCP.
+    {
+        let mut rejected = Vec::new();
+        for _ in 0..8 {
+            if let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+                if let Ok(addr) = udp.local_addr() {
+                    let port = addr.port();
+                    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                        Ok(tcp) => {
+                            drop(tcp);
+                            drop(udp);
+                            return Ok(port);
+                        }
+                        Err(err) => {
+                            last_err = Some((port, format!("TCP bind failed: {err}")));
+                            rejected.push(udp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: random high user ports (20000..49000) outside Windows ephemeral exclusions.
+    let mut rand_bytes = [0u8; 64];
+    rand::rngs::OsRng.fill_bytes(&mut rand_bytes);
+    for chunk in rand_bytes.chunks_exact(2) {
+        let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let port = 20_000 + (raw % 29_000);
+        match (
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, port)),
+        ) {
+            (Ok(tcp), Ok(udp)) => {
+                drop(udp);
+                drop(tcp);
+                return Ok(port);
+            }
+            (Err(err), _) => last_err = Some((port, format!("TCP bind failed: {err}"))),
+            (_, Err(err)) => last_err = Some((port, format!("UDP bind failed: {err}"))),
+        }
+    }
+
+    let detail = last_err
+        .map(|(p, e)| format!(" (last port {p}: {e})"))
         .unwrap_or_default();
     Err(AppError::Mihomo(format!(
-        "Failed to allocate a loopback port free on both TCP and UDP after 16 attempts{detail}"
+        "Failed to allocate a loopback port free on both TCP and UDP{detail}"
     )))
 }
 

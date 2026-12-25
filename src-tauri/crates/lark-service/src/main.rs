@@ -287,7 +287,10 @@ impl ServiceRuntime {
     }
 
     fn has_active_session(&self) -> bool {
-        self.interceptor_active || self.nrpt_active || self.persistent_ks_released
+        self.interceptor_active
+            || self.nrpt_active
+            || self.persistent_ks_released
+            || self.wfp.is_dynamic_active()
     }
 
     fn cancel_proxifyre_watch(&mut self) {
@@ -328,6 +331,7 @@ impl ServiceRuntime {
             let ks_req = KillSwitchStateRequest {
                 block_active: true,
                 targets,
+                transient_targets: Vec::new(),
                 proxifyre_exe_path: self.last_proxifyre_exe.clone(),
                 block_inbound_interfaces: Vec::new(),
             };
@@ -394,6 +398,7 @@ impl ServiceRuntime {
             let ks_req = KillSwitchStateRequest {
                 block_active: true,
                 targets: crash_targets,
+                transient_targets: Vec::new(),
                 proxifyre_exe_path: self.last_proxifyre_exe.clone(),
                 block_inbound_interfaces: Vec::new(),
             };
@@ -422,6 +427,9 @@ impl ServiceRuntime {
                     }
                 }
             }
+        } else {
+            // Clear any transient reload-shield WFP blocks if client crashed mid-reload with no KS rules.
+            self.wfp.clear_dynamic_filters();
         }
 
         let cfg_path = self
@@ -2007,6 +2015,17 @@ fn cmd_console() -> Result<(), String> {
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct MockKillSwitchEvent {
+    block_active: bool,
+    targets_count: usize,
+    transient_targets_count: usize,
+    #[serde(default)]
+    transient_paths: Vec<String>,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MockServiceState {
     #[serde(default = "default_true")]
     installed: bool,
@@ -2030,6 +2049,8 @@ struct MockServiceState {
     udp_offload_disabled: bool,
     #[serde(default)]
     recorded_requests: Vec<String>,
+    #[serde(default)]
+    ks_events: Vec<MockKillSwitchEvent>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -2062,6 +2083,7 @@ impl Default for MockServiceState {
             active_nrpt_count: 0,
             udp_offload_disabled: false,
             recorded_requests: Vec::new(),
+            ks_events: Vec::new(),
         }
     }
 }
@@ -2158,6 +2180,17 @@ fn cmd_test_pipe(
             ServiceRequest::SetKillSwitchState(ks) => {
                 st.recorded_requests.push("SetKillSwitchState".to_string());
                 st.wfp_dynamic_active = ks.block_active;
+                let transient_paths: Vec<String> = ks
+                    .transient_targets
+                    .iter()
+                    .flat_map(|t| t.executable_paths.iter().cloned())
+                    .collect();
+                st.ks_events.push(MockKillSwitchEvent {
+                    block_active: ks.block_active,
+                    targets_count: ks.targets.len(),
+                    transient_targets_count: ks.transient_targets.len(),
+                    transient_paths,
+                });
                 ServiceResponse::Ok {
                     message: "Dry-run kill-switch updated".to_string(),
                 }

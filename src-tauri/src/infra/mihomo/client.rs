@@ -362,6 +362,34 @@ impl MihomoClient {
         )))
     }
 
+    /// Hot-reloads the running mihomo configuration via `PUT /configs?force=true` using an
+    /// in-memory YAML payload without killing `mihomo.exe`, interrupting `ProxiFyreService`,
+    /// or prematurely overwriting `runtime/mihomo.yaml` before `mihomo` accepts the new config.
+    pub async fn reload_config_payload(&self, yaml_payload: &str) -> AppResult<()> {
+        let url = format!("{}/configs?force=true", self.base_url);
+        let body = serde_json::json!({
+            "path": "",
+            "payload": yaml_payload,
+        });
+        let resp = self
+            .http
+            .put(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| AppError::Mihomo(format!("PUT /configs?force=true failed: {err}")))?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        let resp_body = resp.text().await.unwrap_or_default();
+        Err(AppError::Mihomo(format!(
+            "PUT /configs?force=true returned HTTP {status}: {resp_body}"
+        )))
+    }
+
     /// Closes all active connections via `DELETE /connections`.
     pub async fn close_all_connections(&self) -> AppResult<()> {
         let url = format!("{}/connections", self.base_url);

@@ -76,6 +76,11 @@ pub struct KillSwitchStateRequest {
     /// When false, dynamic session blocks are released while VPN + interceptor are healthy.
     pub block_active: bool,
     pub targets: Vec<KillSwitchTarget>,
+    /// Optional ephemeral fail-closed targets blocked ONLY in dynamic WFP while `block_active == true`
+    /// (used to shield already-enabled non-Kill-Switch VPN apps during brief ProxiFyreService reloads).
+    /// Never persisted to Windows Firewall rules or crash-recovery Kill-Switch state.
+    #[serde(default)]
+    pub transient_targets: Vec<KillSwitchTarget>,
     /// Path to `ProxiFyre.exe` so inbound allow rules are guaranteed before enabling firewall profiles.
     pub proxifyre_exe_path: Option<String>,
     /// Interfaces to protect from inbound exposure when firewall rules are ensured.

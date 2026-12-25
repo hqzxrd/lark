@@ -144,18 +144,26 @@ pub fn generate_mihomo_config_with_options(
         YamlValue::String(input.api_secret.to_string()),
     );
 
-    if enable_protected_dns {
-        insert_str(
-            &mut root,
-            "dns",
-            build_protected_dns(input, effective_ipv6, geo_db),
-        );
-    }
+    let use_direct_phys = should_emit_direct_phys(input);
+
+    // Always enable mihomo's internal encrypted DoH resolver so sniffed `DIRECT` / `DIRECT-PHYS`
+    // domains and domain-based VPN server hostnames never leak over plaintext OS UDP:53.
+    // Bind `127.0.0.1:53` only when OS-wide Protected DNS (NRPT) is active.
+    insert_str(
+        &mut root,
+        "dns",
+        build_dns(
+            input,
+            effective_ipv6,
+            geo_db,
+            use_direct_phys,
+            enable_protected_dns,
+        ),
+    );
 
     insert_str(&mut root, "listeners", build_listeners(input));
     insert_str(&mut root, "sniffer", build_sniffer());
 
-    let use_direct_phys = should_emit_direct_phys(input);
     let (proxies_seq, active_proxy_name, profile_proxy_names) =
         build_proxies(input, use_direct_phys);
     insert_str(&mut root, "proxies", YamlValue::Sequence(proxies_seq));
@@ -436,18 +444,61 @@ fn build_sniffer() -> YamlValue {
     YamlValue::Mapping(sniffer)
 }
 
-fn build_protected_dns(
+fn collect_valid_top_priority_domains(raw_domains: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_domain in raw_domains {
+        let domain = normalize_domain_suffix(raw_domain);
+        if domain.is_empty()
+            || domain.contains(',')
+            || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !seen.insert(domain.to_ascii_lowercase())
+        {
+            continue;
+        }
+        out.push(domain);
+    }
+    out
+}
+
+fn format_dns_ip_direct(raw: &str) -> Option<String> {
+    let ip: std::net::IpAddr = raw.trim().parse().ok()?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return None;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => Some(format!("{v4}#DIRECT")),
+        std::net::IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                return None;
+            }
+            Some(format!("[{v6}]#DIRECT"))
+        }
+    }
+}
+
+fn build_dns(
     input: &MihomoConfigInput<'_>,
     effective_ipv6: bool,
     geo_db: GeoDbStatus,
+    use_direct_phys: bool,
+    listen_on_port_53: bool,
 ) -> YamlValue {
+    let direct_suffix = if use_direct_phys {
+        format!("#{DIRECT_PHYS_PROXY_NAME}")
+    } else {
+        String::new()
+    };
+
     let mut dns = YamlMapping::new();
     insert_str(&mut dns, "enable", YamlValue::Bool(true));
-    insert_str(
-        &mut dns,
-        "listen",
-        YamlValue::String("127.0.0.1:53".to_string()),
-    );
+    if listen_on_port_53 {
+        insert_str(
+            &mut dns,
+            "listen",
+            YamlValue::String("127.0.0.1:53".to_string()),
+        );
+    }
     insert_str(&mut dns, "ipv6", YamlValue::Bool(effective_ipv6));
     // Always use `normal` (real IPs), never `fake-ip`: OS-wide Dnscache is shared with
     // unproxied apps that connect directly without entering mihomo.
@@ -471,22 +522,32 @@ fn build_protected_dns(
         YamlValue::Mapping(fallback_filter),
     );
 
+    // Use encrypted DoT by IP so even hostname DoH bootstrap (e.g. Yandex DoH) never leaks UDP:53.
     insert_str(
         &mut dns,
         "default-nameserver",
         YamlValue::Sequence(vec![
-            YamlValue::String("1.1.1.1".to_string()),
-            YamlValue::String("8.8.8.8".to_string()),
-            YamlValue::String("77.88.8.8".to_string()),
+            YamlValue::String("tls://1.1.1.1".to_string()),
+            YamlValue::String("tls://8.8.8.8".to_string()),
         ]),
     );
+    // Resolve VPN server hostnames and direct domains over encrypted IP-based DoH bound to
+    // `DIRECT-PHYS` (when physical binding is active) so queries never leak over plaintext DNS
+    // or enter a corporate VPN tunnel.
     insert_str(
         &mut dns,
         "proxy-server-nameserver",
         YamlValue::Sequence(vec![
-            YamlValue::String("https://common.dot.dns.yandex.net/dns-query".to_string()),
-            YamlValue::String("https://1.1.1.1/dns-query".to_string()),
-            YamlValue::String("77.88.8.8".to_string()),
+            YamlValue::String(format!("https://1.1.1.1/dns-query{direct_suffix}")),
+            YamlValue::String(format!("https://8.8.8.8/dns-query{direct_suffix}")),
+        ]),
+    );
+    insert_str(
+        &mut dns,
+        "direct-nameserver",
+        YamlValue::Sequence(vec![
+            YamlValue::String(format!("https://1.1.1.1/dns-query{direct_suffix}")),
+            YamlValue::String(format!("https://8.8.8.8/dns-query{direct_suffix}")),
         ]),
     );
     insert_str(
@@ -498,8 +559,31 @@ fn build_protected_dns(
         ]),
     );
 
+    let mut policy = YamlMapping::new();
+
+    // Preserve split-horizon corporate / module top-priority direct domains using dynamically
+    // discovered module DNS servers (routed via OS `DIRECT`, never looping into `127.0.0.1:53`).
+    let top_domains =
+        collect_valid_top_priority_domains(&input.module_hooks.top_priority_direct_domains);
+    let mut top_dns_seen = HashSet::new();
+    let top_dns: Vec<YamlValue> = input
+        .module_hooks
+        .top_priority_direct_dns_servers
+        .iter()
+        .filter_map(|raw| format_dns_ip_direct(raw))
+        .filter(|entry| top_dns_seen.insert(entry.to_ascii_lowercase()))
+        .map(YamlValue::String)
+        .collect();
+    if !top_domains.is_empty() && !top_dns.is_empty() {
+        let corp_key = top_domains
+            .iter()
+            .map(|d| format!("+.{d}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        insert_str(&mut policy, &corp_key, YamlValue::Sequence(top_dns));
+    }
+
     if input.settings.ru_direct {
-        let mut policy = YamlMapping::new();
         let ru_key = if geo_db.has_geosite {
             "+.ru,+.xn--p1ai,+.su,geosite:category-ru"
         } else {
@@ -509,10 +593,15 @@ fn build_protected_dns(
             &mut policy,
             ru_key,
             YamlValue::Sequence(vec![
-                YamlValue::String("https://common.dot.dns.yandex.net/dns-query".to_string()),
-                YamlValue::String("77.88.8.8".to_string()),
+                YamlValue::String(format!(
+                    "https://common.dot.dns.yandex.net/dns-query{direct_suffix}"
+                )),
+                YamlValue::String(format!("https://1.1.1.1/dns-query{direct_suffix}")),
             ]),
         );
+    }
+
+    if !policy.is_empty() {
         insert_str(&mut dns, "nameserver-policy", YamlValue::Mapping(policy));
     }
 
@@ -582,8 +671,6 @@ fn rule_uses_public_direct(rule: &NetworkRule) -> bool {
 
 fn should_emit_direct_phys(input: &MihomoConfigInput<'_>) -> bool {
     effective_physical_interface(input).is_some()
-        && (input.settings.ru_direct
-            || input.network_rules.iter().any(rule_uses_public_direct))
 }
 
 fn build_proxies(
@@ -750,16 +837,8 @@ fn build_rules(
     // 1. Optional module top-priority direct domains (above strict listener and RU -> Direct).
     // Always use built-in `DIRECT` (OS routing table) so corporate intranet domains route
     // through the corporate VPN virtual adapter rather than `DIRECT-PHYS`.
-    let mut seen_top_domains = HashSet::new();
-    for raw_domain in &input.module_hooks.top_priority_direct_domains {
-        let domain = normalize_domain_suffix(raw_domain);
-        if domain.is_empty()
-            || domain.contains(',')
-            || domain.chars().any(|c| c.is_control() || c.is_whitespace())
-            || !seen_top_domains.insert(domain.to_ascii_lowercase())
-        {
-            continue;
-        }
+    for domain in collect_valid_top_priority_domains(&input.module_hooks.top_priority_direct_domains)
+    {
         rules.push(YamlValue::String(format!("DOMAIN-SUFFIX,{domain},DIRECT")));
     }
 
@@ -1294,11 +1373,25 @@ mod tests {
         );
 
         let proxies = parsed["proxies"].as_sequence().unwrap();
-        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies.len(), 3);
         assert_eq!(proxies[0]["interface-name"].as_str(), Some("Wi-Fi"));
         assert_eq!(proxies[1]["interface-name"].as_str(), Some("Wi-Fi"));
         assert!(proxies[1].get("up").is_none());
         assert!(proxies[1].get("down").is_none());
+        assert_eq!(proxies[2]["name"].as_str(), Some("DIRECT-PHYS"));
+        assert_eq!(proxies[2]["interface-name"].as_str(), Some("Wi-Fi"));
+
+        // Internal encrypted DNS is always emitted even without Protected DNS listen:53.
+        assert_eq!(parsed["dns"]["enable"].as_bool(), Some(true));
+        assert!(parsed["dns"].get("listen").is_none());
+        assert_eq!(
+            parsed["dns"]["direct-nameserver"][0].as_str(),
+            Some("https://1.1.1.1/dns-query#DIRECT-PHYS")
+        );
+        assert_eq!(
+            parsed["dns"]["proxy-server-nameserver"][0].as_str(),
+            Some("https://1.1.1.1/dns-query#DIRECT-PHYS")
+        );
     }
 
     #[test]
@@ -1820,6 +1913,7 @@ PersistentKeepalive = 25
         };
         let hooks = ModuleHooksSnapshot {
             top_priority_direct_domains: vec!["*.corp.internal".to_string()],
+            top_priority_direct_dns_servers: vec!["10.10.0.53".to_string()],
             outbound_interface_override: Some("Wi-Fi".to_string()),
             ..ModuleHooksSnapshot::default()
         };
@@ -1885,6 +1979,19 @@ PersistentKeepalive = 25
             assert_eq!(
                 parsed["dns"]["fallback-filter"]["geoip"].as_bool(),
                 Some(false)
+            );
+            assert_eq!(
+                parsed["dns"]["default-nameserver"][0].as_str(),
+                Some("tls://1.1.1.1")
+            );
+            assert_eq!(
+                parsed["dns"]["nameserver-policy"]["+.corp.internal"][0].as_str(),
+                Some("10.10.0.53#DIRECT")
+            );
+            assert!(
+                !generated.yaml.contains("- 77.88.8.8"),
+                "must not emit plaintext UDP:53 fallback in dns section:\n{}",
+                generated.yaml
             );
 
             let proxies = parsed["proxies"].as_sequence().unwrap();

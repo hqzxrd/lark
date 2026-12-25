@@ -1,13 +1,14 @@
 import { memo, useEffect, useState } from "react";
 import {
   ArrowsClockwise,
+  FolderOpen,
   Infinity as InfinityIcon,
   LockSimple,
   Shield,
   ShieldWarning,
   X,
 } from "@phosphor-icons/react";
-import type { AppTarget } from "@/shared/api/types";
+import type { AppFolderScopeInfo, AppTarget } from "@/shared/api/types";
 import {
   cn,
   formatTargetKind,
@@ -45,6 +46,7 @@ export interface MergedAppEntry {
   ruleId: string | null;
   displayName: string;
   target: AppTarget;
+  primaryExecutablePath?: string | null;
   iconDataUrl: string | null;
   isRunning: boolean;
   hasActiveSockets: boolean;
@@ -60,11 +62,29 @@ export interface MergedAppEntry {
 interface AppRowProps {
   entry: MergedAppEntry;
   busy?: boolean;
+  folderScope?: AppFolderScopeInfo | null;
   onToggleVpn: (entry: MergedAppEntry, next: boolean) => void;
   onToggleKillSwitch: (entry: MergedAppEntry, next: boolean) => void;
   onTogglePersistent: (entry: MergedAppEntry, next: boolean) => void;
   onToggleTcpOnly: (entry: MergedAppEntry, next: boolean) => void;
+  onExpandToFolder?: (entry: MergedAppEntry, folderPath: string) => void;
+  onNarrowToFile?: (entry: MergedAppEntry) => void;
   onRemoveRule?: (entry: MergedAppEntry) => void;
+}
+
+function areFolderScopesEqual(
+  a: AppFolderScopeInfo | null | undefined,
+  b: AppFolderScopeInfo | null | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.appId === b.appId &&
+    a.folderPath === b.folderPath &&
+    a.totalExecutables === b.totalExecutables &&
+    a.siblingExecutables.length === b.siblingExecutables.length &&
+    a.siblingExecutables.every((item, idx) => item === b.siblingExecutables[idx])
+  );
 }
 
 function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
@@ -74,7 +94,10 @@ function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
     prev.onToggleKillSwitch !== next.onToggleKillSwitch ||
     prev.onTogglePersistent !== next.onTogglePersistent ||
     prev.onToggleTcpOnly !== next.onToggleTcpOnly ||
-    prev.onRemoveRule !== next.onRemoveRule
+    prev.onExpandToFolder !== next.onExpandToFolder ||
+    prev.onNarrowToFile !== next.onNarrowToFile ||
+    prev.onRemoveRule !== next.onRemoveRule ||
+    !areFolderScopesEqual(prev.folderScope, next.folderScope)
   ) {
     return false;
   }
@@ -85,6 +108,7 @@ function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
     a.key === b.key &&
     a.ruleId === b.ruleId &&
     a.displayName === b.displayName &&
+    a.primaryExecutablePath === b.primaryExecutablePath &&
     a.iconDataUrl === b.iconDataUrl &&
     a.isRunning === b.isRunning &&
     a.hasActiveSockets === b.hasActiveSockets &&
@@ -103,10 +127,13 @@ function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
 export const AppRow = memo(function AppRow({
   entry,
   busy = false,
+  folderScope = null,
   onToggleVpn,
   onToggleKillSwitch,
   onTogglePersistent,
   onToggleTcpOnly,
+  onExpandToFolder,
+  onNarrowToFile,
   onRemoveRule,
 }: AppRowProps) {
   const [iconFailed, setIconFailed] = useState(false);
@@ -212,8 +239,89 @@ export const AppRow = memo(function AppRow({
         </div>
       </div>
 
-      {/* Right: TCP-only, Kill-Switch (+ persistent), VPN toggle, optional delete */}
+      {/* Right: File/Folder scope, TCP-only, Kill-Switch (+ persistent), VPN toggle, optional delete */}
       <div className="flex shrink-0 items-center gap-1.5">
+        {entry.target.kind === "exactPath" &&
+          folderScope &&
+          onExpandToFolder && (
+            <Tooltip
+              content={
+                <div className="space-y-1">
+                  <div>
+                    {folderScope.siblingExecutables.length > 0
+                      ? `Сейчас выбран один .exe. В папке приложения ещё ${folderScope.siblingExecutables.length} .exe — нажмите, чтобы охватить всю папку:`
+                      : "Сейчас выбран один .exe — нажмите, чтобы охватить всю папку приложения:"}
+                  </div>
+                  <div className="break-all font-mono text-[10.5px] opacity-80">
+                    {folderScope.folderPath}
+                  </div>
+                  {folderScope.siblingExecutables.length > 0 && (
+                    <div className="font-mono text-[10.5px] opacity-75">
+                      {folderScope.siblingExecutables.slice(0, 5).join(", ")}
+                      {folderScope.siblingExecutables.length > 5
+                        ? ` +${folderScope.siblingExecutables.length - 5}`
+                        : ""}
+                    </div>
+                  )}
+                </div>
+              }
+            >
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onExpandToFolder(entry, folderScope.folderPath)
+                }
+                className={cn(
+                  "inline-flex h-[24px] items-center gap-1 rounded-md border px-1.5 text-[10.5px] font-medium leading-none transition-colors cursor-pointer",
+                  "disabled:opacity-45 disabled:pointer-events-none",
+                  entry.killSwitch && folderScope.siblingExecutables.length > 0
+                    ? "border-[var(--status-warn)]/45 bg-[var(--status-warn)]/12 text-[var(--status-warn)] hover:bg-[var(--status-warn)]/20"
+                    : "border-transparent bg-transparent text-[var(--text-secondary)] opacity-75 hover:border-[var(--border)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] hover:opacity-100"
+                )}
+              >
+                <FolderOpen weight="duotone" className="h-3 w-3 shrink-0" />
+                <span>
+                  {entry.killSwitch && folderScope.siblingExecutables.length > 0
+                    ? `+${folderScope.siblingExecutables.length} .exe`
+                    : "Папка"}
+                </span>
+              </button>
+            </Tooltip>
+          )}
+
+        {entry.target.kind === "pathPrefix" &&
+          entry.primaryExecutablePath &&
+          onNarrowToFile && (
+            <Tooltip
+              content={
+                <div className="space-y-1">
+                  <div>
+                    Охвачена вся папка приложения (включая дочерние .exe).
+                    Нажмите, чтобы сузить до одного файла:
+                  </div>
+                  <div className="break-all font-mono text-[10.5px] opacity-80">
+                    {entry.primaryExecutablePath}
+                  </div>
+                </div>
+              }
+            >
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onNarrowToFile(entry)}
+                className={cn(
+                  "inline-flex h-[24px] items-center gap-1 rounded-md border px-1.5 text-[10.5px] font-medium leading-none transition-colors cursor-pointer",
+                  "disabled:opacity-45 disabled:pointer-events-none",
+                  "border-[var(--accent)]/35 bg-[var(--accent)]/10 text-[var(--accent)] hover:bg-[var(--accent)]/18"
+                )}
+              >
+                <FolderOpen weight="duotone" className="h-3 w-3 shrink-0" />
+                <span>Папка</span>
+              </button>
+            </Tooltip>
+          )}
+
         <Tooltip content="Только TCP — блокирует UDP/QUIC для приложения (обход проблем MTU и QUIC)">
           <button
             type="button"

@@ -239,6 +239,32 @@ impl KillSwitchManager {
         }
     }
 
+    fn resolve_transient_non_ks_targets(
+        &self,
+        rules: &[AppRule],
+        settings: &AppSettings,
+        module_hooks: &ModuleHooksSnapshot,
+    ) -> Vec<KillSwitchTarget> {
+        let mihomo_path = settings.mihomo_path.as_deref();
+        let pf_exe_buf = resolve_proxifyre_exe_path(settings);
+        let excludes: &[String] = module_hooks.interceptor_excludes.as_slice();
+
+        let mut targets = Vec::new();
+        for rule in rules.iter().filter(|r| r.enabled && !r.kill_switch) {
+            if let Some(t) = resolve_single_kill_switch_target(
+                &rule.id,
+                &rule.target,
+                false,
+                mihomo_path,
+                Some(pf_exe_buf.as_path()),
+                excludes,
+            ) {
+                targets.push(t);
+            }
+        }
+        targets
+    }
+
     /// Engage fail-closed blocking (non-loopback) for all valid Kill-Switch targets.
     /// Never fails open on healthy targets if one individual rule has 0 resolved executables;
     /// logs a warning for skipped unresolved rules and fails before IPC only when Kill-Switch
@@ -249,6 +275,33 @@ impl KillSwitchManager {
         settings: &AppSettings,
         module_hooks: &ModuleHooksSnapshot,
     ) -> AppResult<()> {
+        self.engage_block_internal(rules, settings, module_hooks, false)
+            .map(|_| ())
+    }
+
+    /// Engage fail-closed blocking for all Kill-Switch targets PLUS a transient dynamic WFP
+    /// shield for already-enabled non-Kill-Switch VPN apps during brief ProxiFyreService reloads
+    /// so ordinary apps never fail-open while `ProxiFyreService` restarts.
+    ///
+    /// Returns `Ok(true)` if transient non-KS targets were included in the dynamic WFP block.
+    /// When no Kill-Switch rules exist and the helper service is unreachable, degrades gracefully
+    /// to `Ok(false)` with a warning rather than aborting normal VPN reloads.
+    pub fn engage_reload_shield(
+        &self,
+        rules: &[AppRule],
+        settings: &AppSettings,
+        module_hooks: &ModuleHooksSnapshot,
+    ) -> AppResult<bool> {
+        self.engage_block_internal(rules, settings, module_hooks, true)
+    }
+
+    fn engage_block_internal(
+        &self,
+        rules: &[AppRule],
+        settings: &AppSettings,
+        module_hooks: &ModuleHooksSnapshot,
+        include_transient_non_ks: bool,
+    ) -> AppResult<bool> {
         let has_ks_rules = Self::has_kill_switch_rules(rules);
         let (targets, unresolved) =
             self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
@@ -274,25 +327,43 @@ impl KillSwitchManager {
             );
         }
 
+        let transient_targets = if include_transient_non_ks {
+            self.resolve_transient_non_ks_targets(rules, settings, module_hooks)
+        } else {
+            Vec::new()
+        };
+        let has_transient = !transient_targets.is_empty();
+
         let proxifyre_exe = Some(
             resolve_proxifyre_exe_path(settings)
                 .to_string_lossy()
                 .to_string(),
         );
 
-        let block_active = !targets.is_empty();
+        let block_active = !targets.is_empty() || has_transient;
         info!(
-            "KillSwitchManager::engage_block (active={}, targets={})",
+            "KillSwitchManager::engage_block (active={}, targets={}, transient_targets={})",
             block_active,
-            targets.len()
+            targets.len(),
+            transient_targets.len()
         );
 
-        self.send_kill_switch_request(KillSwitchStateRequest {
+        let res = self.send_kill_switch_request(KillSwitchStateRequest {
             block_active,
             targets,
+            transient_targets,
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: module_hooks.block_inbound_interfaces.clone(),
-        })
+        });
+
+        match res {
+            Ok(()) => Ok(has_transient),
+            Err(err) if !has_ks_rules && include_transient_non_ks => {
+                warn!("Transient reload WFP shield skipped (helper unavailable?): {err}");
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Release full outbound Kill-Switch blocks while VPN + `ProxiFyre` + `ndisrd` are
@@ -316,6 +387,7 @@ impl KillSwitchManager {
         self.send_kill_switch_request(KillSwitchStateRequest {
             block_active: false,
             targets,
+            transient_targets: Vec::new(),
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: module_hooks.block_inbound_interfaces.clone(),
         })
@@ -352,6 +424,7 @@ impl KillSwitchManager {
         self.send_kill_switch_request(KillSwitchStateRequest {
             block_active: keep_persistent,
             targets: persistent_targets,
+            transient_targets: Vec::new(),
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: Vec::new(),
         })

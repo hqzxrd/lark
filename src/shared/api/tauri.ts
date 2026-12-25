@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
+  AppFolderScopeInfo,
   AppRule,
   AppSettings,
   ComponentProgressEvent,
@@ -663,6 +664,52 @@ class MockLarkBackend {
     return rule;
   }
 
+  async inspectAppFolderScopes(): Promise<AppFolderScopeInfo[]> {
+    const out: AppFolderScopeInfo[] = [];
+    for (const rule of this.appRules) {
+      if (rule.target.kind !== "exactPath") continue;
+      const idx = rule.target.path.lastIndexOf("\\");
+      if (idx <= 2) continue;
+      out.push({
+        appId: rule.id,
+        folderPath: rule.target.path.slice(0, idx),
+        totalExecutables: 2,
+        siblingExecutables: ["helper.exe"],
+      });
+    }
+    return out;
+  }
+
+  async expandAppRuleToFolder(appId: string, folderPath: string): Promise<AppRule[]> {
+    const normFolder = folderPath.replace(/\//g, "\\").replace(/\\+$/, "");
+    const lowerPrefix = `${normFolder.toLowerCase()}\\`;
+    const primary = this.appRules.find((r) => r.id === appId);
+    if (!primary) return this.listAppRules();
+
+    const updatedPrimary: AppRule = {
+      ...primary,
+      target: { kind: "pathPrefix", prefix: normFolder },
+    };
+    this.appRules = this.appRules
+      .filter((r) => {
+        if (r.id === appId) return true;
+        if (
+          r.target.kind === "exactPath" &&
+          r.target.path.replace(/\//g, "\\").toLowerCase().startsWith(lowerPrefix)
+        ) {
+          updatedPrimary.enabled = updatedPrimary.enabled || r.enabled;
+          updatedPrimary.killSwitch = updatedPrimary.killSwitch || r.killSwitch;
+          updatedPrimary.killSwitchPersistent =
+            updatedPrimary.killSwitchPersistent || r.killSwitchPersistent;
+          updatedPrimary.tcpOnly = updatedPrimary.tcpOnly || r.tcpOnly;
+          return false;
+        }
+        return true;
+      })
+      .map((r) => (r.id === appId ? updatedPrimary : r));
+    return this.listAppRules();
+  }
+
   async listNetworkRules(): Promise<NetworkRule[]> {
     return this.networkRules.map((r) => ({ ...r }));
   }
@@ -860,6 +907,16 @@ export const larkApi = {
   createAppRuleFromPath: (path: string, isFolder: boolean) =>
     call<AppRule>("create_app_rule_from_path", { path, isFolder }, () =>
       getMockBackend().createAppRuleFromPath(path, isFolder)
+    ),
+
+  inspectAppFolderScopes: () =>
+    call<AppFolderScopeInfo[]>("inspect_app_folder_scopes", undefined, () =>
+      getMockBackend().inspectAppFolderScopes()
+    ),
+
+  expandAppRuleToFolder: (appId: string, folderPath: string) =>
+    call<AppRule[]>("expand_app_rule_to_folder", { appId, folderPath }, () =>
+      getMockBackend().expandAppRuleToFolder(appId, folderPath)
     ),
 
   listNetworkRules: () =>

@@ -87,6 +87,8 @@ pub fn run() {
             commands::apps::save_app_rule,
             commands::apps::delete_app_rule,
             commands::apps::create_app_rule_from_path,
+            commands::apps::inspect_app_folder_scopes,
+            commands::apps::expand_app_rule_to_folder,
             commands::rules::list_network_rules,
             commands::rules::save_network_rule,
             commands::rules::delete_network_rule,

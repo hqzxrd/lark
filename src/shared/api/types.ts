@@ -66,6 +66,13 @@ export interface RunningProcessInfo {
   isElevatedOrProtected: boolean;
 }
 
+export interface AppFolderScopeInfo {
+  appId: string;
+  folderPath: string;
+  totalExecutables: number;
+  siblingExecutables: string[];
+}
+
 export type RuleMatchType =
   | "domain"
   | "domainSuffix"

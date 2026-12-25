@@ -394,6 +394,40 @@ function killProcessTree(proc: ChildProcess | null): void {
   }
 }
 
+function findIsolatedMihomoPid(tempRoot: string): number | null {
+  const escaped = tempRoot.replace(/'/g, "''");
+  const res = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-Command",
+      `$p = Get-CimInstance Win32_Process -Filter "Name='mihomo.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf('${escaped}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1 -ExpandProperty ProcessId; if ($p) { Write-Output $p }`,
+    ],
+    { encoding: "utf8" }
+  );
+  const raw = (res.stdout ?? "").trim();
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+interface MockKillSwitchEvent {
+  blockActive: boolean;
+  targetsCount: number;
+  transientTargetsCount: number;
+  transientPaths?: string[];
+}
+
+interface MockServiceStateSnapshot {
+  recordedRequests?: string[];
+  ksEvents?: MockKillSwitchEvent[];
+  wfpDynamicActive?: boolean;
+  proxifyreRunning?: boolean;
+}
+
+function readMockServiceState(statePath: string): MockServiceStateSnapshot {
+  return JSON.parse(fs.readFileSync(statePath, "utf8")) as MockServiceStateSnapshot;
+}
+
 function assert(cond: unknown, message: string): asserts cond {
   if (!cond) {
     throw new Error(`ASSERTION FAILED: ${message}`);
@@ -453,6 +487,17 @@ async function main(): Promise<void> {
   const testMutexName = `Local\\LarkE2EMutex_${uniqueTag}`;
   const mockSvcStatePath = path.join(tempRoot, "mock-service-state.json");
   const mihomoYamlPath = path.join(runtimeDir, "mihomo.yaml");
+  const mihomoLogPath = path.join(runtimeDir, "mihomo.log");
+
+  // Create a synthetic multi-executable app folder to verify UI folder-scope detection (+1 .exe)
+  // and one-click ExactPath -> PathPrefix expansion + duplicate child rule merge.
+  const syntheticIdeDir = path.join(tempRoot, "MyTestIDE");
+  const syntheticIdeExe = path.join(syntheticIdeDir, "MyTestIDE.exe");
+  const syntheticIdeWorkerDir = path.join(syntheticIdeDir, "resources", "bin");
+  const syntheticIdeWorkerExe = path.join(syntheticIdeWorkerDir, "worker.exe");
+  fs.mkdirSync(syntheticIdeWorkerDir, { recursive: true });
+  fs.writeFileSync(syntheticIdeExe, "MZ-DUMMY-IDE-SHELL");
+  fs.writeFileSync(syntheticIdeWorkerExe, "MZ-DUMMY-IDE-WORKER");
 
   let echoServer: http.Server | null = null;
   let socksServerA: net.Server | null = null;
@@ -519,6 +564,34 @@ async function main(): Promise<void> {
             target: {
               kind: "exactPath",
               path: "C:\\Windows\\System32\\cmd.exe",
+            },
+            enabled: false,
+            killSwitch: false,
+            killSwitchPersistent: false,
+            tcpOnly: false,
+            pinned: true,
+            iconDataUrl: null,
+          },
+          {
+            id: "e2e-ide-shell",
+            displayName: "E2E IDE Shell",
+            target: {
+              kind: "exactPath",
+              path: syntheticIdeExe,
+            },
+            enabled: false,
+            killSwitch: false,
+            killSwitchPersistent: false,
+            tcpOnly: false,
+            pinned: true,
+            iconDataUrl: null,
+          },
+          {
+            id: "e2e-ide-worker",
+            displayName: "E2E IDE Worker",
+            target: {
+              kind: "exactPath",
+              path: syntheticIdeWorkerExe,
             },
             enabled: false,
             killSwitch: false,
@@ -964,7 +1037,7 @@ async function main(): Promise<void> {
         { timeout: 6_000 }
       );
 
-      // Verify generated runtime/mihomo.yaml has unified-delay + QUIC reject + RU direct
+      // Verify generated runtime/mihomo.yaml has unified-delay + QUIC reject + RU direct + encrypted DNS (no plaintext leaks)
       const yaml1 = fs.readFileSync(mihomoYamlPath, "utf8");
       assert(
         yaml1.includes("unified-delay: true"),
@@ -978,6 +1051,33 @@ async function main(): Promise<void> {
         yaml1.includes("GEOIP,RU,DIRECT,no-resolve"),
         "mihomo.yaml missing GEOIP,RU,DIRECT,no-resolve"
       );
+      assert(
+        yaml1.includes("dns:") &&
+          yaml1.includes("enhanced-mode: normal") &&
+          yaml1.includes("respect-rules: true") &&
+          yaml1.includes("tls://1.1.1.1") &&
+          yaml1.includes("https://1.1.1.1/dns-query") &&
+          yaml1.includes("https://common.dot.dns.yandex.net/dns-query"),
+        "mihomo.yaml missing encrypted DoH/DoT dns: section"
+      );
+      assert(
+        !yaml1.includes("listen: 127.0.0.1:53"),
+        "mihomo.yaml unexpectedly bound DNS port 53 while protectedDns=false"
+      );
+      assert(
+        !yaml1.includes("- 77.88.8.8"),
+        "mihomo.yaml still contains plaintext 77.88.8.8 DNS server"
+      );
+
+      // Record mihomo.exe PID and ProxiFyre ApplyInterceptorConfig count before live hot-reloads
+      const mihomoPidBeforeHotReload = findIsolatedMihomoPid(tempRoot);
+      assert(
+        mihomoPidBeforeHotReload !== null,
+        "Could not locate isolated mihomo.exe PID after Connect"
+      );
+      const applyCountBeforeHotReload = (
+        readMockServiceState(mockSvcStatePath).recordedRequests ?? []
+      ).filter((r) => r === "ApplyInterceptorConfig").length;
 
       // Verify automatic background ping populates live latency on Dashboard without clicking "Тест пинга"
       await page.waitForFunction(
@@ -989,7 +1089,7 @@ async function main(): Promise<void> {
         { timeout: 8_000 }
       );
 
-      // Toggle RU -> Direct OFF while connected and verify runtime/mihomo.yaml live-reloads
+      // Toggle RU -> Direct OFF while connected and verify runtime/mihomo.yaml live-reloads seamlessly
       const ruSwitch = page.getByRole("switch", { name: "RU Direct", exact: true });
       await ruSwitch.click();
       await page.waitForFunction(
@@ -1021,7 +1121,37 @@ async function main(): Promise<void> {
       // Switch profile from Upstream-A -> Upstream-B WHILE CONNECTED!
       await page.locator('nav[aria-label="Навигация"]').getByRole("button", { name: /^Серверы/ }).click();
       await page.locator('[role="button"]', { hasText: "Upstream-B" }).first().click();
-      await sleep(900);
+      // Wait for truthful get_status to confirm activeProfileName === "Upstream-B" (after hot-reload completes)
+      const switchDeadline = Date.now() + 8_000;
+      let switchedToB = false;
+      while (Date.now() < switchDeadline) {
+        const st = await page.evaluate(async () => {
+          const inv = (window as unknown as {
+            __TAURI_INTERNALS__: { invoke: (cmd: string) => Promise<Record<string, unknown>> };
+          }).__TAURI_INTERNALS__.invoke;
+          return await inv("get_status");
+        });
+        if (st.state === "connected" && st.activeProfileName === "Upstream-B") {
+          switchedToB = true;
+          break;
+        }
+        await sleep(150);
+      }
+      assert(switchedToB, "Timed out waiting for live hot-reload switch to Upstream-B");
+
+      // Verify zero-downtime hot-reload: SAME mihomo.exe PID and ZERO extra ProxiFyre restarts!
+      const mihomoPidAfterHotReload = findIsolatedMihomoPid(tempRoot);
+      assert(
+        mihomoPidAfterHotReload === mihomoPidBeforeHotReload,
+        `mihomo.exe was killed/respawned during live hot-reload! before=${mihomoPidBeforeHotReload}, after=${mihomoPidAfterHotReload}`
+      );
+      const applyCountAfterHotReload = (
+        readMockServiceState(mockSvcStatePath).recordedRequests ?? []
+      ).filter((r) => r === "ApplyInterceptorConfig").length;
+      assert(
+        applyCountAfterHotReload === applyCountBeforeHotReload,
+        `ProxiFyre ApplyInterceptorConfig ran during RU toggle / server switch! before=${applyCountBeforeHotReload}, after=${applyCountAfterHotReload}`
+      );
 
       const resB = await httpGetViaProxy(
         testStandardPort,
@@ -1058,8 +1188,8 @@ async function main(): Promise<void> {
       await assertHealthyUi("Connections tab");
     });
 
-    // 9. Per-App Rule + Kill-Switch + TCP-Only Live Pipe RPCs + Disconnected Kill-Switch Cleanup!
-    await runStep("Per-App + Kill-Switch + TCP-Only pipe RPCs, disconnect reset & KS release", async () => {
+    // 9. Per-App Rule + Transient WFP Reload Shield + Kill-Switch + TCP-Only Live Pipe RPCs + Cleanup!
+    await runStep("Per-App + transient WFP shield + Kill-Switch + TCP-Only RPCs & disconnect cleanup", async () => {
       await page.locator('nav[aria-label="Навигация"]').getByRole("button", { name: /^Приложения/ }).click();
       // Wait for initial live Windows process scan to settle so the list does not shift mid-click
       await page.waitForFunction(
@@ -1073,12 +1203,61 @@ async function main(): Promise<void> {
         .last();
       await cmdRow.waitFor({ state: "visible", timeout: 8_000 });
 
-      // Enable Kill-Switch (auto-enables VPN) + TCP-only while connected!
+      const mihomoPidBeforeAppChange = findIsolatedMihomoPid(tempRoot);
+      const ksEventsBeforeAppChange = (
+        readMockServiceState(mockSvcStatePath).ksEvents ?? []
+      ).length;
+
+      // 9a. Enable regular VPN (WITHOUT Kill-Switch) while connected -> must hot-reload mihomo
+      // AND engage transient WFP reload shield (`transientTargets` containing cmd.exe) across ProxiFyre reload!
+      const cmdVpnSwitch = page.getByRole("switch", { name: "VPN для E2E Cmd Rule" });
+      await cmdVpnSwitch.click();
+      await page.waitForFunction(
+        () => {
+          const sw = document.querySelector('button[aria-label="VPN для E2E Cmd Rule"]');
+          return sw?.getAttribute("aria-checked") === "true" && !(sw as HTMLButtonElement).disabled;
+        },
+        undefined,
+        { timeout: 10_000 }
+      );
+      const stdAppDeadline = Date.now() + 8_000;
+      let yamlStdApp = "";
+      while (Date.now() < stdAppDeadline) {
+        yamlStdApp = fs.readFileSync(mihomoYamlPath, "utf8");
+        if (yamlStdApp.includes("vpn-app-standard") && yamlStdApp.includes("app:e2e-cmd-app")) {
+          break;
+        }
+        await sleep(150);
+      }
+      assert(
+        yamlStdApp.includes("vpn-app-standard") && yamlStdApp.includes("app:e2e-cmd-app"),
+        "mihomo.yaml missing vpn-app-standard for enabled regular app"
+      );
+      assert(
+        findIsolatedMihomoPid(tempRoot) === mihomoPidBeforeAppChange,
+        "mihomo.exe was killed/respawned when enabling an app rule while connected!"
+      );
+      const newKsEvents = (
+        readMockServiceState(mockSvcStatePath).ksEvents ?? []
+      ).slice(ksEventsBeforeAppChange);
+      const sawTransientShield = newKsEvents.some(
+        (ev) =>
+          ev.blockActive === true &&
+          ev.transientTargetsCount >= 1 &&
+          (ev.transientPaths ?? []).some((p) => p.toLowerCase().endsWith("\\cmd.exe"))
+      );
+      const sawShieldRelease = newKsEvents.some(
+        (ev) => ev.blockActive === false && ev.transientTargetsCount === 0
+      );
+      assert(
+        sawTransientShield && sawShieldRelease,
+        `Expected transient WFP reload shield engage+release for non-KS app, got ksEvents=${JSON.stringify(newKsEvents)}`
+      );
+
+      // 9b. Now enable Kill-Switch + TCP-only while connected!
       const ksBtn = cmdRow.getByRole("button", { name: "Kill-Switch", exact: true });
       const tcpBtn = cmdRow.getByRole("button", { name: "TCP", exact: true });
       await ksBtn.click();
-      // Wait for Kill-Switch save + live reconnect on THIS row (button becomes enabled and VPN switch turns on)
-      const cmdVpnSwitch = page.getByRole("switch", { name: "VPN для E2E Cmd Rule" });
       await page.waitForFunction(
         () => {
           const sw = document.querySelector('button[aria-label="VPN для E2E Cmd Rule"]');
@@ -1162,9 +1341,72 @@ async function main(): Promise<void> {
       await assertHealthyUi("Final disconnect & KS cleanup");
     });
 
-    // 10. Audit Real Named Pipe RPCs & Zero Host Mutations
-    await runStep("Verify real Named Pipe RPC audit log & zero host side effects", async () => {
-      const stateJson = JSON.parse(fs.readFileSync(mockSvcStatePath, "utf8"));
+    // 10. Folder-scope sibling detection (+1 .exe) & one-click ExactPath -> PathPrefix merge
+    await runStep("Apps tab: sibling .exe detection (+1 .exe) & one-click folder expand/merge", async () => {
+      await page.locator('nav[aria-label="Навигация"]').getByRole("button", { name: /^Приложения/ }).click();
+      await page.getByRole("heading", { name: "Приложения", exact: true }).waitFor({ state: "visible" });
+
+      const ideRow = page
+        .locator("div", { hasText: "E2E IDE Shell" })
+        .filter({ has: page.getByRole("button", { name: "Kill-Switch", exact: true }) })
+        .last();
+      await ideRow.waitFor({ state: "visible", timeout: 8_000 });
+      await page.getByText("E2E IDE Worker", { exact: true }).waitFor({ state: "visible", timeout: 5_000 });
+
+      // Enable Kill-Switch on single-file ExactPath -> warning button "+1 .exe" MUST appear for sibling worker.exe!
+      await ideRow.getByRole("button", { name: "Kill-Switch", exact: true }).click();
+      const expandBtn = ideRow.getByRole("button", { name: "+1 .exe", exact: true });
+      await expandBtn.waitFor({ state: "visible", timeout: 8_000 });
+
+      // Click "+1 .exe" -> expands E2E IDE Shell to PathPrefix(MyTestIDE) and absorbs E2E IDE Worker!
+      await expandBtn.click();
+      await page.getByText("E2E IDE Worker", { exact: true }).waitFor({ state: "hidden", timeout: 8_000 });
+
+      const rulesAfterExpand = await page.evaluate(async () => {
+        const inv = (window as unknown as {
+          __TAURI_INTERNALS__: { invoke: (cmd: string) => Promise<Array<Record<string, unknown>>> };
+        }).__TAURI_INTERNALS__.invoke;
+        return await inv("list_app_rules");
+      });
+      const mergedShell = rulesAfterExpand.find((r) => r.id === "e2e-ide-shell") as
+        | { target?: { kind?: string; prefix?: string }; killSwitch?: boolean; enabled?: boolean }
+        | undefined;
+      const leftoverWorker = rulesAfterExpand.find((r) => r.id === "e2e-ide-worker");
+      assert(
+        mergedShell !== undefined &&
+          mergedShell.target?.kind === "pathPrefix" &&
+          (mergedShell.target?.prefix ?? "").toLowerCase() === syntheticIdeDir.toLowerCase() &&
+          mergedShell.killSwitch === true &&
+          mergedShell.enabled === true,
+        `Folder expand did not produce expected PathPrefix rule: ${JSON.stringify(mergedShell)}`
+      );
+      assert(
+        leftoverWorker === undefined,
+        `Duplicate child rule e2e-ide-worker was not absorbed during folder expand!`
+      );
+
+      // Clean up by disabling VPN on E2E IDE Shell so disconnected Kill-Switch releases cleanly
+      const ideVpnSwitch = page.getByRole("switch", { name: "VPN для E2E IDE Shell" });
+      await ideVpnSwitch.click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('button[aria-label="VPN для E2E IDE Shell"]')
+            ?.getAttribute("aria-checked") === "false",
+        undefined,
+        { timeout: 8_000 }
+      );
+      const ksReleaseDeadline = Date.now() + 6_000;
+      while (Date.now() < ksReleaseDeadline) {
+        if (readMockServiceState(mockSvcStatePath).wfpDynamicActive === false) break;
+        await sleep(150);
+      }
+      await assertHealthyUi("Folder expand & merge");
+    });
+
+    // 11. Audit Real Named Pipe RPCs, mihomo.log Health & Zero Host Mutations
+    await runStep("Verify Named Pipe RPC log, mihomo.log (0 errors) & zero host side effects", async () => {
+      const stateJson = readMockServiceState(mockSvcStatePath);
       const reqs: string[] = stateJson.recordedRequests ?? [];
       for (const expected of [
         "HealthCheck",
@@ -1186,6 +1428,21 @@ async function main(): Promise<void> {
         "Expected proxifyreRunning=false after disconnect"
       );
 
+      assert(fs.existsSync(mihomoLogPath), `runtime/mihomo.log was not created at ${mihomoLogPath}`);
+      const mihomoLog = fs.readFileSync(mihomoLogPath, "utf8");
+      assert(mihomoLog.trim().length > 0, "runtime/mihomo.log is empty");
+      for (const badPattern of [
+        "level=error",
+        "level=fatal",
+        "listen err:",
+        "Start DNS server error",
+      ]) {
+        assert(
+          !mihomoLog.includes(badPattern),
+          `runtime/mihomo.log contains '${badPattern}':\n${mihomoLog.slice(0, 2000)}`
+        );
+      }
+
       const hostAfter = snapshotHostState();
       assert(
         hostBefore.proxyEnable === hostAfter.proxyEnable &&
@@ -1203,7 +1460,7 @@ async function main(): Promise<void> {
     });
 
     console.log(
-      `\nALL 10 E2E SCENARIOS PASSED (${opts.expectModuleTab ? "local-modules" : "base"}) — A:${socksA.stats.proxiedConnections} reqs, B:${socksB.stats.proxiedConnections} reqs, 0 host mutations!\n`
+      `\nALL 11 E2E SCENARIOS PASSED (${opts.expectModuleTab ? "local-modules" : "base"}) — A:${socksA.stats.proxiedConnections} reqs, B:${socksB.stats.proxiedConnections} reqs, 0 mihomo errors, 0 host mutations!\n`
     );
   } catch (err) {
     if (activePage) {

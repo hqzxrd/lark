@@ -12,6 +12,10 @@ pub mod local;
 pub struct ModuleHooksSnapshot {
     /// Domains forced to `DIRECT` at the very top of `mihomo` rules (above `vpn-strict` and `RU -> Direct`).
     pub top_priority_direct_domains: Vec<String>,
+    /// Optional DNS server IPs (e.g. dynamically read from an active third-party VPN adapter)
+    /// used by `mihomo` `dns.nameserver-policy` to resolve `top_priority_direct_domains`
+    /// without breaking split-horizon private domains or looping into `127.0.0.1:53`.
+    pub top_priority_direct_dns_servers: Vec<String>,
     /// Executable paths / directory globs excluded from per-app interception.
     pub interceptor_excludes: Vec<String>,
     /// Optional physical network adapter alias to pin outbound `mihomo` sockets (`interface-name`).
@@ -77,6 +81,15 @@ impl ModuleRegistry {
             combined
                 .top_priority_direct_domains
                 .extend(h.top_priority_direct_domains);
+            for dns_ip in h.top_priority_direct_dns_servers {
+                if !combined
+                    .top_priority_direct_dns_servers
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&dns_ip))
+                {
+                    combined.top_priority_direct_dns_servers.push(dns_ip);
+                }
+            }
             combined.interceptor_excludes.extend(h.interceptor_excludes);
             combined
                 .block_inbound_interfaces

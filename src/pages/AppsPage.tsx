@@ -13,6 +13,7 @@ import {
 import { AddAppMenu } from "@/features/pick-apps/AddAppMenu";
 import { larkApi } from "@/shared/api/tauri";
 import type {
+  AppFolderScopeInfo,
   AppRule,
   AppTarget,
   RunningProcessInfo,
@@ -296,18 +297,23 @@ export function AppsPage() {
     restartHintKeys,
     saveAppRuleOptimistic,
     deleteAppRuleOptimistic,
+    setAppRulesOptimistic,
     reportRunningProcesses,
     refreshAppRules,
     refreshStatus,
     notify,
   } = useApp();
   const [running, setRunning] = useState<RunningProcessInfo[]>([]);
+  const [folderScopesByRuleId, setFolderScopesByRuleId] = useState<
+    Record<string, AppFolderScopeInfo>
+  >({});
   const [refreshing, setRefreshing] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterMode>("all");
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const scopeSeqRef = useRef(0);
   const appRulesRef = useRef(appRules);
   appRulesRef.current = appRules;
 
@@ -347,6 +353,36 @@ export function AppsPage() {
   useEffect(() => {
     void loadRunning();
   }, [loadRunning]);
+
+  const exactRulesFingerprint = useMemo(
+    () =>
+      appRules
+        .filter((r) => r.target.kind === "exactPath")
+        .map((r) => `${r.id}:${r.target.kind === "exactPath" ? r.target.path : ""}`)
+        .join("|"),
+    [appRules]
+  );
+
+  useEffect(() => {
+    const reqId = ++scopeSeqRef.current;
+    if (!exactRulesFingerprint) {
+      setFolderScopesByRuleId({});
+      return;
+    }
+    void larkApi
+      .inspectAppFolderScopes()
+      .then((list) => {
+        if (!mountedRef.current || reqId !== scopeSeqRef.current) return;
+        const map: Record<string, AppFolderScopeInfo> = {};
+        for (const item of Array.isArray(list) ? list : []) {
+          if (item && item.appId) {
+            map[item.appId] = item;
+          }
+        }
+        setFolderScopesByRuleId(map);
+      })
+      .catch(() => {});
+  }, [exactRulesFingerprint]);
 
   useEffect(() => {
     const onFocus = () => {
@@ -406,6 +442,9 @@ export function AppsPage() {
         const prevScore = bestScoreByKey.get(key) ?? Number.NEGATIVE_INFINITY;
         if (procScore > prevScore) {
           bestScoreByKey.set(key, procScore);
+          if (proc.executablePath) {
+            existing.primaryExecutablePath = proc.executablePath;
+          }
           if (!rule) {
             existing.displayName = procDisplayName;
             if (proc.iconDataUrl) {
@@ -424,6 +463,7 @@ export function AppsPage() {
           ruleId: rule?.id ?? null,
           displayName: rule?.displayName || procDisplayName,
           target: canonicalTarget,
+          primaryExecutablePath: proc.executablePath || null,
           iconDataUrl: rule?.iconDataUrl ?? proc.iconDataUrl ?? null,
           isRunning: true,
           hasActiveSockets: Boolean(proc.hasActiveSockets),
@@ -590,6 +630,45 @@ export function AppsPage() {
     [upsertRule]
   );
 
+  const handleExpandToFolder = useCallback(
+    async (entry: MergedAppEntry, folderPath: string) => {
+      if (!entry.ruleId) {
+        await upsertRule(entry, {
+          target: { kind: "pathPrefix", prefix: folderPath },
+          pinned: true,
+        });
+        notify(`Охвачена папка приложения: ${entry.displayName}`, "ok");
+        return;
+      }
+      try {
+        const updatedRules = await larkApi.expandAppRuleToFolder(
+          entry.ruleId,
+          folderPath
+        );
+        setAppRulesOptimistic(() =>
+          Array.isArray(updatedRules) ? updatedRules : appRulesRef.current
+        );
+        notify(`Охвачена вся папка: ${entry.displayName}`, "ok");
+      } catch (err) {
+        notify(formatError(err), "error");
+      }
+    },
+    [notify, setAppRulesOptimistic, upsertRule]
+  );
+
+  const handleNarrowToFile = useCallback(
+    (entry: MergedAppEntry) => {
+      const exePath = entry.primaryExecutablePath?.trim();
+      if (!exePath) return;
+      void upsertRule(entry, {
+        target: { kind: "exactPath", path: exePath },
+      }).then(() => {
+        notify(`Сужено до одного .exe: ${entry.displayName}`, "info");
+      });
+    },
+    [notify, upsertRule]
+  );
+
   const handleRemoveRule = useCallback(
     async (entry: MergedAppEntry) => {
       if (!entry.ruleId) return;
@@ -713,10 +792,15 @@ export function AppsPage() {
               key={entry.key}
               entry={entry}
               busy={busyAppKeys.has(entry.key)}
+              folderScope={
+                entry.ruleId ? folderScopesByRuleId[entry.ruleId] ?? null : null
+              }
               onToggleVpn={handleToggleVpn}
               onToggleKillSwitch={handleToggleKillSwitch}
               onTogglePersistent={handleTogglePersistent}
               onToggleTcpOnly={handleToggleTcpOnly}
+              onExpandToFolder={handleExpandToFolder}
+              onNarrowToFile={handleNarrowToFile}
               onRemoveRule={handleRemoveRuleClick}
             />
           ))

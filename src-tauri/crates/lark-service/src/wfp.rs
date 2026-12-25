@@ -128,6 +128,39 @@ const NON_LOOPBACK_V4_RANGES: &str = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.
 /// Non-loopback IPv6 ranges for persistent Windows Firewall rules (`::1/128` excluded).
 const NON_LOOPBACK_V6_RANGES: &str = "::/128,::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
 
+/// Non-loopback IPv4 private / corporate RFC1918, CGNAT, link-local, 0/8, multicast and broadcast
+/// subnets blocked for Kill-Switch apps even while VPN is connected (`ProxiFyre` runs with global
+/// `bypassLan: true`). Addresses and masks are in HOST byte order for WFP `FWP_V4_ADDR_AND_MASK`.
+const CONNECTED_KS_BLOCKED_V4_SUBNETS: &[(u32, u32, &str)] = &[
+    (0x0000_0000, 0xFF00_0000, "0.0.0.0/8"),
+    (0x0A00_0000, 0xFF00_0000, "10.0.0.0/8"),
+    (0x6440_0000, 0xFFC0_0000, "100.64.0.0/10"),
+    (0xA9FE_0000, 0xFFFF_0000, "169.254.0.0/16"),
+    (0xAC10_0000, 0xFFF0_0000, "172.16.0.0/12"),
+    (0xC0A8_0000, 0xFFFF_0000, "192.168.0.0/16"),
+    (0xE000_0000, 0xE000_0000, "224.0.0.0/3"),
+];
+
+/// Non-loopback IPv6 unspecified, ULA (`fc00::/7`), link-local (`fe80::/10`), and multicast
+/// (`ff00::/8`) subnets blocked for Kill-Switch apps while VPN is connected.
+/// Addresses are in network byte order for WFP `FWP_V6_ADDR_AND_MASK`.
+const CONNECTED_KS_BLOCKED_V6_SUBNETS: &[([u8; 16], u8, &str)] = &[
+    ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 128, "::/128"),
+    ([0xFC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7, "fc00::/7"),
+    ([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10, "fe80::/10"),
+    ([0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, "ff00::/8"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DynamicBlockMode {
+    /// Blocks all non-loopback outbound and inbound traffic (VPN offline / transitioning / degraded).
+    FullNonLoopback,
+    /// Connected Kill-Switch guard: blocks direct port-53 DNS and all non-loopback private/LAN/
+    /// corporate/CGNAT/link-local/multicast/broadcast traffic while allowing public internet traffic
+    /// to pass down to `ProxiFyre` at NDIS LWF.
+    ConnectedLeakGuard,
+}
+
 /// RAII wrapper for a dynamic WFP engine handle (`FwpmEngineClose0` on drop).
 struct WfpEngineHandle(HANDLE);
 
@@ -397,7 +430,7 @@ impl WfpManager {
         &mut self,
         exe_path: &str,
         app_id_label: &str,
-        port53_only: bool,
+        mode: DynamicBlockMode,
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let clean_path = strip_extended_prefix(exe_path);
@@ -417,80 +450,18 @@ impl WfpManager {
         }
         let app_blob = WfpAppIdBlob(raw_blob);
 
-        let layers: &[(GUID, &str)] = if port53_only {
-            &[
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "DNS53 Out V4"),
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "DNS53 Out V6"),
-            ]
-        } else {
-            &[
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Out V4"),
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "Out V6"),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "In V4"),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "In V6"),
-            ]
+        let app_cond = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    byteBlob: app_blob.0,
+                },
+            },
         };
 
-        let mut added = 0usize;
-        for &(layer_key, suffix) in layers {
-            let mut conditions = Vec::with_capacity(2);
-            conditions.push(FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_BYTE_BLOB_TYPE,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        byteBlob: app_blob.0,
-                    },
-                },
-            });
-            if port53_only {
-                conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT16,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
-                    },
-                });
-            }
-
-            let mut name_w = to_wide_null(&format!("Lark Kill-Switch {suffix} ({app_id_label})"));
-            let mut desc_w = to_wide_null(
-                "Dynamic Lark WFP Kill-Switch filter (loopback permitted at higher weight)",
-            );
-            let filter = FWPM_FILTER0 {
-                displayData: FWPM_DISPLAY_DATA0 {
-                    name: PWSTR(name_w.as_mut_ptr()),
-                    description: PWSTR(desc_w.as_mut_ptr()),
-                },
-                layerKey: layer_key,
-                subLayerKey: LARK_WFP_SUBLAYER_GUID,
-                weight: FWP_VALUE0 {
-                    r#type: FWP_UINT8,
-                    Anonymous: FWP_VALUE0_0 { uint8: 10 },
-                },
-                numFilterConditions: conditions.len() as u32,
-                filterCondition: conditions.as_mut_ptr(),
-                action: FWPM_ACTION0 {
-                    r#type: FWP_ACTION_BLOCK,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut filter_id: u64 = 0;
-            let rc_add = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
-            if rc_add != 0 {
-                return Err(format!(
-                    "FwpmFilterAdd0({suffix}) failed for '{exe_path}': 0x{rc_add:08X}"
-                ));
-            }
-            out_ids.push(filter_id);
-            added += 1;
-        }
-
-        Ok(added)
+        self.add_dynamic_filters_for_identity(engine, app_cond, app_id_label, clean_path, mode, out_ids)
     }
 
     /// Add dynamic WFP IPv4/IPv6 block filters by MSIX Package Family Name using
@@ -499,7 +470,7 @@ impl WfpManager {
         &mut self,
         package_family_name: &str,
         app_id_label: &str,
-        port53_only: bool,
+        mode: DynamicBlockMode,
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let pfn = package_family_name.trim();
@@ -518,74 +489,198 @@ impl WfpManager {
         }
         let sid_guard = AppContainerSidGuard(sid_ptr);
 
-        let layers: &[(GUID, &str)] = if port53_only {
-            &[
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "DNS53 Out IPv4"),
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "DNS53 Out IPv6"),
-            ]
-        } else {
-            &[
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Out IPv4"),
-                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "Out IPv6"),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "In IPv4"),
-                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "In IPv6"),
-            ]
+        let pkg_cond = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_SID,
+                Anonymous: FWP_CONDITION_VALUE0_0 { sid: sid_guard.0 },
+            },
         };
 
-        let mut added = 0usize;
-        for &(layer_key, suffix) in layers {
-            let mut conditions = Vec::with_capacity(2);
-            conditions.push(FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_SID,
-                    Anonymous: FWP_CONDITION_VALUE0_0 { sid: sid_guard.0 },
-                },
-            });
-            if port53_only {
-                conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT16,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
-                    },
-                });
-            }
+        self.add_dynamic_filters_for_identity(
+            engine,
+            pkg_cond,
+            &format!("MSIX {app_id_label}"),
+            pfn,
+            mode,
+            out_ids,
+        )
+    }
 
-            let mut name_w =
-                to_wide_null(&format!("Lark Kill-Switch MSIX {suffix} ({app_id_label})"));
-            let mut desc_w = to_wide_null("Dynamic MSIX package Kill-Switch filter");
-            let filter = FWPM_FILTER0 {
-                displayData: FWPM_DISPLAY_DATA0 {
-                    name: PWSTR(name_w.as_mut_ptr()),
-                    description: PWSTR(desc_w.as_mut_ptr()),
-                },
-                layerKey: layer_key,
-                subLayerKey: LARK_WFP_SUBLAYER_GUID,
-                weight: FWP_VALUE0 {
-                    r#type: FWP_UINT8,
-                    Anonymous: FWP_VALUE0_0 { uint8: 10 },
-                },
-                numFilterConditions: conditions.len() as u32,
-                filterCondition: conditions.as_mut_ptr(),
-                action: FWPM_ACTION0 {
-                    r#type: FWP_ACTION_BLOCK,
-                    ..Default::default()
-                },
+    fn add_single_wfp_block_filter(
+        engine: HANDLE,
+        layer_key: GUID,
+        name: &str,
+        description: &str,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        err_context: &str,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), String> {
+        let mut name_w = to_wide_null(name);
+        let mut desc_w = to_wide_null(description);
+        let filter = FWPM_FILTER0 {
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(name_w.as_mut_ptr()),
+                description: PWSTR(desc_w.as_mut_ptr()),
+            },
+            layerKey: layer_key,
+            subLayerKey: LARK_WFP_SUBLAYER_GUID,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 { uint8: 10 },
+            },
+            numFilterConditions: conditions.len() as u32,
+            filterCondition: conditions.as_mut_ptr(),
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
                 ..Default::default()
-            };
-            let mut filter_id: u64 = 0;
-            let rc = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
-            if rc != 0 {
-                return Err(format!(
-                    "FwpmFilterAdd0(MSIX {suffix}) failed for '{pfn}': 0x{rc:08X}"
-                ));
-            }
-            out_ids.push(filter_id);
-            added += 1;
+            },
+            ..Default::default()
+        };
+        let mut filter_id: u64 = 0;
+        let rc = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
+        if rc != 0 {
+            return Err(format!("FwpmFilterAdd0({err_context}) failed: 0x{rc:08X}"));
         }
+        out_ids.push(filter_id);
+        Ok(())
+    }
+
+    fn add_dynamic_filters_for_identity(
+        &self,
+        engine: HANDLE,
+        identity_cond: FWPM_FILTER_CONDITION0,
+        app_id_label: &str,
+        target_desc: &str,
+        mode: DynamicBlockMode,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<usize, String> {
+        let mut added = 0usize;
+
+        match mode {
+            DynamicBlockMode::FullNonLoopback => {
+                let layers: &[(GUID, &str)] = &[
+                    (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Out V4"),
+                    (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "Out V6"),
+                    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "In V4"),
+                    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "In V6"),
+                ];
+                for &(layer_key, suffix) in layers {
+                    let mut conditions = [identity_cond];
+                    Self::add_single_wfp_block_filter(
+                        engine,
+                        layer_key,
+                        &format!("Lark Kill-Switch {suffix} ({app_id_label})"),
+                        "Dynamic Lark WFP Kill-Switch filter (loopback permitted at higher weight)",
+                        &mut conditions,
+                        &format!("{suffix} for '{target_desc}'"),
+                        out_ids,
+                    )?;
+                    added += 1;
+                }
+            }
+            DynamicBlockMode::ConnectedLeakGuard => {
+                // 1. Block direct non-loopback port-53 DNS sockets so apps cannot bypass ProxiFyre.
+                for &(layer_key, suffix) in &[
+                    (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "DNS53 Out V4"),
+                    (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "DNS53 Out V6"),
+                ] {
+                    let mut conditions = [
+                        identity_cond,
+                        FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_UINT16,
+                                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                            },
+                        },
+                    ];
+                    Self::add_single_wfp_block_filter(
+                        engine,
+                        layer_key,
+                        &format!("Lark Kill-Switch {suffix} ({app_id_label})"),
+                        "Connected-state port-53 DNS leak guard for Kill-Switch app",
+                        &mut conditions,
+                        &format!("{suffix} for '{target_desc}'"),
+                        out_ids,
+                    )?;
+                    added += 1;
+                }
+
+                // 2. Block non-loopback private/corporate/LAN/CGNAT/link-local/multicast IPv4 subnets
+                //    (ProxiFyre bypasses LAN globally, so WFP enforces strict Kill-Switch isolation).
+                for &(addr, mask, cidr_label) in CONNECTED_KS_BLOCKED_V4_SUBNETS {
+                    for &(layer_key, dir_label) in &[
+                        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "LAN Out V4"),
+                        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "LAN In V4"),
+                    ] {
+                        let mut v4_subnet = FWP_V4_ADDR_AND_MASK { addr, mask };
+                        let mut conditions = [
+                            identity_cond,
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V4_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v4AddrMask: &mut v4_subnet,
+                                    },
+                                },
+                            },
+                        ];
+                        Self::add_single_wfp_block_filter(
+                            engine,
+                            layer_key,
+                            &format!("Lark Kill-Switch {dir_label} {cidr_label} ({app_id_label})"),
+                            "Connected-state private/LAN/multicast isolation for Kill-Switch app",
+                            &mut conditions,
+                            &format!("{dir_label} {cidr_label} for '{target_desc}'"),
+                            out_ids,
+                        )?;
+                        added += 1;
+                    }
+                }
+
+                // 3. Block non-loopback unspecified/ULA/link-local/multicast IPv6 subnets.
+                for &(addr, prefix_len, cidr_label) in CONNECTED_KS_BLOCKED_V6_SUBNETS {
+                    for &(layer_key, dir_label) in &[
+                        (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "LAN Out V6"),
+                        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "LAN In V6"),
+                    ] {
+                        let mut v6_subnet = FWP_V6_ADDR_AND_MASK {
+                            addr,
+                            prefixLength: prefix_len,
+                        };
+                        let mut conditions = [
+                            identity_cond,
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_V6_ADDR_MASK,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                                        v6AddrMask: &mut v6_subnet,
+                                    },
+                                },
+                            },
+                        ];
+                        Self::add_single_wfp_block_filter(
+                            engine,
+                            layer_key,
+                            &format!("Lark Kill-Switch {dir_label} {cidr_label} ({app_id_label})"),
+                            "Connected-state IPv6 private/link-local/multicast isolation for Kill-Switch app",
+                            &mut conditions,
+                            &format!("{dir_label} {cidr_label} for '{target_desc}'"),
+                            out_ids,
+                        )?;
+                        added += 1;
+                    }
+                }
+            }
+        }
+
         Ok(added)
     }
 
@@ -822,27 +917,35 @@ impl WfpManager {
                 self.clear_dynamic_filters();
             } else {
                 // Connected state with Kill-Switch targets: atomically replace full blocks with
-                // lightweight non-loopback remote port-53 blocks so apps cannot bypass ProxiFyre
-                // (`dns.mode = "Direct"`) via direct port-53 sockets.
-                let (new_ids, port53_count) = match self.apply_dynamic_kill_switch_tx(&req.targets, true) {
+                // connected-state leak guards (non-loopback remote port 53 + all non-loopback
+                // private/corporate/LAN/CGNAT/link-local/multicast/broadcast subnets) so apps
+                // cannot bypass ProxiFyre (`dns.mode = "Direct"`, `bypassLan = true`).
+                let (new_ids, guard_count) = match self
+                    .apply_dynamic_kill_switch_tx(&req.targets, DynamicBlockMode::ConnectedLeakGuard)
+                {
                     Ok(res) => res,
                     Err((rc, first_err)) if is_stale_engine_error(rc) => {
                         warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
                         self.engine = None;
                         self.active_filter_ids.clear();
-                        self.apply_dynamic_kill_switch_tx(&req.targets, true)
-                            .map_err(|(_, e)| e)?
+                        self.apply_dynamic_kill_switch_tx(
+                            &req.targets,
+                            DynamicBlockMode::ConnectedLeakGuard,
+                        )
+                        .map_err(|(_, e)| e)?
                     }
                     Err((_, e)) => {
-                        warn!("Port-53 connected guard warning ({e}); clearing dynamic filters");
+                        warn!("Connected Kill-Switch leak-guard warning ({e}); clearing dynamic filters");
                         self.clear_dynamic_filters();
                         (Vec::new(), 0)
                     }
                 };
                 self.active_filter_ids = new_ids;
                 self.full_block_active = false;
-                if port53_count > 0 {
-                    info!("Installed {port53_count} connected-state port-53 DNS leak-guard WFP filter(s)");
+                if guard_count > 0 {
+                    info!(
+                        "Installed {guard_count} connected-state DNS53 + private/LAN/multicast Kill-Switch WFP filter(s)"
+                    );
                 }
             }
             delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
@@ -850,24 +953,33 @@ impl WfpManager {
             return Ok("Kill-Switch outbound blocks released".to_string());
         }
 
-        if req.targets.is_empty() {
+        if req.targets.is_empty() && req.transient_targets.is_empty() {
             self.clear_dynamic_filters();
             delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
             return Ok("Kill-Switch engaged (no targets)".to_string());
         }
 
+        let mut dynamic_targets = Vec::with_capacity(req.targets.len() + req.transient_targets.len());
+        dynamic_targets.extend(req.targets.iter().cloned());
+        dynamic_targets.extend(req.transient_targets.iter().cloned());
+
         // Step 2: Atomically replace dynamic WFP filters inside a WFP transaction (retrying once
         // if BFE restarted and invalidated our cached dynamic session handle). Existing blocks stay
         // enforced if the transaction aborts — never fail-open!
-        let (new_ids, dynamic_count) = match self.apply_dynamic_kill_switch_tx(&req.targets, false) {
+        let (new_ids, dynamic_count) = match self
+            .apply_dynamic_kill_switch_tx(&dynamic_targets, DynamicBlockMode::FullNonLoopback)
+        {
             Ok(res) => res,
             Err((rc, first_err)) if is_stale_engine_error(rc) => {
                 warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
                 self.engine = None;
                 self.active_filter_ids.clear();
                 self.full_block_active = false;
-                self.apply_dynamic_kill_switch_tx(&req.targets, false)
-                    .map_err(|(_, e)| e)?
+                self.apply_dynamic_kill_switch_tx(
+                    &dynamic_targets,
+                    DynamicBlockMode::FullNonLoopback,
+                )
+                .map_err(|(_, e)| e)?
             }
             Err((_, e)) => return Err(e),
         };
@@ -920,7 +1032,7 @@ impl WfpManager {
     fn apply_dynamic_kill_switch_tx(
         &mut self,
         targets: &[KillSwitchTarget],
-        port53_only: bool,
+        mode: DynamicBlockMode,
     ) -> Result<(Vec<u64>, usize), (u32, String)> {
         let engine = self.ensure_engine().map_err(|e| (0u32, e))?;
         let tx_rc = unsafe { FwpmTransactionBegin0(engine, 0) };
@@ -946,7 +1058,9 @@ impl WfpManager {
             }
 
             let mut permit_ids = Vec::new();
-            self.add_dynamic_loopback_permits(!port53_only, &mut permit_ids)?;
+            // Permit both outbound and inbound loopback in both modes because ConnectedLeakGuard
+            // also blocks inbound private/LAN/multicast layers.
+            self.add_dynamic_loopback_permits(true, &mut permit_ids)?;
 
             for target in targets {
                 let effective_exes = resolve_effective_target_executables(target);
@@ -961,7 +1075,7 @@ impl WfpManager {
                         target_filters += self.add_dynamic_app_block(
                             trimmed,
                             &target.app_id,
-                            port53_only,
+                            mode,
                             &mut new_ids,
                         )?;
                     } else if Path::new(trimmed).exists() {
@@ -976,7 +1090,7 @@ impl WfpManager {
                             target_filters += self.add_dynamic_package_block(
                                 pfn_trimmed,
                                 &target.app_id,
-                                port53_only,
+                                mode,
                                 &mut new_ids,
                             )?;
                         } else if derive_package_sid_string(pfn_trimmed).is_some() {
@@ -985,33 +1099,36 @@ impl WfpManager {
                     }
                 }
                 if target_filters == 0 {
-                    if !port53_only {
-                        warn!(
-                            "Kill-Switch target '{}' produced 0 WFP filters (executables={}, pfn={:?}); continuing with remaining targets",
-                            target.app_id,
-                            effective_exes.len(),
-                            target.package_family_name
-                        );
-                    } else {
-                        warn!(
-                            "Port-53 guard target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
-                            target.app_id,
-                            effective_exes.len(),
-                            target.package_family_name
-                        );
+                    match mode {
+                        DynamicBlockMode::FullNonLoopback => {
+                            warn!(
+                                "Kill-Switch target '{}' produced 0 WFP filters (executables={}, pfn={:?}); continuing with remaining targets",
+                                target.app_id,
+                                effective_exes.len(),
+                                target.package_family_name
+                            );
+                        }
+                        DynamicBlockMode::ConnectedLeakGuard => {
+                            warn!(
+                                "Connected Kill-Switch guard target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
+                                target.app_id,
+                                effective_exes.len(),
+                                target.package_family_name
+                            );
+                        }
                     }
                 }
                 dynamic_count += target_filters;
             }
 
             if dynamic_count == 0 {
-                if !port53_only {
+                if mode == DynamicBlockMode::FullNonLoopback {
                     return Err(
                         "Kill-Switch could not install any WFP block filters for the requested target(s)"
                             .to_string(),
                     );
                 }
-                // No port-53 target filters needed; remove the temporary loopback permits inside the same tx.
+                // No connected-state guard filters needed; remove temporary loopback permits in tx.
                 for pid in permit_ids {
                     let _ = unsafe { FwpmFilterDeleteById0(engine, pid) };
                 }
@@ -1922,5 +2039,84 @@ mod tests {
             );
         }
         assert!(PROXIFYRE_BLOCKED_LAN_REMOTES.contains("LocalSubnet"));
+    }
+
+    #[test]
+    fn connected_kill_switch_blocked_subnets_cover_private_lan_cgnat_multicast_and_exclude_loopback_and_public() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let is_v4_blocked = |ip: Ipv4Addr| -> bool {
+            let n = u32::from(ip);
+            CONNECTED_KS_BLOCKED_V4_SUBNETS
+                .iter()
+                .any(|&(addr, mask, _)| (n & mask) == addr)
+        };
+
+        // Private RFC1918, CGNAT, link-local, 0/8, multicast and broadcast MUST be blocked:
+        for ip in [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 10, 0, 53),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 127, 255, 254),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 168, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(224, 0, 0, 251), // mDNS
+            Ipv4Addr::new(239, 255, 255, 250), // SSDP
+            Ipv4Addr::new(255, 255, 255, 255),
+        ] {
+            assert!(is_v4_blocked(ip), "expected IPv4 {ip} to be blocked in connected Kill-Switch");
+        }
+
+        // Loopback and public internet IPs MUST NOT be blocked by the LAN subnet table:
+        for ip in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 0, 0, 53),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(198, 51, 100, 7),
+            Ipv4Addr::new(100, 63, 255, 255),
+            Ipv4Addr::new(100, 128, 0, 1),
+            Ipv4Addr::new(172, 15, 255, 255),
+            Ipv4Addr::new(172, 32, 0, 1),
+            Ipv4Addr::new(223, 255, 255, 254),
+        ] {
+            assert!(!is_v4_blocked(ip), "expected IPv4 {ip} to remain permitted");
+        }
+
+        let is_v6_blocked = |ip: Ipv6Addr| -> bool {
+            let n = u128::from(ip);
+            CONNECTED_KS_BLOCKED_V6_SUBNETS.iter().any(|&(bytes, prefix_len, _)| {
+                let net = u128::from_be_bytes(bytes);
+                let mask = if prefix_len == 0 {
+                    0u128
+                } else if prefix_len >= 128 {
+                    !0u128
+                } else {
+                    !0u128 << (128 - u32::from(prefix_len))
+                };
+                (n & mask) == (net & mask)
+            })
+        };
+
+        for ip6 in [
+            Ipv6Addr::UNSPECIFIED,
+            "fc00::1".parse::<Ipv6Addr>().unwrap(),
+            "fd12:3456:789a::1".parse::<Ipv6Addr>().unwrap(),
+            "fe80::1".parse::<Ipv6Addr>().unwrap(),
+            "ff02::fb".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            assert!(is_v6_blocked(ip6), "expected IPv6 {ip6} to be blocked");
+        }
+        for ip6 in [
+            Ipv6Addr::LOCALHOST,
+            "2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap(),
+            "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            assert!(!is_v6_blocked(ip6), "expected IPv6 {ip6} to remain permitted");
+        }
     }
 }

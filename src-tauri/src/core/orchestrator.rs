@@ -18,9 +18,9 @@ use crate::core::config_generator::{
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::{
-    AppRule, AppSettings, AppTarget, ConnectionState, EnrichedConnection, HealthSeverity,
-    HealthWarning, NetworkRule, Profile, RuleMatchType, RunningProcessInfo, RuntimeStatus,
-    ServiceStatus, TrafficSample, UdpDiagnosticsReport,
+    AppFolderScopeInfo, AppRule, AppSettings, AppTarget, ConnectionState, EnrichedConnection,
+    HealthSeverity, HealthWarning, NetworkRule, Profile, RuleMatchType, RunningProcessInfo,
+    RuntimeStatus, ServiceStatus, TrafficSample, UdpDiagnosticsReport,
 };
 use crate::core::profile_parser::{
     parse_import_input, profile_to_yaml_snippet, update_profile_from_yaml,
@@ -38,7 +38,8 @@ use crate::infra::network::{
     run_udp_diagnostics, NetworkChangeWatcher,
 };
 use crate::infra::processes::{
-    extract_icon_data_url, list_running_processes, normalize_target_for_path,
+    extract_icon_data_url, inspect_app_folder_scope, list_running_processes,
+    normalize_target_for_path,
 };
 use crate::infra::service_client::{read_pe_file_version, ServiceClient};
 use crate::infra::storage::PortableStorage;
@@ -94,8 +95,16 @@ struct LiveRuntime {
     mihomo_version: Option<String>,
     mihomo_meets_min_version: bool,
     session_auth_password: Option<String>,
+    api_port: Option<u16>,
+    api_secret: Option<String>,
     app_standard_port: Option<u16>,
     app_strict_port: Option<u16>,
+    live_standard_port: Option<u16>,
+    live_strict_port: Option<u16>,
+    live_protected_dns: bool,
+    live_mihomo_bin: Option<PathBuf>,
+    live_proxifyre_sig: Option<String>,
+    live_profile_sig: Option<String>,
     active_session_profile_id: Option<String>,
     proxy_name_map: HashMap<String, String>,
     traffic_stream: Option<MihomoStreamHandle>,
@@ -104,6 +113,7 @@ struct LiveRuntime {
     latency_poller: Option<JoinHandle<()>>,
     interceptor_state: InterceptorState,
     kill_switch_blocked: bool,
+    transient_shield_active: bool,
     bound_physical_interface: Option<String>,
     bound_virtual_interfaces: Vec<String>,
     protected_dns_active: bool,
@@ -581,47 +591,12 @@ impl Orchestrator {
     }
 
     pub async fn get_status(&self) -> RuntimeStatus {
-        // Snapshot `data` and `live` under separate short locks (never nested!) before any blocking I/O.
-        let (
-            active_profile_id,
-            active_profile_name,
-            active_protocol,
-            standard_port,
-            strict_port,
-            ru_direct,
-            settings_snap,
-            portable_writable,
-            portable_warning,
-            has_enabled_apps,
-            has_kill_switch_rules,
-            proxifyre_exe,
-        ) = {
-            let data = self.data.read().await;
-            let active_profile = data
-                .settings
-                .active_profile_id
-                .as_deref()
-                .and_then(|id| data.profiles.iter().find(|p| p.id == id));
-            let proxifyre_exe =
-                crate::infra::interceptor::proxifyre::resolve_proxifyre_exe_path(&data.settings);
-            (
-                active_profile.map(|p| p.id.clone()),
-                active_profile.map(|p| p.name.clone()),
-                active_profile.map(|p| p.protocol.clone()),
-                data.settings.standard_port,
-                data.settings.strict_port,
-                data.settings.ru_direct,
-                data.settings.clone(),
-                data.portable_writable,
-                data.portable_warning.clone(),
-                data.app_rules.iter().any(|r| r.enabled),
-                KillSwitchManager::has_kill_switch_rules(&data.app_rules),
-                proxifyre_exe,
-            )
-        };
-
+        // Snapshot `live` and `data` under separate short locks (never nested!) before any blocking I/O.
+        // Snapshot `live` first so while `Connected`/`Degraded` (including mid-hot-reload server switch)
+        // `active_profile_id` truthfully reflects the currently active tunnel session (`active_session_profile_id`).
         let (
             connection_state,
+            active_session_profile_id,
             mihomo_version,
             mihomo_meets_min_version,
             mihomo_running,
@@ -665,6 +640,7 @@ impl Orchestrator {
 
             (
                 live.connection_state,
+                live.active_session_profile_id.clone(),
                 live.mihomo_version.clone(),
                 live.mihomo_meets_min_version,
                 mihomo_running,
@@ -672,6 +648,51 @@ impl Orchestrator {
                 runtime_warnings,
                 live.kill_switch_blocked,
                 live.last_error.clone(),
+            )
+        };
+
+        let (
+            active_profile_id,
+            active_profile_name,
+            active_protocol,
+            standard_port,
+            strict_port,
+            ru_direct,
+            settings_snap,
+            portable_writable,
+            portable_warning,
+            has_enabled_apps,
+            has_kill_switch_rules,
+            proxifyre_exe,
+        ) = {
+            let data = self.data.read().await;
+            let effective_profile_id = if matches!(
+                connection_state,
+                ConnectionState::Connected | ConnectionState::Degraded
+            ) {
+                active_session_profile_id
+                    .as_deref()
+                    .or(data.settings.active_profile_id.as_deref())
+            } else {
+                data.settings.active_profile_id.as_deref()
+            };
+            let active_profile = effective_profile_id
+                .and_then(|id| data.profiles.iter().find(|p| p.id == id));
+            let proxifyre_exe =
+                crate::infra::interceptor::proxifyre::resolve_proxifyre_exe_path(&data.settings);
+            (
+                active_profile.map(|p| p.id.clone()),
+                active_profile.map(|p| p.name.clone()),
+                active_profile.map(|p| p.protocol.clone()),
+                data.settings.standard_port,
+                data.settings.strict_port,
+                data.settings.ru_direct,
+                data.settings.clone(),
+                data.portable_writable,
+                data.portable_warning.clone(),
+                data.app_rules.iter().any(|r| r.enabled),
+                KillSwitchManager::has_kill_switch_rules(&data.app_rules),
+                proxifyre_exe,
             )
         };
 
@@ -913,6 +934,8 @@ impl Orchestrator {
 
     /// Reconnects only if the VPN is currently active (`Connected` / `Connecting` / `Degraded`)
     /// **after** acquiring `lifecycle_lock`, eliminating races with a concurrent `disconnect()`.
+    /// Prefers zero-downtime `PUT /configs?force=true` hot-reload (and WFP-shielded ProxiFyre
+    /// reload when app rules change) before falling back to a full cold restart.
     async fn reconnect_if_active(self: &Arc<Self>) -> AppResult<bool> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let is_active = matches!(
@@ -922,12 +945,538 @@ impl Orchestrator {
         if !is_active {
             return Ok(false);
         }
+        if let Some(hot_res) = self.try_hot_reload_locked(false).await {
+            hot_res?;
+            return Ok(true);
+        }
         self.connect_locked().await?;
         Ok(true)
     }
 
+    /// Attempts a hot reload of the active `mihomo` session via `PUT /configs?force=true`:
+    /// - When ProxiFyre inputs (`app_rules`, `log_level`, `excludes`, `virtual_interfaces`,
+    ///   `proxifyre_dir`) are unchanged, `ProxiFyreService` is NOT touched at all (0 ms fail-open).
+    /// - When ProxiFyre inputs changed (e.g. toggling an app), engages a transient WFP shield for
+    ///   ALL active VPN apps (both Kill-Switch and regular) across the brief `ProxiFyreService`
+    ///   restart so no app can fail-open.
+    ///
+    /// Returns `None` when a cold `connect_locked()` restart is required (e.g. port change,
+    /// `protected_dns` toggle, `mihomo` binary change, degraded state, or controller reload failure).
+    async fn try_hot_reload_locked(
+        self: &Arc<Self>,
+        force_close_connections: bool,
+    ) -> Option<AppResult<RuntimeStatus>> {
+        let (settings, profiles, app_rules, network_rules, profile) = {
+            let data = self.data.read().await;
+            let chosen = data
+                .settings
+                .active_profile_id
+                .as_deref()
+                .and_then(|id| data.profiles.iter().find(|p| p.id == id).cloned())
+                .or_else(|| data.profiles.first().cloned())?;
+            (
+                data.settings.clone(),
+                data.profiles.clone(),
+                data.app_rules.clone(),
+                data.network_rules.clone(),
+                chosen,
+            )
+        };
+
+        let bin_path = resolve_mihomo_binary(&settings, &self.storage).ok()?;
+
+        let (
+            client,
+            api_port,
+            api_secret,
+            app_standard_port,
+            app_strict_port,
+            session_password,
+            protected_dns_active,
+            prev_proxifyre_sig,
+            prev_profile_sig,
+            prev_profile_id,
+            prev_ks_blocked,
+        ) = {
+            let mut live = self.live.write().await;
+            if live.connection_state != ConnectionState::Connected {
+                return None;
+            }
+            let running = live
+                .mihomo_process
+                .as_mut()
+                .map(|p| p.is_running())
+                .unwrap_or(false);
+            if !running {
+                return None;
+            }
+            if live.live_standard_port != Some(settings.standard_port)
+                || live.live_strict_port != Some(settings.strict_port)
+                || live.live_protected_dns != settings.protected_dns
+                || live.live_mihomo_bin.as_ref() != Some(&bin_path)
+            {
+                return None;
+            }
+            (
+                live.mihomo_client.clone()?,
+                live.api_port?,
+                live.api_secret.clone()?,
+                live.app_standard_port?,
+                live.app_strict_port?,
+                live.session_auth_password.clone()?,
+                live.protected_dns_active,
+                live.live_proxifyre_sig.clone(),
+                live.live_profile_sig.clone(),
+                live.active_session_profile_id.clone(),
+                live.kill_switch_blocked,
+            )
+        };
+
+        // Pre-connect safety check (e.g. optional module route collision / Full Tunnel) BEFORE touching
+        // the live tunnel so a blocked change never disturbs the healthy running connection.
+        let modules_for_validate = Arc::clone(&self.modules);
+        let profile_for_validate = profile.clone();
+        let validate_res = match tokio::task::spawn_blocking(move || {
+            modules_for_validate.validate_before_connect(&profile_for_validate)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => Err(AppError::ModuleBlocked(format!(
+                "Module pre-connect check failed: {e}"
+            ))),
+        };
+        if let Err(err) = validate_res {
+            return Some(Err(err));
+        }
+
+        let modules_for_hooks = Arc::clone(&self.modules);
+        let mut module_hooks = tokio::task::spawn_blocking(move || modules_for_hooks.collect_hooks())
+            .await
+            .unwrap_or_default();
+
+        let (resolved_phys_alias, resolved_virt_aliases) = {
+            let need_phys = settings.bind_physical_interface
+                && module_hooks
+                    .outbound_interface_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                && !is_loopback_server(&profile.server);
+            let need_virt = app_rules.iter().any(|r| r.enabled);
+            if need_phys || need_virt {
+                let extra_kw = module_hooks.virtual_adapter_keywords.clone();
+                tokio::task::spawn_blocking(move || {
+                    let phys = if need_phys {
+                        detect_physical_adapter(&extra_kw)
+                            .ok()
+                            .flatten()
+                            .map(|a| a.alias)
+                    } else {
+                        None
+                    };
+                    let virt = if need_virt {
+                        let mut v: Vec<String> = list_adapters(&extra_kw)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|a| a.is_virtual)
+                            .map(|a| a.alias)
+                            .collect();
+                        v.sort();
+                        v.dedup();
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    (phys, virt)
+                })
+                .await
+                .unwrap_or((None, Vec::new()))
+            } else {
+                (None, Vec::new())
+            }
+        };
+
+        if let Some(ref phys_alias) = resolved_phys_alias {
+            module_hooks.outbound_interface_override = Some(phys_alias.clone());
+        }
+        let effective_bound_phys = if is_loopback_server(&profile.server) {
+            None
+        } else {
+            module_hooks
+                .outbound_interface_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        let next_proxifyre_sig = compute_proxifyre_signature(
+            &settings,
+            &app_rules,
+            &module_hooks,
+            &resolved_virt_aliases,
+        );
+        let proxifyre_changed = prev_proxifyre_sig.as_deref() != Some(next_proxifyre_sig.as_str());
+        let next_profile_sig = compute_profile_signature(&profile);
+        let profile_changed = force_close_connections
+            || prev_profile_sig.as_deref() != Some(next_profile_sig.as_str())
+            || prev_profile_id.as_deref() != Some(profile.id.as_str());
+
+        let bin_for_geo = bin_path.clone();
+        let storage_for_geo = self.storage.clone();
+        let geo_db_status = tokio::task::spawn_blocking(move || {
+            sync_geo_databases(&bin_for_geo, &storage_for_geo);
+            detect_geodb_in_dirs(&[storage_for_geo.runtime_dir()])
+        })
+        .await
+        .unwrap_or_else(|_| GeoDbStatus::all_present());
+
+        let mut generated = match generate_mihomo_config_with_options(
+            &MihomoConfigInput {
+                profile: &profile,
+                settings: &settings,
+                app_rules: &app_rules,
+                network_rules: &network_rules,
+                module_hooks: &module_hooks,
+                api_port,
+                app_standard_port: Some(app_standard_port),
+                app_strict_port: Some(app_strict_port),
+                api_secret: &api_secret,
+                session_auth_password: &session_password,
+                external_profiles: &profiles,
+            },
+            geo_db_status,
+            protected_dns_active,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => return Some(Err(err)),
+        };
+
+        let has_enabled_apps = app_rules.iter().any(|r| r.enabled);
+        let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
+        let mut ks_engaged_ok = false;
+        let mut transient_shield_engaged = false;
+
+        if proxifyre_changed {
+            self.abort_watchdog().await;
+
+            // Engage dynamic WFP shield for ALL enabled apps (KS + transient non-KS) BEFORE
+            // restarting ProxiFyreService so zero packets fail-open during the 1-2s service reload.
+            if has_ks || has_enabled_apps {
+                let ks = self.kill_switch.clone();
+                let rules_clone = app_rules.clone();
+                let settings_clone = settings.clone();
+                let hooks_clone = module_hooks.clone();
+                let shield_res = tokio::task::spawn_blocking(move || {
+                    ks.engage_reload_shield(&rules_clone, &settings_clone, &hooks_clone)
+                })
+                .await
+                .map_err(|e| AppError::Firewall(format!("Kill-Switch shield worker failed: {e}")))
+                .and_then(|r| r);
+
+                match shield_res {
+                    Ok(has_transient) => {
+                        ks_engaged_ok = has_ks;
+                        transient_shield_engaged = has_transient;
+                        let mut live = self.live.write().await;
+                        live.kill_switch_blocked = has_ks;
+                        live.transient_shield_active = has_transient;
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Hot-reload WFP shield failed for Kill-Switch apps, aborting reload fail-closed: {err}"
+                        );
+                        let wd = self.spawn_watchdog(false);
+                        self.live.write().await.watchdog = Some(wd);
+                        return Some(Err(err));
+                    }
+                }
+            }
+        }
+
+        // Apply updated YAML in-memory via `PUT /configs?force=true` BEFORE writing
+        // `runtime/mihomo.yaml` to disk, so external observers never see unapplied YAML.
+        let mut reload_ok = false;
+        let mut attempt_with_externals = true;
+        loop {
+            match client.reload_config_payload(&generated.yaml).await {
+                Ok(()) => {
+                    reload_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    if attempt_with_externals && generated.profile_proxy_names.len() > 1 {
+                        warn!(
+                            "mihomo hot-reload failed with {} embedded profiles ({err}); retrying active profile only",
+                            generated.profile_proxy_names.len()
+                        );
+                        attempt_with_externals = false;
+                        if let Ok(minimal_cfg) = generate_mihomo_config_with_options(
+                            &MihomoConfigInput {
+                                profile: &profile,
+                                settings: &settings,
+                                app_rules: &app_rules,
+                                network_rules: &network_rules,
+                                module_hooks: &module_hooks,
+                                api_port,
+                                app_standard_port: Some(app_standard_port),
+                                app_strict_port: Some(app_strict_port),
+                                api_secret: &api_secret,
+                                session_auth_password: &session_password,
+                                external_profiles: &[],
+                            },
+                            geo_db_status,
+                            protected_dns_active,
+                        ) {
+                            generated = minimal_cfg;
+                            continue;
+                        }
+                    }
+                    warn!(
+                        "mihomo PUT /configs?force=true hot-reload failed ({err}); falling back to cold restart"
+                    );
+                    break;
+                }
+            }
+        }
+
+        if !reload_ok {
+            // Fall back cleanly to `connect_locked()` (which preserves/reconciles any engaged shield).
+            return None;
+        }
+
+        let mut final_state = ConnectionState::Connected;
+        let mut updated_interceptor_state: Option<InterceptorState> = None;
+        let mut last_error: Option<String> = None;
+        let mut ks_still_blocked = false;
+
+        if proxifyre_changed {
+            if has_enabled_apps {
+                let interceptor = Arc::clone(&self.interceptor);
+                let rules_clone = app_rules.clone();
+                let settings_clone = settings.clone();
+                let pass_clone = session_password.clone();
+                let hooks_clone = module_hooks.clone();
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    interceptor.apply_and_start(
+                        &rules_clone,
+                        &settings_clone,
+                        app_standard_port,
+                        app_strict_port,
+                        &pass_clone,
+                        &hooks_clone,
+                    )
+                })
+                .await
+                .map_err(|e| AppError::Interceptor(format!("Interceptor worker failed: {e}")))
+                .and_then(|r| r);
+
+                match apply_res {
+                    Ok(state) => {
+                        let healthy = state.active && state.driver_running;
+                        updated_interceptor_state = Some(state);
+                        if healthy {
+                            if ks_engaged_ok || transient_shield_engaged || prev_ks_blocked {
+                                let ks = self.kill_switch.clone();
+                                let rules_clone = app_rules.clone();
+                                let settings_clone = settings.clone();
+                                let hooks_clone = module_hooks.clone();
+                                let release_res = tokio::task::spawn_blocking(move || {
+                                    ks.release_while_connected(
+                                        &rules_clone,
+                                        &settings_clone,
+                                        &hooks_clone,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| {
+                                    AppError::Firewall(format!(
+                                        "Kill-Switch release worker failed: {e}"
+                                    ))
+                                })
+                                .and_then(|r| r);
+
+                                if let Err(err) = release_res {
+                                    warn!("Failed to release dynamic Kill-Switch block after hot-reload: {err}");
+                                    final_state = ConnectionState::Degraded;
+                                    ks_still_blocked = ks_engaged_ok;
+                                    last_error = Some(err.to_string());
+                                }
+                            }
+                        } else {
+                            final_state = ConnectionState::Degraded;
+                            ks_still_blocked = ks_engaged_ok;
+                            // Drop transient shield for non-KS apps while keeping real KS blocks intact.
+                            if transient_shield_engaged {
+                                let ks = self.kill_switch.clone();
+                                let rules_clone = app_rules.clone();
+                                let settings_clone = settings.clone();
+                                let hooks_clone = module_hooks.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if has_ks {
+                                        let _ = ks.engage_block(
+                                            &rules_clone,
+                                            &settings_clone,
+                                            &hooks_clone,
+                                        );
+                                    } else {
+                                        let _ = ks.release_while_connected(
+                                            &rules_clone,
+                                            &settings_clone,
+                                            &hooks_clone,
+                                        );
+                                    }
+                                })
+                                .await;
+                            }
+                            last_error = Some(
+                                if updated_interceptor_state
+                                    .as_ref()
+                                    .is_some_and(|s| !s.driver_running)
+                                {
+                                    "Драйвер WinpkFilter (ndisrd) не запущен — per-app перехват не активен"
+                                        .to_string()
+                                } else {
+                                    "Служба ProxiFyre не активна — per-app перехват не активен"
+                                        .to_string()
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Per-app interceptor reload degraded: {err}");
+                        final_state = ConnectionState::Degraded;
+                        ks_still_blocked = ks_engaged_ok;
+                        last_error = Some(err.to_string());
+                        if transient_shield_engaged {
+                            let ks = self.kill_switch.clone();
+                            let rules_clone = app_rules.clone();
+                            let settings_clone = settings.clone();
+                            let hooks_clone = module_hooks.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if has_ks {
+                                    let _ = ks.engage_block(
+                                        &rules_clone,
+                                        &settings_clone,
+                                        &hooks_clone,
+                                    );
+                                } else {
+                                    let _ = ks.release_while_connected(
+                                        &rules_clone,
+                                        &settings_clone,
+                                        &hooks_clone,
+                                    );
+                                }
+                            })
+                            .await;
+                        }
+                        let mut degraded_state = InterceptorState::default();
+                        degraded_state.warnings.push(HealthWarning {
+                            code: "INTERCEPTOR_DEGRADED".to_string(),
+                            title: "Per-app перехват не активен".to_string(),
+                            detail: err.to_string(),
+                            severity: HealthSeverity::Warn,
+                        });
+                        updated_interceptor_state = Some(degraded_state);
+                    }
+                }
+            } else {
+                let interceptor = Arc::clone(&self.interceptor);
+                let settings_stop = settings.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || interceptor.stop(&settings_stop)).await;
+                updated_interceptor_state = Some(InterceptorState::default());
+
+                if ks_engaged_ok || transient_shield_engaged || prev_ks_blocked {
+                    let ks = self.kill_switch.clone();
+                    let rules_clone = app_rules.clone();
+                    let settings_clone = settings.clone();
+                    let hooks_clone = module_hooks.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ =
+                            ks.release_while_connected(&rules_clone, &settings_clone, &hooks_clone);
+                    })
+                    .await;
+                }
+            }
+        } else if profile_changed {
+            // Active server/profile changed: close existing proxied connections so traffic moves
+            // immediately to the newly selected upstream while ProxiFyre keeps intercepting seamlessly.
+            if let Err(err) = client.close_all_connections().await {
+                warn!("Could not close stale connections after hot profile switch: {err}");
+            }
+        }
+
+        // Persist the applied YAML snapshot to `runtime/mihomo.yaml` AFTER `PUT /configs?force=true`
+        // (and stale-connection teardown / ProxiFyre sync) have completed.
+        if let Err(err) = self.storage.write_runtime_mihomo_yaml(&generated.yaml) {
+            warn!("Hot-reload succeeded in mihomo, but could not persist runtime/mihomo.yaml: {err}");
+        }
+
+        let modules_connected = Arc::clone(&self.modules);
+        let profile_connected = profile.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            modules_connected.notify_connected(&profile_connected)
+        })
+        .await;
+
+        let sibling_profile_ids: Vec<String> = profiles
+            .iter()
+            .filter(|p| p.id != profile.id && generated.profile_proxy_names.contains_key(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+
+        {
+            let mut live = self.live.write().await;
+            live.connection_state = final_state;
+            live.active_session_profile_id = Some(profile.id.clone());
+            live.proxy_name_map = generated.profile_proxy_names;
+            live.bound_physical_interface = effective_bound_phys;
+            live.bound_virtual_interfaces = resolved_virt_aliases;
+            live.live_proxifyre_sig = Some(next_proxifyre_sig);
+            live.live_profile_sig = Some(next_profile_sig);
+            live.kill_switch_blocked = ks_still_blocked;
+            live.transient_shield_active = false;
+            live.last_error = last_error;
+            if let Some(st) = updated_interceptor_state {
+                live.interceptor_state = st;
+            }
+            if profile_changed {
+                if let Some(old_lp) = live.latency_poller.take() {
+                    old_lp.abort();
+                }
+            }
+        }
+
+        if proxifyre_changed {
+            let wd = self.spawn_watchdog(has_enabled_apps && final_state == ConnectionState::Degraded);
+            self.live.write().await.watchdog = Some(wd);
+        }
+        if profile_changed {
+            let lp = self.spawn_latency_poller(profile.id.clone(), sibling_profile_ids);
+            self.live.write().await.latency_poller = Some(lp);
+        }
+
+        info!(
+            "Hot-reloaded mihomo config seamlessly (profile='{}', proxifyre_restarted={}, profile_changed={})",
+            profile.name, proxifyre_changed, profile_changed
+        );
+
+        let status = self.get_status().await;
+        if let Some(sink) = self.event_sink.read().await.clone() {
+            sink.on_status_changed(&status);
+        }
+        Some(Ok(status))
+    }
+
     async fn connect_locked(self: &Arc<Self>) -> AppResult<RuntimeStatus> {
         self.abort_watchdog().await;
+        let was_already_active = matches!(
+            self.live.read().await.connection_state,
+            ConnectionState::Connected | ConnectionState::Degraded
+        );
 
         let (settings, profiles, app_rules, network_rules, profile) = {
             let _persist_guard = self.persist_lock.lock().await;
@@ -1066,16 +1615,26 @@ impl Orchestrator {
         self.emit_transition_status().await;
 
         // Fail-closed: engage dynamic Kill-Switch block while transitioning, or clear any stale
-        // Kill-Switch blocks when no Kill-Switch rules remain active.
+        // Kill-Switch blocks when no Kill-Switch rules remain active. When reloading from an
+        // already-active VPN session, also shield enabled non-KS apps transiently so they never
+        // fail-open during the ProxiFyreService restart window.
         let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
+        let has_enabled_apps_pre = app_rules.iter().any(|r| r.enabled);
         let mut ks_engaged_ok = false;
-        if has_ks {
+        let mut transient_shield_engaged = false;
+        if has_ks || (was_already_active && has_enabled_apps_pre) {
             let ks = self.kill_switch.clone();
             let rules_clone = app_rules.clone();
             let settings_clone = settings.clone();
             let hooks_clone = module_hooks.clone();
+            let use_reload_shield = was_already_active && has_enabled_apps_pre;
             let res = tokio::task::spawn_blocking(move || {
-                ks.engage_block(&rules_clone, &settings_clone, &hooks_clone)
+                if use_reload_shield {
+                    ks.engage_reload_shield(&rules_clone, &settings_clone, &hooks_clone)
+                } else {
+                    ks.engage_block(&rules_clone, &settings_clone, &hooks_clone)
+                        .map(|()| false)
+                }
             })
             .await
             .map_err(|e| AppError::Firewall(format!("Kill-Switch worker failed: {e}")))
@@ -1086,10 +1645,15 @@ impl Orchestrator {
                 self.record_connect_error_with_ks(&err, false).await;
                 return Err(err);
             }
-            ks_engaged_ok = true;
-            self.live.write().await.kill_switch_blocked = true;
+            let has_transient = res.unwrap_or(false);
+            ks_engaged_ok = has_ks;
+            transient_shield_engaged = has_transient;
+            let mut live = self.live.write().await;
+            live.kill_switch_blocked = has_ks;
+            live.transient_shield_active = has_transient;
         } else {
-            let was_blocked = self.live.read().await.kill_switch_blocked;
+            let was_blocked = self.live.read().await.kill_switch_blocked
+                || self.live.read().await.transient_shield_active;
             let ks = self.kill_switch.clone();
             let rules_clone = app_rules.clone();
             let settings_clone = settings.clone();
@@ -1100,14 +1664,18 @@ impl Orchestrator {
             .await;
             match res {
                 Ok(Ok(())) => {
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.transient_shield_active = false;
                 }
                 Ok(Err(err)) if was_blocked => {
                     warn!("Could not release stale Kill-Switch block on connect: {err}");
                 }
                 _ => {
                     if !was_blocked {
-                        self.live.write().await.kill_switch_blocked = false;
+                        let mut live = self.live.write().await;
+                        live.kill_switch_blocked = false;
+                        live.transient_shield_active = false;
                     }
                 }
             }
@@ -1519,7 +2087,7 @@ impl Orchestrator {
                     interceptor_state = state;
                     if interceptor_state.active && interceptor_state.driver_running {
                         // Safe WFP-before-NDIS release: mihomo + ndisrd + ProxiFyre are verified live.
-                        if ks_engaged_ok {
+                        if ks_engaged_ok || transient_shield_engaged {
                             let ks = self.kill_switch.clone();
                             let rules_clone = app_rules.clone();
                             let settings_clone = settings.clone();
@@ -1547,6 +2115,28 @@ impl Orchestrator {
                     } else {
                         final_state = ConnectionState::Degraded;
                         ks_still_blocked = ks_engaged_ok;
+                        if transient_shield_engaged {
+                            let ks = self.kill_switch.clone();
+                            let rules_clone = app_rules.clone();
+                            let settings_clone = settings.clone();
+                            let hooks_clone = module_hooks.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if has_ks {
+                                    let _ = ks.engage_block(
+                                        &rules_clone,
+                                        &settings_clone,
+                                        &hooks_clone,
+                                    );
+                                } else {
+                                    let _ = ks.release_while_connected(
+                                        &rules_clone,
+                                        &settings_clone,
+                                        &hooks_clone,
+                                    );
+                                }
+                            })
+                            .await;
+                        }
                         last_error = Some(if !interceptor_state.driver_running {
                             "Драйвер WinpkFilter (ndisrd) не запущен — per-app перехват не активен"
                                 .to_string()
@@ -1560,6 +2150,24 @@ impl Orchestrator {
                     warn!("Per-app interceptor activation degraded: {err}");
                     final_state = ConnectionState::Degraded;
                     ks_still_blocked = ks_engaged_ok;
+                    if transient_shield_engaged {
+                        let ks = self.kill_switch.clone();
+                        let rules_clone = app_rules.clone();
+                        let settings_clone = settings.clone();
+                        let hooks_clone = module_hooks.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if has_ks {
+                                let _ = ks.engage_block(&rules_clone, &settings_clone, &hooks_clone);
+                            } else {
+                                let _ = ks.release_while_connected(
+                                    &rules_clone,
+                                    &settings_clone,
+                                    &hooks_clone,
+                                );
+                            }
+                        })
+                        .await;
+                    }
                     last_error = Some(err.to_string());
                     interceptor_state.warnings.push(HealthWarning {
                         code: "INTERCEPTOR_DEGRADED".to_string(),
@@ -1573,6 +2181,16 @@ impl Orchestrator {
             let interceptor = Arc::clone(&self.interceptor);
             let settings_stop = settings.clone();
             let _ = tokio::task::spawn_blocking(move || interceptor.stop(&settings_stop)).await;
+            if ks_engaged_ok || transient_shield_engaged {
+                let ks = self.kill_switch.clone();
+                let rules_clone = app_rules.clone();
+                let settings_clone = settings.clone();
+                let hooks_clone = module_hooks.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = ks.release_while_connected(&rules_clone, &settings_clone, &hooks_clone);
+                })
+                .await;
+            }
         }
 
         self.live.write().await.last_traffic = TrafficSample::default();
@@ -1656,6 +2274,14 @@ impl Orchestrator {
             .collect();
         let initially_degraded = has_enabled_apps && final_state == ConnectionState::Degraded;
 
+        let live_proxifyre_sig = compute_proxifyre_signature(
+            &settings,
+            &app_rules,
+            &module_hooks,
+            &resolved_virt_aliases,
+        );
+        let live_profile_sig = compute_profile_signature(&profile);
+
         {
             let mut live = self.live.write().await;
             if let Some(old_wd) = live.watchdog.take() {
@@ -1670,14 +2296,23 @@ impl Orchestrator {
             live.mihomo_version = Some(version);
             live.mihomo_meets_min_version = meets_min;
             live.session_auth_password = Some(session_password);
+            live.api_port = Some(api_port);
+            live.api_secret = Some(api_secret);
             live.app_standard_port = Some(app_standard_port);
             live.app_strict_port = Some(app_strict_port);
+            live.live_standard_port = Some(settings.standard_port);
+            live.live_strict_port = Some(settings.strict_port);
+            live.live_protected_dns = settings.protected_dns;
+            live.live_mihomo_bin = Some(bin_path);
+            live.live_proxifyre_sig = Some(live_proxifyre_sig);
+            live.live_profile_sig = Some(live_profile_sig);
             live.active_session_profile_id = Some(profile.id.clone());
             live.proxy_name_map = generated.profile_proxy_names;
             live.traffic_stream = Some(traffic_stream);
             live.connections_stream = Some(connections_stream);
             live.interceptor_state = interceptor_state;
             live.kill_switch_blocked = ks_still_blocked;
+            live.transient_shield_active = false;
             live.bound_physical_interface = effective_bound_phys;
             live.bound_virtual_interfaces = resolved_virt_aliases;
             live.protected_dns_active = protected_dns_active;
@@ -1767,13 +2402,22 @@ impl Orchestrator {
             live.connection_state = ConnectionState::Disconnected;
             live.interceptor_state.active = false;
             live.kill_switch_blocked = ks_blocked;
+            live.transient_shield_active = false;
             live.bound_physical_interface = None;
             live.bound_virtual_interfaces.clear();
             live.protected_dns_active = false;
             live.protected_dns_warning = None;
             live.session_auth_password = None;
+            live.api_port = None;
+            live.api_secret = None;
             live.app_standard_port = None;
             live.app_strict_port = None;
+            live.live_standard_port = None;
+            live.live_strict_port = None;
+            live.live_protected_dns = false;
+            live.live_mihomo_bin = None;
+            live.live_proxifyre_sig = None;
+            live.live_profile_sig = None;
             live.active_session_profile_id = None;
             live.proxy_name_map.clear();
             live.last_connections.clear();
@@ -1888,26 +2532,30 @@ impl Orchestrator {
             data.settings.active_profile_id = updated_settings.active_profile_id;
         }
 
-        let transitioning_to_new = if is_active {
-            let mut live = self.live.write().await;
-            if matches!(
-                live.connection_state,
-                ConnectionState::Connected | ConnectionState::Degraded
-            ) {
-                live.connection_state = ConnectionState::Connecting;
-                live.last_error = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if transitioning_to_new {
-            self.emit_transition_status().await;
-        }
-
         if is_active {
+            // Try zero-downtime hot-reload first (keeps ProxiFyreService running continuously,
+            // closes old proxied sockets so traffic immediately uses the newly chosen server).
+            if let Some(hot_res) = self.try_hot_reload_locked(true).await {
+                return hot_res;
+            }
+
+            let transitioning_to_new = {
+                let mut live = self.live.write().await;
+                if matches!(
+                    live.connection_state,
+                    ConnectionState::Connected | ConnectionState::Degraded
+                ) {
+                    live.connection_state = ConnectionState::Connecting;
+                    live.last_error = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if transitioning_to_new {
+                self.emit_transition_status().await;
+            }
+
             self.connect_locked().await
         } else {
             {
@@ -2322,6 +2970,132 @@ impl Orchestrator {
 
     pub async fn list_app_rules(&self) -> Vec<AppRule> {
         self.data.read().await.app_rules.clone()
+    }
+
+    pub async fn inspect_app_folder_scopes(&self) -> Vec<AppFolderScopeInfo> {
+        let exact_rules: Vec<(String, String)> = {
+            let data = self.data.read().await;
+            data.app_rules
+                .iter()
+                .filter_map(|r| match &r.target {
+                    AppTarget::ExactPath { path } => Some((r.id.clone(), path.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        if exact_rules.is_empty() {
+            return Vec::new();
+        }
+
+        tokio::task::spawn_blocking(move || {
+            exact_rules
+                .into_iter()
+                .filter_map(|(id, path)| inspect_app_folder_scope(&id, &path))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Converts an `ExactPath` rule to a folder-wide `PathPrefix` rule and automatically merges
+    /// any duplicate child `ExactPath` rules residing under that same folder (preserving the
+    /// strictest `kill_switch` / `kill_switch_persistent` / `tcp_only` flags).
+    pub async fn expand_app_rule_to_folder(
+        self: &Arc<Self>,
+        app_id: &str,
+        folder_path: &str,
+    ) -> AppResult<Vec<AppRule>> {
+        let clean_folder = folder_path
+            .trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string();
+        if clean_folder.is_empty() || clean_folder.len() <= 3 {
+            return Err(AppError::Validation(
+                "Некорректная папка приложения для расширения правила".to_string(),
+            ));
+        }
+
+        let folder_lower_prefix = format!("{}\\", clean_folder.to_ascii_lowercase());
+        let folder_lower_exact = clean_folder.to_ascii_lowercase();
+
+        let next_rules = {
+            let _persist_guard = self.persist_lock.lock().await;
+            let current = self.data.read().await.app_rules.clone();
+            let Some(mut primary) = current.iter().find(|r| r.id == app_id).cloned() else {
+                return Err(AppError::NotFound(format!(
+                    "Правило приложения '{app_id}' не найдено"
+                )));
+            };
+
+            let mut merged_rules = Vec::with_capacity(current.len());
+            let mut primary_slot_idx: Option<usize> = None;
+
+            for rule in current {
+                if rule.id == app_id {
+                    primary_slot_idx = Some(merged_rules.len());
+                    merged_rules.push(rule);
+                    continue;
+                }
+
+                let absorbed = match &rule.target {
+                    AppTarget::ExactPath { path } => {
+                        let norm = path
+                            .trim()
+                            .trim_matches('"')
+                            .replace('/', "\\")
+                            .to_ascii_lowercase();
+                        norm.starts_with(&folder_lower_prefix)
+                    }
+                    AppTarget::PathPrefix { prefix } => {
+                        let norm = prefix
+                            .trim()
+                            .trim_matches('"')
+                            .replace('/', "\\")
+                            .trim_end_matches('\\')
+                            .to_ascii_lowercase();
+                        norm == folder_lower_exact || norm.starts_with(&folder_lower_prefix)
+                    }
+                    _ => false,
+                };
+
+                if absorbed {
+                    primary.enabled |= rule.enabled;
+                    primary.kill_switch |= rule.kill_switch;
+                    primary.kill_switch_persistent |= rule.kill_switch_persistent;
+                    primary.tcp_only |= rule.tcp_only;
+                    primary.pinned |= rule.pinned;
+                    if primary.icon_data_url.is_none() {
+                        primary.icon_data_url = rule.icon_data_url;
+                    }
+                } else {
+                    merged_rules.push(rule);
+                }
+            }
+
+            primary.target = AppTarget::PathPrefix {
+                prefix: clean_folder,
+            };
+            if let Some(idx) = primary_slot_idx {
+                merged_rules[idx] = primary;
+            }
+
+            let storage = self.storage.clone();
+            let rules_for_disk = merged_rules.clone();
+            tokio::task::spawn_blocking(move || storage.save_app_rules(&rules_for_disk))
+                .await
+                .map_err(|e| AppError::Storage(format!("App rules save worker failed: {e}")))??;
+
+            let mut data = self.data.write().await;
+            data.app_rules = merged_rules.clone();
+            self.update_app_rules_cache(&data.app_rules);
+            merged_rules
+        };
+
+        self.schedule_background_reload_debounced(250, true);
+        Ok(next_rules)
     }
 
     pub async fn save_app_rule(self: &Arc<Self>, mut rule: AppRule) -> AppResult<AppRule> {
@@ -3426,20 +4200,34 @@ impl Orchestrator {
             (data.settings.clone(), data.app_rules.clone())
         };
         let has_ks = KillSwitchManager::has_kill_switch_rules(&app_rules);
-        let mut ks_blocked = self.live.read().await.kill_switch_blocked;
-        if try_engage_ks && has_ks && !ks_blocked {
+        let (mut ks_blocked, had_transient) = {
+            let live = self.live.read().await;
+            (live.kill_switch_blocked, live.transient_shield_active)
+        };
+        if (try_engage_ks && has_ks && (!ks_blocked || had_transient))
+            || (!has_ks && had_transient)
+        {
             let modules_hooks = Arc::clone(&self.modules);
             let hooks = tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
                 .await
                 .unwrap_or_default();
             let ks = self.kill_switch.clone();
             let settings_ks = settings.clone();
-            if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                ks.engage_block(&app_rules, &settings_ks, &hooks)
-            })
-            .await
-            {
-                ks_blocked = true;
+            if try_engage_ks && has_ks {
+                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
+                    ks.engage_block(&app_rules, &settings_ks, &hooks)
+                })
+                .await
+                {
+                    ks_blocked = true;
+                }
+            } else if had_transient {
+                // Never leave non-Kill-Switch apps blocked if a shielded reload failed.
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = ks.release_while_connected(&app_rules, &settings_ks, &hooks);
+                })
+                .await;
+                ks_blocked = false;
             }
         }
 
@@ -3455,6 +4243,7 @@ impl Orchestrator {
             live.connection_state = ConnectionState::Error;
             live.interceptor_state.active = false;
             live.kill_switch_blocked = ks_blocked;
+            live.transient_shield_active = false;
             live.last_error = Some(err.to_string());
         }
         self.emit_status().await;
@@ -3585,8 +4374,16 @@ impl Orchestrator {
             live.bound_virtual_interfaces.clear();
             live.mihomo_client = None;
             live.session_auth_password = None;
+            live.api_port = None;
+            live.api_secret = None;
             live.app_standard_port = None;
             live.app_strict_port = None;
+            live.live_standard_port = None;
+            live.live_strict_port = None;
+            live.live_protected_dns = false;
+            live.live_mihomo_bin = None;
+            live.live_proxifyre_sig = None;
+            live.live_profile_sig = None;
             live.active_session_profile_id = None;
             live.proxy_name_map.clear();
             live.last_connections.clear();
@@ -3728,9 +4525,18 @@ impl Orchestrator {
                         live.mihomo_process = None;
                         live.mihomo_client = None;
                         live.session_auth_password = None;
+                        live.api_port = None;
+                        live.api_secret = None;
                         live.app_standard_port = None;
                         live.app_strict_port = None;
+                        live.live_standard_port = None;
+                        live.live_strict_port = None;
+                        live.live_protected_dns = false;
+                        live.live_mihomo_bin = None;
+                        live.live_proxifyre_sig = None;
+                        live.live_profile_sig = None;
                         live.active_session_profile_id = None;
+                        live.transient_shield_active = false;
                         live.proxy_name_map.clear();
                         let lp = live.latency_poller.take();
                         let ts = live.traffic_stream.take();
@@ -3937,6 +4743,41 @@ impl Orchestrator {
             }
         })
     }
+}
+
+fn compute_proxifyre_signature(
+    settings: &AppSettings,
+    app_rules: &[AppRule],
+    module_hooks: &crate::modules::ModuleHooksSnapshot,
+    virtual_aliases: &[String],
+) -> String {
+    let enabled_apps: Vec<(&str, &AppTarget, bool)> = app_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| (r.id.as_str(), &r.target, r.kill_switch))
+        .collect();
+    serde_json::to_string(&(
+        &settings.proxifyre_dir,
+        &settings.mihomo_path,
+        &settings.log_level,
+        enabled_apps,
+        &module_hooks.interceptor_excludes,
+        &module_hooks.block_inbound_interfaces,
+        virtual_aliases,
+    ))
+    .unwrap_or_default()
+}
+
+fn compute_profile_signature(profile: &Profile) -> String {
+    serde_json::to_string(&(
+        &profile.id,
+        &profile.protocol,
+        &profile.server,
+        profile.port,
+        profile.supports_ipv6,
+        &profile.extra_fields,
+    ))
+    .unwrap_or_default()
 }
 
 fn strip_app_rule_icons(rules: &[AppRule]) -> Arc<Vec<AppRule>> {

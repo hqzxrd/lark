@@ -5,7 +5,7 @@ pub mod profile;
 pub mod settings;
 pub mod status;
 
-pub use app_rule::{AppRule, AppTarget, RunningProcessInfo};
+pub use app_rule::{AppFolderScopeInfo, AppRule, AppTarget, RunningProcessInfo};
 pub use connection::{EnrichedConnection, TrafficSample};
 pub use network_rule::{NetworkRule, RuleAction, RuleMatchType};
 pub use profile::{Profile, StringOrInt};

@@ -67,6 +67,17 @@ pub struct RunningProcessInfo {
     pub is_elevated_or_protected: bool,
 }
 
+/// Safe folder-scope metadata for an `ExactPath` app rule, enabling a one-click
+/// "File <-> Folder" toggle and surfacing uncovered sibling `.exe` binaries in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppFolderScopeInfo {
+    pub app_id: String,
+    pub folder_path: String,
+    pub total_executables: usize,
+    pub sibling_executables: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,9 +1,9 @@
 ﻿$ErrorActionPreference = 'Stop'
 
 # Executed INSIDE Windows Sandbox (disposable clean Windows 11 VM with zero host impact).
-# Comprehensive 20-case real-OS + live-UI correctness, responsiveness & speed suite against
+# Comprehensive 22-case real-OS + live-UI correctness, responsiveness, WFP & speed suite against
 # the hardened production release binaries (zero VC++ DLLs, zero test-hooks, real SYSTEM service,
-# real WebView2, real mihomo.exe, real Windows Registry & Windows Defender Firewall):
+# real WebView2, real mihomo.exe, real Windows Registry, real WFP BFE & Windows Defender Firewall):
 #
 #   1. Install LarkHelperService from Cyrillic + spaces path (`C:\Lark Тест\Моя Папка`)
 #   2. Real `mihomo.exe -t` validation from Cyrillic + spaces path with bundled GeoDBs
@@ -13,15 +13,17 @@
 #   6. Protected `C:\Program Files\` launch boots WebView2 cleanly & surfaces PORTABLE_NOT_WRITABLE
 #   7. Corrupt `settings.json` + corrupt profile JSON alongside UTF-8 BOM `ValidNode` boots & keeps `ValidNode`
 #   8. Live-UI Connect + real SYSTEM service + auto-clear poisoned HKCU System Proxy + zero UI freeze / zero cursor-wait
-#   9. Real packet routing correctness: RU -> Direct bypasses VPN, foreign -> VPN, custom Direct/Block, live UI RU toggle
+#   9. Real packet routing correctness: encrypted DNS, RU -> Direct bypass, foreign -> VPN, custom Direct/Block, live UI RU hot-reload (same PID)
 #  10. Real speed & SHA-256 integrity benchmark: 32 MB HTTP Download + 8 MB SOCKS5 Upload + live Dashboard MB UI
 #  11. 24x concurrent parallel streams stress test (24 MB parallel) + SHA-256 + mihomo memory leak guard
-#  12. In-UI live server switch (NodeA -> NodeB) + Disconnect -> Reconnect -> Disconnect + zero cursor-wait & zero freeze
-#  13. In-UI navigation across all 6 tabs + live rule add/delete + human-readable Russian error check
+#  12. In-UI live server hot-switch (NodeA -> NodeB, same PID) + Disconnect -> Reconnect -> Disconnect + zero cursor-wait & zero freeze
+#  13. In-UI navigation across all 6 tabs + live rule hot-reload CRUD (same PID) + human-readable Russian error check
 #  14. Watchdog detects forcible `mihomo.exe` kill -> transitions to `error` -> 1-click reconnect -> clean disconnect
 #  15. Pre-flight port conflict (`127.0.0.1:10808` occupied) -> clear Russian error + 0 zombie mihomo
 #  16. Missing `bin\mihomo.exe` -> clear Russian error without crashing UI
+# 16b. Audit `runtime\mihomo.log` (0 `level=error` / `level=fatal` / `listen err:` / DNS bind errors)
 #  17. Service restart crash-recovery cleans orphaned `Lark-NRPT-Managed` keys & `dirty-state.json`
+# 17b. Real kernel WFP `ConnectedLeakGuard` (LAN/private/DNS53 blocks + loopback permit) & transient reload shield in Windows BFE
 #  18. `--uninstall` deletes real Windows Defender Firewall `Lark-Managed-*` rules & removes SCM cleanly
 #  19. 3x consecutive back-to-back Install -> Running -> Uninstall SCM torture loop (0 sleep)
 #  20. Fresh portable folder auto-bootstraps dirs & clean WebView2 + production CLI hardening (SDDL / --test-pipe)
@@ -1059,11 +1061,13 @@ Run-Check "7. Corrupt settings.json & malformed profile JSON graceful boot + pre
 
 # Prepare live integration session in $movedDir (authorized for SYSTEM LarkHelperService)
 # Plant two profiles (SandboxNodeA + SandboxNodeB), network rules (direct + block),
-# and Sandbox hosts entries for DIRECT-bypassed domains (sandbox-test.ru + sandbox-direct.lark.test)
-# so DIRECT traffic resolves cleanly inside the offline Windows Sandbox VM while foreign domains
-# ONLY succeed when routed through our local SOCKS5 VPN upstream on 127.0.0.1:19999!
+# and a Sandbox hosts entry for the custom DIRECT domain (`sandbox-direct.lark.test`)
+# so DIRECT `hosts` resolution returns HTTP 204 inside the offline Windows Sandbox VM,
+# while `sandbox-test.ru` remains an external `.ru` domain (NOT mapped to 127.0.0.1 in hosts,
+# otherwise `mihomo` with `dns.enable: true` + `use-system-hosts: true` legitimately routes
+# 127.0.0.1 DIRECT via `GEOIP,private`) and flips cleanly into SOCKS5 upstream when RU->Direct is OFF!
 $hostsFile = "$env:WINDIR\System32\drivers\etc\hosts"
-Add-Content -Path $hostsFile -Value "`r`n127.0.0.1 sandbox-test.ru`r`n127.0.0.1 sandbox-direct.lark.test`r`n"
+Add-Content -Path $hostsFile -Value "`r`n127.0.0.1 sandbox-direct.lark.test`r`n"
 
 $movedCfgDir = Join-Path $movedDir "config"
 $movedProfDir = Join-Path $movedCfgDir "profiles"
@@ -1148,12 +1152,27 @@ try {
     Run-Check "9. Real routing correctness: RU->Direct bypass, foreign->VPN, custom Direct/Block & live UI RU toggle" {
         if ($null -eq $script:liveWs) { throw "Skipped: live session unavailable" }
 
-        # Verify generated mihomo.yaml contains RU bypass rules
+        # Verify generated mihomo.yaml contains RU bypass rules & encrypted DNS (no plaintext leaks)
         $yamlText = Get-Content -Raw -Path (Join-Path $movedDir "runtime\mihomo.yaml")
-        foreach ($expectedRule in @("DOMAIN-SUFFIX,ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT", "GEOIP,RU,DIRECT,no-resolve", "GEOIP,private,DIRECT,no-resolve")) {
+        foreach ($expectedRule in @(
+            "DOMAIN-SUFFIX,ru,DIRECT",
+            "DOMAIN-SUFFIX,xn--p1ai,DIRECT",
+            "GEOIP,RU,DIRECT,no-resolve",
+            "GEOIP,private,DIRECT,no-resolve",
+            "enhanced-mode: normal",
+            "respect-rules: true",
+            "tls://1.1.1.1",
+            "https://1.1.1.1/dns-query"
+        )) {
             if ($yamlText -notmatch [regex]::Escape($expectedRule)) {
-                throw "Generated runtime\mihomo.yaml missing rule '$expectedRule'"
+                throw "Generated runtime\mihomo.yaml missing '$expectedRule'"
             }
+        }
+        if ($yamlText -match 'listen:\s*127\.0\.0\.1:53') {
+            throw "runtime\mihomo.yaml bound port 53 while protectedDns is disabled!"
+        }
+        if ($yamlText -match '-\s*77\.88\.8\.8\b') {
+            throw "runtime\mihomo.yaml still contains plaintext 77.88.8.8!"
         }
 
         $bench.ResetCounters()
@@ -1179,8 +1198,9 @@ try {
             throw ".ru domain LEAKED into VPN upstream while RU -> Direct was ON!"
         }
 
-        # 9d. Custom Direct rule MUST bypass VPN upstream (never sent to SOCKS5 upstream)
-        $null = [SandboxTrafficBench]::ProbeHttp204ViaProxy("127.0.0.1", 10808, "sandbox-direct.lark.test", 19998)
+        # 9d. Custom Direct rule (resolved via hosts -> 127.0.0.1) MUST succeed DIRECT (204) and bypass VPN upstream
+        $codeDirect = [SandboxTrafficBench]::ProbeHttp204ViaProxy("127.0.0.1", 10808, "sandbox-direct.lark.test", 19998)
+        if ($codeDirect -ne 204) { throw "Custom Direct hosts domain failed (HTTP $codeDirect)" }
         if ($bench.SawUpstreamTarget("sandbox-direct.lark.test")) {
             throw "Custom Direct domain went through VPN upstream instead of DIRECT!"
         }
@@ -1196,7 +1216,9 @@ try {
             throw "Blocked domain reached target HTTP server!"
         }
 
-        # 9f. Toggle RU -> Direct OFF in real Dashboard UI while connected -> .ru MUST now flip INTO VPN upstream (204 OK)!
+        # 9f. Toggle RU -> Direct OFF in real Dashboard UI while connected -> hot-reload (same mihomo PID!)
+        # and .ru MUST now flip INTO VPN upstream (204 OK)!
+        $mihomoPidBeforeRu = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
         $toggledOff = Invoke-CdpEval $script:liveWs "(() => { const s = document.querySelector('button[aria-label=""RU Direct""]'); if (!s) return 'missing'; s.click(); return 'clicked'; })()"
         if ($toggledOff -ne "clicked") { throw "RU Direct switch not found in Dashboard DOM" }
 
@@ -1211,6 +1233,10 @@ try {
             Start-Sleep -Milliseconds 300
         }
         if (-not $reloadedOff) { throw "Toggling RU -> Direct OFF did not reload mihomo.yaml without RU rules" }
+        $mihomoPidAfterRuOff = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
+        if ($mihomoPidAfterRuOff -ne $mihomoPidBeforeRu) {
+            throw "mihomo.exe restarted on RU->Direct OFF toggle (before=$mihomoPidBeforeRu, after=$mihomoPidAfterRuOff)!"
+        }
 
         $bench.ResetCounters()
         $codeRuProxied = [SandboxTrafficBench]::ProbeHttp204ViaProxy("127.0.0.1", 10808, "sandbox-test.ru", 19998)
@@ -1219,7 +1245,7 @@ try {
             throw ".ru domain did NOT route through VPN upstream after toggling RU -> Direct OFF!"
         }
 
-        # Restore RU -> Direct back ON via real UI switch
+        # Restore RU -> Direct back ON via real UI switch (still zero-downtime hot-reload!)
         Invoke-CdpEval $script:liveWs "(() => { const s = document.querySelector('button[aria-label=""RU Direct""]'); if (s) s.click(); })()" | Out-Null
         for ($i = 0; $i -lt 35; $i++) {
             $y = Get-Content -Raw -Path (Join-Path $movedDir "runtime\mihomo.yaml") -ErrorAction SilentlyContinue
@@ -1227,7 +1253,11 @@ try {
             if ($st.state -eq "connected" -and $y -and ($y -match 'DOMAIN-SUFFIX,ru,DIRECT')) { break }
             Start-Sleep -Milliseconds 300
         }
-        "RU->Direct bypassed VPN (204), OFF routed RU->VPN (204), foreign->VPN (204), direct->DIRECT (204), block->REJECT"
+        $mihomoPidAfterRuOn = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
+        if ($mihomoPidAfterRuOn -ne $mihomoPidBeforeRu) {
+            throw "mihomo.exe restarted on RU->Direct ON restore (before=$mihomoPidBeforeRu, after=$mihomoPidAfterRuOn)!"
+        }
+        "RU->Direct bypassed VPN, OFF routed RU->VPN (204), foreign->VPN (204), direct->DIRECT (204), block->REJECT, hot-reload PID=$mihomoPidBeforeRu"
     }
 
     # 10. Real Throughput & SHA-256 Data Integrity (32 MB HTTP Download + 8 MB SOCKS5 Upload + Live Dashboard MB UI)
@@ -1282,7 +1312,8 @@ try {
     Run-Check "12. In-UI live server switch + Disconnect/Reconnect cycle + zero UI freeze & zero wait-cursor" {
         if ($null -eq $script:liveWs) { throw "Skipped: live session unavailable" }
 
-        # Switch server via Dashboard quick server dropdown while connected
+        # Switch server via Dashboard quick server dropdown while connected (must hot-reload: same mihomo PID!)
+        $mihomoPidBeforeSwitch = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
         Start-RafResponsivenessProbe -WsUrl $script:liveWs
         $openedMenu = Invoke-CdpEval $script:liveWs "(() => { const btns = Array.from(document.querySelectorAll('main button')); const sel = btns.find(b => (b.innerText || '').includes('SandboxNodeA')); if (!sel) return 'missing'; sel.click(); return 'opened'; })()"
         if ($openedMenu -ne "opened") { throw "Dashboard server selector for SandboxNodeA not found" }
@@ -1302,8 +1333,12 @@ try {
             Start-Sleep -Milliseconds 250
         }
         if (-not $switched) { throw "Live server switch to SandboxNodeB failed: $stJson" }
+        $mihomoPidAfterSwitch = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
+        if ($mihomoPidAfterSwitch -ne $mihomoPidBeforeSwitch) {
+            throw "mihomo.exe restarted during live server switch (before=$mihomoPidBeforeSwitch, after=$mihomoPidAfterSwitch)!"
+        }
 
-        # Verify traffic still passes after switch
+        # Verify traffic still passes immediately after hot switch (0 race / 0 HTTP 502)
         $codeAfterSwitch = [SandboxTrafficBench]::ProbeHttp204ViaProxy("127.0.0.1", 10808, "sandbox-after-switch.lark.test", 19998)
         if ($codeAfterSwitch -ne 204) { throw "Traffic failed after live server switch (HTTP $codeAfterSwitch)" }
 
@@ -1364,7 +1399,8 @@ try {
         Invoke-CdpEval $script:liveWs "document.querySelectorAll('aside nav button')[0].click()" | Out-Null
         Start-Sleep -Milliseconds 150
 
-        # Add a live custom Block rule via IPC & wait for background reload, then verify it blocks & delete cleanly
+        # Add a live custom Block rule via IPC & wait for background hot-reload (same mihomo PID!), then verify it blocks & delete cleanly
+        $mihomoPidBeforeRule = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
         Invoke-CdpEval $script:liveWs "window.__TAURI_INTERNALS__.invoke('save_network_rule', { rule: { id: 'sb-dyn-block', matchType: 'domain', value: 'sandbox-dyn-blocked.lark.test', action: 'block', enabled: true, comment: 'dyn' } }).then(() => 'ok')" | Out-Null
         $dynApplied = $false
         for ($i = 0; $i -lt 35; $i++) {
@@ -1377,6 +1413,10 @@ try {
             Start-Sleep -Milliseconds 200
         }
         if (-not $dynApplied) { throw "Background reload did not apply dynamically added Block rule" }
+        $mihomoPidAfterRule = (Get-Process -Name "mihomo" -ErrorAction Stop | Select-Object -First 1).Id
+        if ($mihomoPidAfterRule -ne $mihomoPidBeforeRule) {
+            throw "mihomo.exe restarted on dynamic rule add (before=$mihomoPidBeforeRule, after=$mihomoPidAfterRule)!"
+        }
         $codeDynBlocked = [SandboxTrafficBench]::ProbeHttp204ViaProxy("127.0.0.1", 10808, "sandbox-dyn-blocked.lark.test", 19998)
         if ($codeDynBlocked -eq 204) { throw "Dynamically added Block rule did not block traffic!" }
         Invoke-CdpEval $script:liveWs "window.__TAURI_INTERNALS__.invoke('delete_network_rule', { ruleId: 'sb-dyn-block' }).then(() => 'ok')" | Out-Null
@@ -1478,6 +1518,26 @@ try {
             if (Test-Path $mihomoBak) { Move-Item -Force $mihomoBak $mihomoExe }
         }
     }
+
+    # 16b. Audit runtime\mihomo.log for zero error/fatal/listener/DNS-bind failures
+    Run-Check "16b. Audit runtime\mihomo.log (0 level=error / fatal / listen err / DNS bind errors)" {
+        $mihomoLogFile = Join-Path $movedDir "runtime\mihomo.log"
+        if (-not (Test-Path $mihomoLogFile)) {
+            throw "runtime\mihomo.log missing at $mihomoLogFile"
+        }
+        $logText = Get-Content -Raw -Path $mihomoLogFile
+        if ([string]::IsNullOrWhiteSpace($logText)) {
+            throw "runtime\mihomo.log is empty"
+        }
+        foreach ($bad in @("level=error", "level=fatal", "listen err:", "Start DNS server error")) {
+            if ($logText.Contains($bad)) {
+                $snippet = $logText.Substring(0, [Math]::Min($logText.Length, 1500))
+                throw "runtime\mihomo.log contains '$bad': $snippet"
+            }
+        }
+        $lineCount = ($logText -split "`n").Count
+        "Clean mihomo.log ($lineCount lines, 0 error/fatal entries)"
+    }
 } finally {
     $bench.Dispose()
     Stop-AllLarkUi
@@ -1508,6 +1568,177 @@ Run-Check "17. Service restart crash-recovery cleans orphaned Lark-NRPT-Managed 
     $dirtyAfter = Get-Content -Raw -Path $dirtyFile | ConvertFrom-Json
     if ($dirtyAfter.nrptActive -ne $false -or $dirtyAfter.interceptorActive -ne $false) {
         throw "dirty-state.json was NOT reset on startup recovery: $(Get-Content -Raw $dirtyFile)"
+    }
+}
+
+# 17b. Real kernel WFP ConnectedLeakGuard (private/LAN/DNS53 blocks + loopback permit) & transient reload shield
+Run-Check "17b. Real kernel WFP ConnectedLeakGuard & transient reload shield filters in Windows BFE" {
+    $svcMoved = Join-Path $movedDir "lark-service.exe"
+    $psExe = (Get-Process -Id $PID -ErrorAction Stop).Path
+    $wfpProbeDir = "C:\LarkWfpProbe"
+    New-Item -ItemType Directory -Force -Path $wfpProbeDir | Out-Null
+    $probeExe = Join-Path $wfpProbeDir "wfp-probe.exe"
+
+    Add-Type -OutputType ConsoleApplication -OutputAssembly $probeExe -ReferencedAssemblies @("System.dll") -TypeDefinition @"
+using System;
+using System.Net;
+using System.Net.Sockets;
+
+public static class WfpProbeApp {
+    public static int Main(string[] args) {
+        if (args.Length < 2) return 2;
+        string host = args[0];
+        int port = int.Parse(args[1]);
+        try {
+            using (var c = new TcpClient()) {
+                var ar = c.BeginConnect(IPAddress.Parse(host), port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(2000)) return 3;
+                c.EndConnect(ar);
+                return 0;
+            }
+        } catch (SocketException se) {
+            Console.WriteLine("SOCKET_ERR:" + (int)se.SocketErrorCode);
+            return (int)se.SocketErrorCode;
+        } catch (Exception ex) {
+            Console.WriteLine("ERR:" + ex.Message);
+            return 4;
+        }
+    }
+}
+"@
+
+    $localListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $localListener.Start()
+    $localPort = ([System.Net.IPEndPoint]$localListener.LocalEndpoint).Port
+    $acceptTask = $localListener.AcceptTcpClientAsync()
+
+    function Invoke-LarkPipeRpc([string]$JsonLine) {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "lark-privileged-v1", [System.IO.Pipes.PipeDirection]::InOut)
+        try {
+            $pipe.Connect(5000)
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $writer = New-Object System.IO.StreamWriter($pipe, $utf8NoBom)
+            $writer.AutoFlush = $true
+            $reader = New-Object System.IO.StreamReader($pipe, $utf8NoBom)
+            $writer.WriteLine($JsonLine)
+            $respLine = $reader.ReadLine()
+            if ([string]::IsNullOrWhiteSpace($respLine)) {
+                throw "Empty Named Pipe response for request: $JsonLine"
+            }
+            $resp = $respLine | ConvertFrom-Json
+            if ($resp.status -eq "error") {
+                throw "Named Pipe RPC error ($($resp.code)): $($resp.message)"
+            }
+            return $resp
+        } finally {
+            $pipe.Dispose()
+        }
+    }
+
+    function Get-LarkKernelWfpFilters([string]$OutXml) {
+        if (Test-Path $OutXml) { Remove-Item -Force $OutXml }
+        netsh wfp show filters file="$OutXml" | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutXml)) {
+            throw "netsh wfp show filters failed (exit $LASTEXITCODE)"
+        }
+        [xml]$doc = Get-Content -Raw -Path $OutXml
+        $allItems = @($doc.SelectNodes("//item[subLayerKey]"))
+        $items = @($allItems | Where-Object { $_.subLayerKey -match '8e4c7a21-5b39-4d12-a91f-3c6e2b749f01' })
+        return ,$items
+    }
+
+    try {
+        # Authorize this PowerShell process to talk to real SYSTEM LarkHelperService over Named Pipe
+        & $svcMoved --install --caller-sid $sid --caller-exe $psExe
+        if ($LASTEXITCODE -ne 0) { throw "Reinstall LarkHelperService for WFP probe failed (exit $LASTEXITCODE)" }
+
+        $escExe = $probeExe.Replace('\', '\\')
+
+        # Phase A: ConnectedLeakGuard (blockActive=false, real KS target)
+        $reqConnected = '{"op":"setKillSwitchState","blockActive":false,"targets":[{"appId":"sandbox-wfp-probe","executablePaths":["' + $escExe + '"],"packageFamilyName":null,"persistent":false}],"transientTargets":[],"proxifyreExePath":null,"blockInboundInterfaces":[]}'
+        $null = Invoke-LarkPipeRpc $reqConnected
+
+        $connFilters = Get-LarkKernelWfpFilters (Join-Path $wfpProbeDir "wfp-connected.xml")
+        $connPermits = @($connFilters | Where-Object { $_.action.type -eq "FWP_ACTION_PERMIT" })
+        $connBlocks = @($connFilters | Where-Object { $_.action.type -eq "FWP_ACTION_BLOCK" })
+        $connBlockNames = @($connBlocks | ForEach-Object { [string]$_.displayData.name })
+
+        if ($connPermits.Count -lt 4) {
+            throw "Expected >= 4 loopback PERMIT filters in ConnectedLeakGuard, got $($connPermits.Count)"
+        }
+        foreach ($mustBlock in @(
+            "Lark Kill-Switch DNS53 Out V4 (sandbox-wfp-probe)",
+            "Lark Kill-Switch DNS53 Out V6 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 10.0.0.0/8 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN In V4 10.0.0.0/8 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 172.16.0.0/12 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 192.168.0.0/16 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 100.64.0.0/10 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 169.254.0.0/16 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V4 224.0.0.0/3 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V6 fc00::/7 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V6 fe80::/10 (sandbox-wfp-probe)",
+            "Lark Kill-Switch LAN Out V6 ff00::/8 (sandbox-wfp-probe)"
+        )) {
+            if ($connBlockNames -notcontains $mustBlock) {
+                throw "Kernel WFP ConnectedLeakGuard missing filter '$mustBlock' (found $($connBlockNames.Count) block filters)"
+            }
+        }
+        if ($connBlockNames -contains "Lark Kill-Switch Out V4 (sandbox-wfp-probe)") {
+            throw "ConnectedLeakGuard unexpectedly installed FullNonLoopback Out V4 wildcard block!"
+        }
+
+        # Verify live loopback TCP connect from wfp-probe.exe SUCCEEDS under ConnectedLeakGuard
+        & $probeExe "127.0.0.1" "$localPort"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Loopback 127.0.0.1:$localPort was blocked under ConnectedLeakGuard (exit $LASTEXITCODE)!"
+        }
+        if ($acceptTask.Wait(1000)) { try { $acceptTask.Result.Dispose() } catch {} }
+        $acceptTask = $localListener.AcceptTcpClientAsync()
+
+        # Phase B: Transient WFP reload shield (blockActive=true, targets=[], transientTargets=[wfp-probe.exe])
+        $reqTransient = '{"op":"setKillSwitchState","blockActive":true,"targets":[],"transientTargets":[{"appId":"sandbox-wfp-transient","executablePaths":["' + $escExe + '"],"packageFamilyName":null,"persistent":false}],"proxifyreExePath":null,"blockInboundInterfaces":[]}'
+        $null = Invoke-LarkPipeRpc $reqTransient
+
+        $trFilters = Get-LarkKernelWfpFilters (Join-Path $wfpProbeDir "wfp-transient.xml")
+        $trBlockNames = @($trFilters | Where-Object { $_.action.type -eq "FWP_ACTION_BLOCK" } | ForEach-Object { [string]$_.displayData.name })
+        foreach ($mustFull in @(
+            "Lark Kill-Switch Out V4 (sandbox-wfp-transient)",
+            "Lark Kill-Switch Out V6 (sandbox-wfp-transient)",
+            "Lark Kill-Switch In V4 (sandbox-wfp-transient)",
+            "Lark Kill-Switch In V6 (sandbox-wfp-transient)"
+        )) {
+            if ($trBlockNames -notcontains $mustFull) {
+                throw "Kernel WFP transient reload shield missing filter '$mustFull'"
+            }
+        }
+
+        # Loopback MUST still succeed under transient reload shield
+        & $probeExe "127.0.0.1" "$localPort"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Loopback 127.0.0.1:$localPort was blocked under transient WFP reload shield (exit $LASTEXITCODE)!"
+        }
+        if ($acceptTask.Wait(1000)) { try { $acceptTask.Result.Dispose() } catch {} }
+
+        # Transient targets MUST NEVER be persisted to Windows Firewall
+        $fwOut = (netsh advfirewall firewall show rule name=all 2>&1 | Out-String)
+        if ($fwOut -match 'Lark-Managed-KS-') {
+            throw "Transient WFP reload shield leaked a persistent Lark-Managed-KS-* Windows Firewall rule!"
+        }
+
+        # Phase C: Release all dynamic WFP filters
+        $reqRelease = '{"op":"setKillSwitchState","blockActive":false,"targets":[],"transientTargets":[],"proxifyreExePath":null,"blockInboundInterfaces":[]}'
+        $null = Invoke-LarkPipeRpc $reqRelease
+
+        $clearedFilters = Get-LarkKernelWfpFilters (Join-Path $wfpProbeDir "wfp-cleared.xml")
+        if ($clearedFilters.Count -ne 0) {
+            throw "Expected 0 residual Lark WFP kernel filters after release, found $($clearedFilters.Count)"
+        }
+
+        "ConnectedLeakGuard=$($connBlocks.Count) blocks + $($connPermits.Count) loopback permits, TransientShield=$($trBlockNames.Count) full blocks (0 FW rules), Cleared=0"
+    } finally {
+        try { $localListener.Stop() } catch {}
+        Remove-Item -Recurse -Force $wfpProbeDir -ErrorAction SilentlyContinue
     }
 }
 
