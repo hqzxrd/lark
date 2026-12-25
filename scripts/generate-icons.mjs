@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { Resvg } from "@resvg/resvg-js";
 
+const ICON_SIZES = [16, 24, 32, 48, 64, 128, 256];
+const TRAY_ICONS = ["tray-off", "tray-on", "tray-warn"];
+
 const rootDir = path.resolve(import.meta.dirname, "..");
 const svgDir = path.join(rootDir, "assets", "icons");
 const outDir = path.join(rootDir, "src-tauri", "icons");
@@ -51,33 +54,19 @@ function buildIco(pngBuffers) {
   return Buffer.concat(parts);
 }
 
-const icon16 = renderPng("lark-app-dark.svg", 16);
-const icon24 = renderPng("lark-app-dark.svg", 24);
-const icon32 = renderPng("lark-app-dark.svg", 32);
-const icon48 = renderPng("lark-app-dark.svg", 48);
-const icon64 = renderPng("lark-app-dark.svg", 64);
-const icon128 = renderPng("lark-app-dark.svg", 128);
-const icon256 = renderPng("lark-app-dark.svg", 256);
+const frames = ICON_SIZES.map((size) => ({
+  size,
+  data: renderPng("lark-app-dark.svg", size),
+}));
+const frameBySize = new Map(frames.map((frame) => [frame.size, frame.data]));
 
-fs.writeFileSync(path.join(outDir, "32x32.png"), icon32);
-fs.writeFileSync(path.join(outDir, "128x128.png"), icon128);
-fs.writeFileSync(path.join(outDir, "icon.png"), icon256);
-fs.writeFileSync(
-  path.join(outDir, "icon.ico"),
-  buildIco([
-    { size: 16, data: icon16 },
-    { size: 24, data: icon24 },
-    { size: 32, data: icon32 },
-    { size: 48, data: icon48 },
-    { size: 64, data: icon64 },
-    { size: 128, data: icon128 },
-    { size: 256, data: icon256 },
-  ])
-);
+fs.writeFileSync(path.join(outDir, "32x32.png"), frameBySize.get(32));
+fs.writeFileSync(path.join(outDir, "128x128.png"), frameBySize.get(128));
+fs.writeFileSync(path.join(outDir, "icon.png"), frameBySize.get(256));
+fs.writeFileSync(path.join(outDir, "icon.ico"), buildIco(frames));
 
-// System tray icons (32x32 crisp RGBA PNGs)
-fs.writeFileSync(path.join(outDir, "tray-off.png"), renderPng("tray-off.svg", 32));
-fs.writeFileSync(path.join(outDir, "tray-on.png"), renderPng("tray-on.svg", 32));
-fs.writeFileSync(path.join(outDir, "tray-warn.png"), renderPng("tray-warn.svg", 32));
+for (const name of TRAY_ICONS) {
+  fs.writeFileSync(path.join(outDir, `${name}.png`), renderPng(`${name}.svg`, 32));
+}
 
 console.log("Generated Tauri app and tray icons in src-tauri/icons/");

@@ -1,5 +1,5 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { cn } from "@/shared/lib/format";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
@@ -50,13 +50,11 @@ export function Button({
         "disabled:opacity-45 disabled:pointer-events-none",
         variantClasses[variant],
         sizeClasses[size],
-        className
+        className,
       )}
       {...rest}
     >
-      {loading && (
-        <CircleNotch weight="bold" className="h-3.5 w-3.5 animate-spin shrink-0" />
-      )}
+      {loading && <CircleNotch weight="bold" className="h-3.5 w-3.5 animate-spin shrink-0" />}
       {children}
     </button>
   );

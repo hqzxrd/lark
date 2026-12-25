@@ -1,9 +1,8 @@
-import { useRef, useState, type DragEvent } from "react";
 import { ClipboardText, FileArrowUp } from "@phosphor-icons/react";
-import { larkApi, pickImportFileContent } from "@/shared/api/tauri";
-import { cn, formatError } from "@/shared/lib/format";
+import { cn } from "@/shared/lib/format";
 import { Button } from "@/shared/ui/Button";
 import { Modal } from "@/shared/ui/Modal";
+import { useImportProfileForm } from "./useImportProfileForm";
 
 interface ImportProfileModalProps {
   open: boolean;
@@ -11,116 +10,25 @@ interface ImportProfileModalProps {
   onImported: (count: number) => void;
 }
 
-const MAX_DROP_FILE_BYTES = 5 * 1024 * 1024;
-
-export function ImportProfileModal({
-  open,
-  onClose,
-  onImported,
-}: ImportProfileModalProps) {
-  const [input, setInput] = useState("");
-  const [fileName, setFileName] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const openRef = useRef(open);
-  openRef.current = open;
-
-  const clearAndClose = () => {
-    setInput("");
-    setFileName(null);
-    setError(null);
-    setDragging(false);
-    onClose();
-  };
-
-  const resetAndClose = () => {
-    if (submitting) return;
-    clearAndClose();
-  };
-
-  const handleLoadFile = async () => {
-    if (submitting) return;
-    try {
-      const picked = await pickImportFileContent();
-      if (!picked || !openRef.current) return;
-      setInput(picked.content);
-      setFileName(picked.name);
-      setError(null);
-    } catch (err) {
-      if (openRef.current) setError(formatError(err));
-    }
-  };
-
-  const handlePasteClipboard = async () => {
-    if (submitting) return;
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        setInput(text);
-        setFileName(null);
-        setError(null);
-      }
-    } catch {
-      // Clipboard read may be unavailable in some contexts
-    }
-  };
-
-  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragging(false);
-    if (submitting) return;
-    const file = e.dataTransfer.files?.[0];
-    if (!file) return;
-    if (file.size > MAX_DROP_FILE_BYTES) {
-      setError("Файл слишком большой (максимум 5 МБ)");
-      return;
-    }
-    try {
-      const text = await file.text();
-      setInput(text);
-      setFileName(file.name);
-      setError(null);
-    } catch (err) {
-      setError(formatError(err));
-    }
-  };
-
-  const handleSubmit = async () => {
-    if (submitting || !input.trim()) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const imported = await larkApi.importProfiles(input);
-      if (imported.length === 0) {
-        setError("Не найдено ни одного профиля");
-        return;
-      }
-      clearAndClose();
-      onImported(imported.length);
-    } catch (err) {
-      setError(formatError(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
+export function ImportProfileModal({ open, onClose, onImported }: ImportProfileModalProps) {
+  const form = useImportProfileForm({ open, onClose, onImported });
 
   return (
     <Modal
       open={open}
-      onClose={resetAndClose}
+      onClose={form.resetAndClose}
       title="Импорт профиля"
       subtitle="URI · vpn:// · .conf · YAML"
       footer={
         <>
-          <Button variant="ghost" disabled={submitting} onClick={resetAndClose}>
+          <Button variant="ghost" disabled={form.submitting} onClick={form.resetAndClose}>
             Отмена
           </Button>
           <Button
             variant="primary"
-            disabled={!input.trim()}
-            loading={submitting}
-            onClick={() => void handleSubmit()}
+            disabled={!form.input.trim()}
+            loading={form.submitting}
+            onClick={() => void form.handleSubmit()}
           >
             Импортировать
           </Button>
@@ -130,46 +38,51 @@ export function ImportProfileModal({
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <Button variant="secondary" size="xs" disabled={submitting} onClick={handleLoadFile}>
+            <Button variant="secondary" size="xs" disabled={form.submitting} onClick={() => void form.handleLoadFile()}>
               <FileArrowUp weight="duotone" className="h-3.5 w-3.5" />
               Файл .conf / .yaml
             </Button>
-            <Button variant="ghost" size="xs" disabled={submitting} onClick={handlePasteClipboard}>
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={form.submitting}
+              onClick={() => void form.handlePasteClipboard()}
+            >
               <ClipboardText weight="duotone" className="h-3.5 w-3.5" />
               Вставить
             </Button>
           </div>
-          {fileName && (
-            <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-              {fileName}
-            </span>
+          {form.fileName && (
+            <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">{form.fileName}</span>
           )}
         </div>
 
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: drag-and-drop dropzone around textarea */}
         <div
           onDragOver={(e) => {
             e.preventDefault();
-            setDragging(true);
+            form.setDragging(true);
           }}
           onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setDragging(false);
+            const related = e.relatedTarget;
+            if (!(related instanceof Node) || !e.currentTarget.contains(related)) {
+              form.setDragging(false);
             }
           }}
-          onDrop={handleDrop}
+          onDrop={(e) => void form.handleDrop(e)}
           className={cn(
             "rounded-xl border transition-colors",
-            dragging
+            form.dragging
               ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-              : "border-[var(--border)] bg-[var(--surface-subtle)]"
+              : "border-[var(--border)] bg-[var(--surface-subtle)]",
           )}
         >
           <textarea
-            value={input}
-            disabled={submitting}
+            value={form.input}
+            disabled={form.submitting}
             onChange={(e) => {
-              setInput(e.target.value);
-              if (error) setError(null);
+              form.setInput(e.target.value);
+              if (form.error) form.setError(null);
             }}
             rows={9}
             spellCheck={false}
@@ -178,9 +91,9 @@ export function ImportProfileModal({
           />
         </div>
 
-        {error && (
+        {form.error && (
           <div className="rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]">
-            {error}
+            {form.error}
           </div>
         )}
       </div>

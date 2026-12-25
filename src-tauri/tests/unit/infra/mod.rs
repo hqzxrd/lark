@@ -1,0 +1,10 @@
+mod autostart_test;
+mod firewall_test;
+mod mihomo_client_test;
+mod mihomo_process_test;
+mod network_test;
+mod processes_test;
+mod proxifyre_test;
+mod service_client_test;
+mod storage_test;
+mod updater_test;

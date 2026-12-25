@@ -1,7 +1,8 @@
-import { useEffect, useRef, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { X } from "@phosphor-icons/react";
+import { type ReactNode, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/shared/lib/format";
+import { useModalFocusTrap } from "./useModalFocusTrap";
 
 interface ModalProps {
   open: boolean;
@@ -13,92 +14,19 @@ interface ModalProps {
   footer?: ReactNode;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-export function Modal({
-  open,
-  onClose,
-  title,
-  subtitle,
-  widthClass = "max-w-[520px]",
-  children,
-  footer,
-}: ModalProps) {
+export function Modal({ open, onClose, title, subtitle, widthClass = "max-w-[520px]", children, footer }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
   useEffect(() => {
-    if (!open) return;
-    const prevFocus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
-    // Move initial focus inside dialog
-    const dialog = dialogRef.current;
-    if (dialog) {
-      const firstInput = dialog.querySelector<HTMLElement>(
-        "textarea:not([disabled]), input:not([disabled])"
-      );
-      const firstFocusable =
-        firstInput ?? dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-      (firstFocusable ?? dialog).focus();
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        // If a tooltip is open inside the modal, dismiss tooltip first without closing modal
-        if (document.querySelector('[role="tooltip"]')) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
-
-      if (e.key === "Tab" && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey) {
-          if (
-            document.activeElement === first ||
-            !dialogRef.current.contains(document.activeElement)
-          ) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (
-          document.activeElement === last ||
-          !dialogRef.current.contains(document.activeElement)
-        ) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      if (prevFocus && prevFocus.isConnected) {
-        prevFocus.focus();
-      }
-    };
-  }, [open]);
+  useModalFocusTrap(open, dialogRef, onCloseRef);
 
   if (!open || typeof document === "undefined") return null;
 
   return createPortal(
+    // biome-ignore lint/a11y/noStaticElementInteractions: modal backdrop dismisses on outside click
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
@@ -113,19 +41,13 @@ export function Modal({
         tabIndex={-1}
         className={cn(
           "animate-lark-pop flex w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl focus:outline-none",
-          widthClass
+          widthClass,
         )}
       >
         <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3.5">
           <div className="min-w-0">
-            <h2 className="truncate text-[14px] font-medium text-[var(--text-primary)]">
-              {title}
-            </h2>
-            {subtitle && (
-              <p className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                {subtitle}
-              </p>
-            )}
+            <h2 className="truncate text-[14px] font-medium text-[var(--text-primary)]">{title}</h2>
+            {subtitle && <p className="truncate font-mono text-[11px] text-[var(--text-secondary)]">{subtitle}</p>}
           </div>
           <button
             type="button"
@@ -137,9 +59,7 @@ export function Modal({
           </button>
         </div>
 
-        <div className="max-h-[70vh] overflow-y-auto px-4 py-3.5">
-          {children}
-        </div>
+        <div className="max-h-[70vh] overflow-y-auto px-4 py-3.5">{children}</div>
 
         {footer && (
           <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-2.5">
@@ -148,6 +68,6 @@ export function Modal({
         )}
       </div>
     </div>,
-    document.body
+    document.body,
   );
 }

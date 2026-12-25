@@ -9,8 +9,8 @@ src-tauri/target/
 src-tauri/gen/
 
 # Runtime, portable configs, user profiles, binaries & releases (never commit secrets or user configs)
-runtime/
-config/
+/runtime/
+/config/
 bin/
 release/
 profiles/

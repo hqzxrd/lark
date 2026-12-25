@@ -11,6 +11,9 @@
     "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1",
     "dist:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -LocalModules",
     "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format:check": "biome format .",
+    "format": "biome check --write .",
     "tauri": "tauri",
     "tauri:dev": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r=Bun.spawnSync([process.execPath,'x','tauri','dev'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "tauri:dev:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','tauri','dev','--config',JSON.stringify({build:{beforeDevCommand:'bun run dev:local'}}),'--','--features','local-modules'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
@@ -30,6 +33,7 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.12",
     "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/vite": "^4.1.6",
     "@tauri-apps/cli": "^2.5.0",

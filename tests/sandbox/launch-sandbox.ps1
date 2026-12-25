@@ -86,9 +86,9 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
 }
 
-Write-Error "Timed out after ${TimeoutSeconds}s waiting for $reportPath"
 if (Test-Path $logPath) {
     Write-Host "`n=== Partial Sandbox Console Log ===" -ForegroundColor Yellow
     Get-Content -Raw -Path $logPath | Write-Host
 }
+Write-Host "ERROR: Timed out after ${TimeoutSeconds}s waiting for $reportPath" -ForegroundColor Red
 exit 1

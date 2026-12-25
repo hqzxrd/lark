@@ -24,26 +24,18 @@ const sizeMap: Record<"xs" | "sm" | "md", string> = {
   md: "h-2.5 w-2.5",
 };
 
-export function StatusDot({
-  tone,
-  pulse = false,
-  size = "sm",
-  className,
-}: StatusDotProps) {
+export function StatusDot({ tone, pulse = false, size = "sm", className }: StatusDotProps) {
   return (
     <span className={cn("relative inline-flex shrink-0", sizeMap[size], className)}>
       {(pulse || tone === "connecting") && (
         <span
-          className={cn(
-            "absolute inline-flex h-full w-full animate-ping rounded-full opacity-55",
-            toneColors[tone]
-          )}
+          className={cn("absolute inline-flex h-full w-full animate-ping rounded-full opacity-55", toneColors[tone])}
         />
       )}
       <span
         className={cn(
           "relative inline-flex h-full w-full rounded-full transition-colors duration-200",
-          toneColors[tone]
+          toneColors[tone],
         )}
       />
     </span>

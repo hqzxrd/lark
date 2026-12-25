@@ -1,13 +1,9 @@
-import { useEffect, useState } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
-import { useApp } from "@/app/providers";
-import type { Profile } from "@/shared/api/types";
+import { useEffect, useState } from "react";
 import { larkApi } from "@/shared/api/tauri";
-import {
-  formatError,
-  formatHostPort,
-  formatProfileProtocol,
-} from "@/shared/lib/format";
+import type { Profile } from "@/shared/api/types";
+import { formatError } from "@/shared/i18n";
+import { formatHostPort, formatProfileProtocol } from "@/shared/lib/format";
 import { Button } from "@/shared/ui/Button";
 import { Modal } from "@/shared/ui/Modal";
 
@@ -15,14 +11,10 @@ interface EditProfileYamlModalProps {
   profile: Profile | null;
   onClose: () => void;
   onSaved: (profile: Profile) => void;
+  onSaveError?: () => void;
 }
 
-export function EditProfileYamlModal({
-  profile,
-  onClose,
-  onSaved,
-}: EditProfileYamlModalProps) {
-  const { refreshProfiles, refreshStatus } = useApp();
+export function EditProfileYamlModal({ profile, onClose, onSaved, onSaveError }: EditProfileYamlModalProps) {
   const [yaml, setYaml] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -78,11 +70,13 @@ export function EditProfileYamlModal({
       onClose();
     } catch (err) {
       setError(formatError(err));
-      void Promise.allSettled([refreshProfiles(), refreshStatus()]);
+      onSaveError?.();
     } finally {
       setSaving(false);
     }
   };
+
+  const showEditor = !loading && !loadFailed;
 
   return (
     <Modal
@@ -90,9 +84,7 @@ export function EditProfileYamlModal({
       onClose={handleClose}
       title={profile ? profile.name : "YAML"}
       subtitle={
-        profile
-          ? `${formatProfileProtocol(profile)} · ${formatHostPort(profile.server, profile.port)}`
-          : undefined
+        profile ? `${formatProfileProtocol(profile)} · ${formatHostPort(profile.server, profile.port)}` : undefined
       }
       widthClass="max-w-[600px]"
       footer={
@@ -112,11 +104,13 @@ export function EditProfileYamlModal({
       }
     >
       <div className="space-y-3">
-        {loading ? (
+        {loading && (
           <div className="flex h-[260px] items-center justify-center text-[var(--text-secondary)]">
             <CircleNotch weight="bold" className="h-5 w-5 animate-spin" />
           </div>
-        ) : !loadFailed ? (
+        )}
+
+        {showEditor && (
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)]">
             <textarea
               value={yaml}
@@ -130,7 +124,7 @@ export function EditProfileYamlModal({
               className="w-full resize-none bg-transparent p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] focus:outline-none select-text disabled:opacity-55"
             />
           </div>
-        ) : null}
+        )}
 
         {error && (
           <div className="rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]">

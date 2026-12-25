@@ -7,12 +7,7 @@ interface LarkMarkProps {
   lifted?: boolean;
 }
 
-export function LarkMark({
-  className,
-  framed = false,
-  accentFeather = false,
-  lifted = false,
-}: LarkMarkProps) {
+export function LarkMark({ className, framed = false, accentFeather = false, lifted = false }: LarkMarkProps) {
   const svg = (
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -20,10 +15,7 @@ export function LarkMark({
       className={framed ? "h-[70%] w-[70%]" : (className ?? "h-5 w-5")}
       aria-hidden="true"
     >
-      <path
-        d="M 34 26 L 48 34 L 48 80 L 98 48 L 88 72 L 48 96 L 34 96 Z"
-        fill="currentColor"
-      />
+      <path d="M 34 26 L 48 34 L 48 80 L 98 48 L 88 72 L 48 96 L 34 96 Z" fill="currentColor" />
       <path
         d="M 54 64 L 94 34 L 86 52 L 54 72 Z"
         fill={accentFeather ? "var(--accent)" : "currentColor"}
@@ -41,7 +33,7 @@ export function LarkMark({
       <span
         className={cn(
           "inline-flex items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-xs",
-          className ?? "h-7 w-7"
+          className ?? "h-7 w-7",
         )}
       >
         {svg}

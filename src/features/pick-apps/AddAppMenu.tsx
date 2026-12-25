@@ -1,11 +1,9 @@
-import { useEffect, useRef, useState } from "react";
 import { FilePlus, FolderPlus } from "@phosphor-icons/react";
-import {
-  larkApi,
-  pickExecutableFile,
-  pickFolder,
-} from "@/shared/api/tauri";
-import { formatError } from "@/shared/lib/format";
+import { useState } from "react";
+import { larkApi, pickExecutableFile, pickFolder } from "@/shared/api/tauri";
+import { formatError } from "@/shared/i18n";
+import { useAsyncAction } from "@/shared/lib/useAsyncAction";
+import { useIsMountedRef } from "@/shared/lib/useIsMountedRef";
 import { Button } from "@/shared/ui/Button";
 import { Tooltip } from "@/shared/ui/Tooltip";
 
@@ -16,32 +14,27 @@ interface AddAppMenuProps {
 
 export function AddAppMenu({ onAdded, onError }: AddAppMenuProps) {
   const [busy, setBusy] = useState<"file" | "folder" | null>(null);
-  const mountedRef = useRef(true);
+  const mountedRef = useIsMountedRef();
+  const { run } = useAsyncAction();
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const handlePick = async (isFolder: boolean) => {
-    setBusy(isFolder ? "folder" : "file");
-    try {
-      const selected = isFolder
-        ? await pickFolder("Выбрать папку приложения или игры")
-        : await pickExecutableFile("Выбрать .exe");
-      if (!selected) return;
-      await larkApi.createAppRuleFromPath(selected, isFolder);
-      onAdded();
-    } catch (err) {
-      onError(formatError(err));
-    } finally {
-      if (mountedRef.current) {
-        setBusy(null);
+  const handlePick = (isFolder: boolean) =>
+    run(async () => {
+      setBusy(isFolder ? "folder" : "file");
+      try {
+        const selected = isFolder
+          ? await pickFolder("Выбрать папку приложения или игры")
+          : await pickExecutableFile("Выбрать .exe");
+        if (!selected) return;
+        await larkApi.createAppRuleFromPath(selected, isFolder);
+        onAdded();
+      } catch (err) {
+        onError(formatError(err));
+      } finally {
+        if (mountedRef.current) {
+          setBusy(null);
+        }
       }
-    }
-  };
+    });
 
   return (
     <div className="flex items-center gap-1.5">

@@ -5,8 +5,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 const localRegistryPath = path.resolve(__dirname, "src/modules/local/registry.ts");
-const enableLocalModules =
-  process.env.LARK_LOCAL_MODULES === "1" && fs.existsSync(localRegistryPath);
+const enableLocalModules = process.env.LARK_LOCAL_MODULES === "1" && fs.existsSync(localRegistryPath);
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

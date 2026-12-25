@@ -1,10 +1,17 @@
 [workspace]
 members = [
     ".",
+    "crates/lark-core",
     "crates/lark-ipc",
     "crates/lark-service",
 ]
 resolver = "2"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+dbg_macro = "warn"
 
 [package]
 name = "lark"
@@ -21,6 +28,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+lark-core = { path = "crates/lark-core" }
 lark-ipc = { path = "crates/lark-ipc" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
@@ -80,3 +88,6 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[lints]
+workspace = true
