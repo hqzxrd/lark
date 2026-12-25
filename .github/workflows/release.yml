@@ -1,0 +1,110 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: bun install --frozen-lockfile
+
+      - name: Build frontend, typecheck & run Rust tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bun run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build portable binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bun run dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP & checksums
+        id: package
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:REF_TYPE -eq "tag") {
+            $env:REF_NAME
+          } else {
+            "dev-" + $env:GIT_SHA.Substring(0, 7)
+          }
+
+          $stageDir = Join-Path $PWD "release-stage"
+          $assetsDir = Join-Path $PWD "release-assets"
+          New-Item -ItemType Directory -Force -Path $stageDir, $assetsDir | Out-Null
+
+          Copy-Item -Force "release/lark/lark.exe" (Join-Path $stageDir "lark.exe")
+          Copy-Item -Force "release/lark/lark-service.exe" (Join-Path $stageDir "lark-service.exe")
+
+          $zipName = "lark-$tag-windows-x64-portable.zip"
+          $zipPath = Join-Path $assetsDir $zipName
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $assetsDir "SHA256SUMS.txt") -Value "$hash  $zipName" -Encoding Ascii
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lark-${{ steps.package.outputs.tag }}-windows-x64-portable
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem -Path "release-assets" -File | ForEach-Object { $_.FullName }
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG @files --clobber
+          } else {
+            gh release create $env:RELEASE_TAG @files --title "Lark $($env:RELEASE_TAG)" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
