@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use rand::RngCore;
+use reqwest::header::ACCEPT;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -60,6 +61,12 @@ const GENERIC_VIRTUAL_KEYWORDS: &[&str] = &[
     "protonvpn",
     "mullvad",
     "clash",
+    // Native Windows VPN WAN Miniports (intentionally excludes `pppoe` broadband ISP connections).
+    "wan miniport (ikev2)",
+    "wan miniport (sstp)",
+    "wan miniport (l2tp)",
+    "wan miniport (pptp)",
+    "ras async",
 ];
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -101,8 +108,148 @@ pub fn list_adapters(extra_virtual_keywords: &[String]) -> AppResult<Vec<Adapter
     }
 }
 
-/// Detects the primary active physical network adapter (non-virtual, with an IPv4 address
-/// and preferably an IPv4 default route `0.0.0.0/0`).
+/// Returns `true` if `ip` is a usable unicast IPv4 address (not unspecified, loopback,
+/// multicast, broadcast, or APIPA link-local `169.254.0.0/16`).
+pub fn is_usable_unicast_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.is_link_local()
+}
+
+#[derive(Debug, Deserialize)]
+struct SharedDohAnswer {
+    #[serde(rename = "type")]
+    record_type: u16,
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SharedDohResponse {
+    #[serde(rename = "Status", default)]
+    status: u32,
+    #[serde(rename = "Answer", default)]
+    answer: Vec<SharedDohAnswer>,
+}
+
+/// Resolves a hostname strictly via IP-addressed DoH (`1.1.1.1` / `8.8.8.8`), optionally binding
+/// the outbound TCP socket to `local_addr` so queries never leak through OS `Dnscache` or a VPN.
+pub async fn resolve_hostname_via_doh_async(
+    host: &str,
+    local_addr: Option<IpAddr>,
+    endpoints: Option<&[&str]>,
+) -> Result<Vec<IpAddr>, String> {
+    const DEFAULT_DOH_ENDPOINTS: &[&str] = &[
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/resolve",
+    ];
+    let target_endpoints = endpoints.unwrap_or(DEFAULT_DOH_ENDPOINTS);
+    if target_endpoints.is_empty() {
+        return Err("No safe DoH endpoints available for resolution".to_string());
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(1_500))
+        .timeout(Duration::from_millis(1_800));
+    if let Some(ip) = local_addr {
+        builder = builder.local_address(ip);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("Failed to build DoH HTTP client: {e}"))?;
+
+    let mut last_err: Option<String> = None;
+    for &endpoint in target_endpoints {
+        let query_rr = |rr_type: &'static str| {
+            let client = client.clone();
+            let host = host.to_string();
+            async move {
+                let mut url = url::Url::parse(endpoint)
+                    .map_err(|e| format!("Invalid DoH endpoint '{endpoint}': {e}"))?;
+                url.query_pairs_mut()
+                    .append_pair("name", &host)
+                    .append_pair("type", rr_type);
+                let resp = client
+                    .get(url)
+                    .header(ACCEPT, "application/dns-json")
+                    .send()
+                    .await
+                    .map_err(|e| format!("DoH request to {endpoint} ({rr_type}) failed: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "DoH endpoint {endpoint} ({rr_type}) returned HTTP {}",
+                        resp.status()
+                    ));
+                }
+                let body = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("DoH body read from {endpoint} failed: {e}"))?;
+                let parsed: SharedDohResponse = serde_json::from_str(&body)
+                    .map_err(|e| format!("Invalid DoH JSON payload: {e}"))?;
+                if parsed.status != 0 {
+                    return Ok(Vec::new());
+                }
+                let mut ips = Vec::new();
+                for ans in parsed.answer {
+                    if ans.record_type == 1 {
+                        if let Ok(v4) = ans.data.trim().parse::<Ipv4Addr>() {
+                            ips.push(IpAddr::V4(v4));
+                        }
+                    } else if ans.record_type == 28 {
+                        if let Ok(v6) = ans.data.trim().parse::<Ipv6Addr>() {
+                            ips.push(IpAddr::V6(v6));
+                        }
+                    }
+                }
+                Ok(ips)
+            }
+        };
+
+        let (a_res, aaaa_res) = tokio::join!(query_rr("A"), query_rr("AAAA"));
+        let mut ips = Vec::new();
+        let mut any_ok = false;
+        match a_res {
+            Ok(v) => {
+                any_ok = true;
+                ips.extend(v);
+            }
+            Err(e) => last_err = Some(e),
+        }
+        match aaaa_res {
+            Ok(v) => {
+                any_ok = true;
+                ips.extend(v);
+            }
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if any_ok {
+            return Ok(ips);
+        }
+    }
+
+    Err(format!(
+        "Encrypted DoH resolution failed for '{host}': {}",
+        last_err.unwrap_or_else(|| "all DoH upstreams unreachable".to_string())
+    ))
+}
+
+fn adapter_has_usable_ipv4(adapter: &AdapterInfo) -> bool {
+    adapter
+        .ipv4_addresses
+        .iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .any(is_usable_unicast_ipv4)
+}
+
+/// Detects the primary active physical network adapter (non-virtual, with a usable non-APIPA
+/// unicast IPv4 address and preferably an IPv4 default route `0.0.0.0/0`).
 pub fn detect_physical_adapter(
     extra_virtual_keywords: &[String],
 ) -> AppResult<Option<AdapterInfo>> {
@@ -110,14 +257,14 @@ pub fn detect_physical_adapter(
 
     if let Some(best) = adapters
         .iter()
-        .find(|a| !a.is_virtual && a.has_default_route && !a.ipv4_addresses.is_empty())
+        .find(|a| !a.is_virtual && a.has_default_route && adapter_has_usable_ipv4(a))
     {
         return Ok(Some(best.clone()));
     }
 
     Ok(adapters
         .into_iter()
-        .find(|a| !a.is_virtual && !a.ipv4_addresses.is_empty()))
+        .find(|a| !a.is_virtual && adapter_has_usable_ipv4(a)))
 }
 
 /// Returns the configured Windows System Proxy (`ProxyServer`) when `ProxyEnable == 1`
@@ -1002,13 +1149,13 @@ mod windows_impl {
         ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable,
+        FreeMibTable, GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, GetIfEntry2,
         GetIpForwardTable2, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
-        IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
-        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
-        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
-        UDP_TABLE_OWNER_PID,
+        IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+        MIB_IF_ROW2, MIB_IPFORWARD_TABLE2, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{
@@ -1040,7 +1187,7 @@ mod windows_impl {
     const INTERNET_SETTINGS_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    use super::{is_virtual_adapter_name, AdapterInfo};
+    use super::{is_usable_unicast_ipv4, is_virtual_adapter_name, AdapterInfo};
     use crate::core::error::{AppError, AppResult};
 
     struct MibTableGuard(*mut MIB_IPFORWARD_TABLE2);
@@ -1109,7 +1256,7 @@ mod windows_impl {
             return Ok(Vec::new());
         }
 
-        let mut entries: Vec<(u32, AdapterInfo)> = Vec::new();
+        let mut entries: Vec<(bool, bool, u32, AdapterInfo)> = Vec::new();
         let mut cur = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         let mut walked = 0usize;
 
@@ -1126,11 +1273,15 @@ mod windows_impl {
                 let description = pwstr_to_string(adapter.Description);
 
                 let mut ipv4_addresses = Vec::new();
+                let mut has_usable_v4 = false;
                 let mut u_ptr = adapter.FirstUnicastAddress;
                 while !u_ptr.is_null() {
                     // SAFETY: Walking unicast address linked list owned by `buffer`.
                     let unicast = unsafe { &*u_ptr };
                     if let Some(ip) = extract_ipv4(unicast.Address) {
+                        if is_usable_unicast_ipv4(ip) {
+                            has_usable_v4 = true;
+                        }
                         let s = ip.to_string();
                         if !ipv4_addresses.contains(&s) {
                             ipv4_addresses.push(s);
@@ -1154,15 +1305,34 @@ mod windows_impl {
 
                 let route_metric = default_route_metrics.get(&if_index).copied();
                 let has_default_route = route_metric.is_some();
+                // Classify loopback, tunnel, proprietary virtual (53), and known VPN/virtual names
+                // (never blank-rejecting IF_TYPE_PPP so broadband PPPoE ISP connections stay physical).
                 let is_virtual = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK
                     || adapter.IfType == IF_TYPE_TUNNEL
+                    || adapter.IfType == IF_TYPE_PROP_VIRTUAL
                     || is_virtual_adapter_name(&alias, &description, extra_virtual_keywords);
+
+                // Query `HardwareInterface` bit via `GetIfEntry2` strictly as a sort tie-breaker
+                // preference (never hard-excluding software/tethered/PPPoE/VM adapters).
+                let is_hardware = {
+                    let mut row = MIB_IF_ROW2 {
+                        InterfaceLuid: adapter.Luid,
+                        ..Default::default()
+                    };
+                    if unsafe { GetIfEntry2(&mut row) } == ERROR_SUCCESS {
+                        (row.InterfaceAndOperStatusFlags._bitfield & 0x01) != 0
+                    } else {
+                        false
+                    }
+                };
 
                 let sort_metric = route_metric
                     .unwrap_or(u32::MAX)
                     .saturating_add(adapter.Ipv4Metric);
 
                 entries.push((
+                    has_usable_v4,
+                    is_hardware,
                     sort_metric,
                     AdapterInfo {
                         alias,
@@ -1179,15 +1349,17 @@ mod windows_impl {
             cur = adapter.Next;
         }
 
-        entries.sort_by(|(m_a, a), (m_b, b)| {
+        entries.sort_by(|(uv_a, hw_a, m_a, a), (uv_b, hw_b, m_b, b)| {
             a.is_virtual
                 .cmp(&b.is_virtual)
                 .then_with(|| b.has_default_route.cmp(&a.has_default_route))
+                .then_with(|| uv_b.cmp(uv_a))
+                .then_with(|| hw_b.cmp(hw_a))
                 .then_with(|| m_a.cmp(m_b))
                 .then_with(|| a.if_index.cmp(&b.if_index))
         });
 
-        Ok(entries.into_iter().map(|(_, info)| info).collect())
+        Ok(entries.into_iter().map(|(_, _, _, info)| info).collect())
     }
 
     fn collect_default_route_metrics() -> HashMap<u32, u32> {
@@ -1993,6 +2165,9 @@ mod tests {
             ("Cisco", "Cisco Secure Client Virtual Miniport Adapter for Windows x64"),
             ("ViPNet", "ViPNet VPN Adapter"),
             ("Tailscale", "Tailscale Tunnel"),
+            ("IKEv2 VPN", "WAN Miniport (IKEv2)"),
+            ("SSTP VPN", "WAN Miniport (SSTP)"),
+            ("L2TP VPN", "WAN Miniport (L2TP)"),
         ] {
             assert!(
                 is_virtual_adapter_name(alias, desc, &[]),
@@ -2004,12 +2179,30 @@ mod tests {
             ("Ethernet", "Realtek PCIe GbE Family Controller"),
             ("Ethernet 2", "Broadcom NetXtreme Gigabit Ethernet"),
             ("Беспроводная сеть", "Qualcomm Atheros QCA61x4A Wireless Network Adapter"),
+            ("Broadband", "WAN Miniport (PPPOE)"),
         ] {
             assert!(
                 !is_virtual_adapter_name(alias, desc, &[]),
-                "physical NIC must NOT be classified as virtual: {alias} / {desc}"
+                "physical NIC / PPPoE must NOT be classified as virtual: {alias} / {desc}"
             );
         }
+
+        // APIPA link-local IPv4 must NOT count as a usable physical IPv4 address.
+        let apipa_adapter = AdapterInfo {
+            alias: "Ethernet".to_string(),
+            description: "Realtek PCIe".to_string(),
+            if_index: 3,
+            ipv4_addresses: vec!["169.254.12.34".to_string()],
+            dns_servers: Vec::new(),
+            has_default_route: false,
+            is_virtual: false,
+        };
+        assert!(!adapter_has_usable_ipv4(&apipa_adapter));
+        let real_adapter = AdapterInfo {
+            ipv4_addresses: vec!["169.254.12.34".to_string(), "192.168.1.25".to_string()],
+            ..apipa_adapter
+        };
+        assert!(adapter_has_usable_ipv4(&real_adapter));
 
         let extra = vec!["custom-vpn-adapter".to_string()];
         assert!(is_virtual_adapter_name(

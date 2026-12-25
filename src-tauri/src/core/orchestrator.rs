@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -34,8 +35,9 @@ use crate::infra::mihomo::{
 };
 use crate::infra::network::{
     detect_physical_adapter, disable_windows_system_proxy, disable_windows_udp_offload_elevated,
-    find_tcp_port_owner, is_windows_udp_offload_enabled, list_adapters, read_windows_system_proxy,
-    run_udp_diagnostics, NetworkChangeWatcher,
+    find_tcp_port_owner, is_usable_unicast_ipv4, is_windows_udp_offload_enabled, list_adapters,
+    read_windows_system_proxy, resolve_hostname_via_doh_async, run_udp_diagnostics,
+    NetworkChangeWatcher,
 };
 use crate::infra::processes::{
     extract_icon_data_url, inspect_app_folder_scope, list_running_processes,
@@ -105,6 +107,8 @@ struct LiveRuntime {
     live_mihomo_bin: Option<PathBuf>,
     live_proxifyre_sig: Option<String>,
     live_profile_sig: Option<String>,
+    live_ks_sig: Option<String>,
+    live_routing_sig: Option<String>,
     active_session_profile_id: Option<String>,
     proxy_name_map: HashMap<String, String>,
     traffic_stream: Option<MihomoStreamHandle>,
@@ -113,11 +117,15 @@ struct LiveRuntime {
     latency_poller: Option<JoinHandle<()>>,
     interceptor_state: InterceptorState,
     kill_switch_blocked: bool,
+    kill_switch_warning: Option<HealthWarning>,
+    kill_switch_target_warnings: Vec<HealthWarning>,
     transient_shield_active: bool,
     bound_physical_interface: Option<String>,
+    physical_binding_warning: Option<HealthWarning>,
     bound_virtual_interfaces: Vec<String>,
     protected_dns_active: bool,
     protected_dns_warning: Option<HealthWarning>,
+    protected_dns_upstream_warning: Option<HealthWarning>,
     last_connections: Vec<EnrichedConnection>,
     last_traffic: TrafficSample,
     last_mihomo_logs: Vec<String>,
@@ -498,6 +506,16 @@ impl Orchestrator {
             if let Some(ref dns_warn) = live.protected_dns_warning {
                 warnings.push(dns_warn.clone());
             }
+            if let Some(ref dns_up_warn) = live.protected_dns_upstream_warning {
+                warnings.push(dns_up_warn.clone());
+            }
+            if let Some(ref phys_warn) = live.physical_binding_warning {
+                warnings.push(phys_warn.clone());
+            }
+            if let Some(ref ks_warn) = live.kill_switch_warning {
+                warnings.push(ks_warn.clone());
+            }
+            warnings.extend(live.kill_switch_target_warnings.iter().cloned());
             RuntimeStatus {
                 state: live.connection_state,
                 active_profile_id,
@@ -636,7 +654,17 @@ impl Orchestrator {
                 if let Some(ref dns_warn) = live.protected_dns_warning {
                     runtime_warnings.push(dns_warn.clone());
                 }
+                if let Some(ref dns_up_warn) = live.protected_dns_upstream_warning {
+                    runtime_warnings.push(dns_up_warn.clone());
+                }
+                if let Some(ref phys_warn) = live.physical_binding_warning {
+                    runtime_warnings.push(phys_warn.clone());
+                }
             }
+            if let Some(ref ks_warn) = live.kill_switch_warning {
+                runtime_warnings.push(ks_warn.clone());
+            }
+            runtime_warnings.extend(live.kill_switch_target_warnings.iter().cloned());
 
             (
                 live.connection_state,
@@ -663,6 +691,7 @@ impl Orchestrator {
             portable_warning,
             has_enabled_apps,
             has_kill_switch_rules,
+            has_persistent_kill_switch_rules,
             proxifyre_exe,
         ) = {
             let data = self.data.read().await;
@@ -692,6 +721,7 @@ impl Orchestrator {
                 data.portable_warning.clone(),
                 data.app_rules.iter().any(|r| r.enabled),
                 KillSwitchManager::has_kill_switch_rules(&data.app_rules),
+                KillSwitchManager::has_persistent_rules(&data.app_rules),
                 proxifyre_exe,
             )
         };
@@ -700,6 +730,7 @@ impl Orchestrator {
         let svc_client = self.service_client.clone();
         let pf_exe_for_query = proxifyre_exe.clone();
         let storage_for_geo = self.storage.clone();
+        let protected_dns_enabled = settings_snap.protected_dns;
         let check_udp_offload = has_enabled_apps;
         let isolated_test = is_isolated_test_mode();
         let udp_cache = Arc::clone(&self.udp_offload_cache);
@@ -896,6 +927,29 @@ impl Orchestrator {
             });
         }
 
+        if has_kill_switch_rules && !protected_dns_enabled {
+            warnings.push(HealthWarning {
+                code: "KS_DNS_UNPROTECTED".to_string(),
+                title: "Kill-Switch активен без Защищённого DNS".to_string(),
+                detail: "Системные DNS-запросы Windows (Dnscache / svchost.exe) идут в обход ProxiFyre. Включите «Защищённый DNS» в Настройках для полной защиты DNS-запросов приложений с Kill-Switch."
+                    .to_string(),
+                severity: HealthSeverity::Warn,
+            });
+        }
+
+        if svc_status.pipe_connected
+            && svc_status.firewall_profile_disabled
+            && has_persistent_kill_switch_rules
+        {
+            warnings.push(HealthWarning {
+                code: "FIREWALL_PROFILE_DISABLED".to_string(),
+                title: "Брандмауэр Windows отключён на активном сетевом профиле".to_string(),
+                detail: "Постоянный Kill-Switch (при закрытом Lark) использует правила Windows Defender Firewall и не сработает на отключённом профиле. Включите Брандмауэр Windows или держите Lark запущенным (динамический WFP-блок работает независимо)."
+                    .to_string(),
+                severity: HealthSeverity::Warn,
+            });
+        }
+
         warnings.extend(self.modules.health_warnings());
 
         self.last_service_connected
@@ -995,6 +1049,8 @@ impl Orchestrator {
             protected_dns_active,
             prev_proxifyre_sig,
             prev_profile_sig,
+            prev_ks_sig,
+            prev_routing_sig,
             prev_profile_id,
             prev_ks_blocked,
         ) = {
@@ -1027,17 +1083,21 @@ impl Orchestrator {
                 live.protected_dns_active,
                 live.live_proxifyre_sig.clone(),
                 live.live_profile_sig.clone(),
+                live.live_ks_sig.clone(),
+                live.live_routing_sig.clone(),
                 live.active_session_profile_id.clone(),
                 live.kill_switch_blocked,
             )
         };
 
-        // Pre-connect safety check (e.g. optional module route collision / Full Tunnel) BEFORE touching
-        // the live tunnel so a blocked change never disturbs the healthy running connection.
+        // Pre-connect safety check (e.g. optional module route collision / Full Tunnel / dialer-proxy)
+        // BEFORE touching the live tunnel so a blocked change never disturbs the healthy connection.
         let modules_for_validate = Arc::clone(&self.modules);
         let profile_for_validate = profile.clone();
+        let profiles_for_validate = profiles.clone();
         let validate_res = match tokio::task::spawn_blocking(move || {
-            modules_for_validate.validate_before_connect(&profile_for_validate)
+            modules_for_validate
+                .validate_before_connect_with_profiles(&profile_for_validate, &profiles_for_validate)
         })
         .await
         {
@@ -1123,6 +1183,16 @@ impl Orchestrator {
         let profile_changed = force_close_connections
             || prev_profile_sig.as_deref() != Some(next_profile_sig.as_str())
             || prev_profile_id.as_deref() != Some(profile.id.as_str());
+        let next_ks_sig = compute_ks_signature(&app_rules, &module_hooks);
+        let ks_sig_changed = prev_ks_sig.as_deref() != Some(next_ks_sig.as_str());
+        let next_routing_sig = compute_routing_signature(
+            &settings,
+            &app_rules,
+            &network_rules,
+            &module_hooks,
+            effective_bound_phys.as_deref(),
+        );
+        let routing_sig_changed = prev_routing_sig.as_deref() != Some(next_routing_sig.as_str());
 
         let bin_for_geo = bin_path.clone();
         let storage_for_geo = self.storage.clone();
@@ -1389,7 +1459,9 @@ impl Orchestrator {
                     tokio::task::spawn_blocking(move || interceptor.stop(&settings_stop)).await;
                 updated_interceptor_state = Some(InterceptorState::default());
 
-                if ks_engaged_ok || transient_shield_engaged || prev_ks_blocked {
+                // Always reconcile Kill-Switch state when the last KS app was disabled/removed
+                // so stale ConnectedLeakGuard filters and `last_session_ks_targets` are cleared.
+                if ks_engaged_ok || transient_shield_engaged || prev_ks_blocked || ks_sig_changed {
                     let ks = self.kill_switch.clone();
                     let rules_clone = app_rules.clone();
                     let settings_clone = settings.clone();
@@ -1401,11 +1473,32 @@ impl Orchestrator {
                     .await;
                 }
             }
-        } else if profile_changed {
-            // Active server/profile changed: close existing proxied connections so traffic moves
-            // immediately to the newly selected upstream while ProxiFyre keeps intercepting seamlessly.
+        } else if ks_sig_changed {
+            // Kill-Switch metadata changed without requiring a ProxiFyreService restart
+            // (e.g. toggling `kill_switch_persistent` while connected): synchronize
+            // `lark-service` persistent HKLM state & ConnectedLeakGuard in-place.
+            let ks = self.kill_switch.clone();
+            let rules_clone = app_rules.clone();
+            let settings_clone = settings.clone();
+            let hooks_clone = module_hooks.clone();
+            let sync_res = tokio::task::spawn_blocking(move || {
+                ks.release_while_connected(&rules_clone, &settings_clone, &hooks_clone)
+            })
+            .await
+            .map_err(|e| AppError::Firewall(format!("Kill-Switch sync worker failed: {e}")))
+            .and_then(|r| r);
+            if let Err(err) = sync_res {
+                warn!("Could not synchronize Kill-Switch policy during hot-reload: {err}");
+                last_error = Some(err.to_string());
+            }
+        }
+
+        if profile_changed || routing_sig_changed {
+            // Active server/profile or routing/network rules changed: close existing streams so
+            // long-lived connections immediately obey the updated rules/upstream (even when
+            // ProxiFyre also reloaded in the same turn).
             if let Err(err) = client.close_all_connections().await {
-                warn!("Could not close stale connections after hot profile switch: {err}");
+                warn!("Could not close stale connections after hot config reload: {err}");
             }
         }
 
@@ -1428,22 +1521,48 @@ impl Orchestrator {
             .map(|p| p.id.clone())
             .collect();
 
+        let ks_target_warnings = if has_ks {
+            let ks = self.kill_switch.clone();
+            let rules_c = app_rules.clone();
+            let settings_c = settings.clone();
+            let hooks_c = module_hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                ks.inspect_target_warnings(&rules_c, &settings_c, &hooks_c)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         {
             let mut live = self.live.write().await;
             live.connection_state = final_state;
             live.active_session_profile_id = Some(profile.id.clone());
             live.proxy_name_map = generated.profile_proxy_names;
-            live.bound_physical_interface = effective_bound_phys;
+            live.bound_physical_interface = effective_bound_phys.clone();
+            live.physical_binding_warning = build_physical_binding_warning(
+                settings.bind_physical_interface,
+                &profile.server,
+                effective_bound_phys.as_deref(),
+            );
             live.bound_virtual_interfaces = resolved_virt_aliases;
             live.live_proxifyre_sig = Some(next_proxifyre_sig);
             live.live_profile_sig = Some(next_profile_sig);
+            live.live_ks_sig = Some(next_ks_sig);
+            live.live_routing_sig = Some(next_routing_sig);
             live.kill_switch_blocked = ks_still_blocked;
+            live.kill_switch_target_warnings = ks_target_warnings;
+            if final_state == ConnectionState::Connected {
+                live.kill_switch_warning = None;
+            }
             live.transient_shield_active = false;
             live.last_error = last_error;
             if let Some(st) = updated_interceptor_state {
                 live.interceptor_state = st;
             }
             if profile_changed {
+                live.protected_dns_upstream_warning = None;
                 if let Some(old_lp) = live.latency_poller.take() {
                     old_lp.abort();
                 }
@@ -1473,8 +1592,9 @@ impl Orchestrator {
 
     async fn connect_locked(self: &Arc<Self>) -> AppResult<RuntimeStatus> {
         self.abort_watchdog().await;
+        let prev_state = self.live.read().await.connection_state;
         let was_already_active = matches!(
-            self.live.read().await.connection_state,
+            prev_state,
             ConnectionState::Connected | ConnectionState::Degraded
         );
 
@@ -1530,11 +1650,13 @@ impl Orchestrator {
             (settings, profiles, app_rules, network_rules, chosen)
         };
 
-        // Module pre-connect safety check (e.g. Full Tunnel / route collision guards) on blocking pool.
+        // Module pre-connect safety check (e.g. Full Tunnel / route collision / dialer-proxy) on blocking pool.
         let modules_for_validate = Arc::clone(&self.modules);
         let profile_for_validate = profile.clone();
+        let profiles_for_validate = profiles.clone();
         let validate_res = tokio::task::spawn_blocking(move || {
-            modules_for_validate.validate_before_connect(&profile_for_validate)
+            modules_for_validate
+                .validate_before_connect_with_profiles(&profile_for_validate, &profiles_for_validate)
         })
         .await
         .map_err(|e| AppError::ModuleBlocked(format!("Module pre-connect check failed: {e}")))?;
@@ -1641,8 +1763,43 @@ impl Orchestrator {
             .and_then(|r| r);
 
             if let Err(err) = res {
+                let mihomo_still_alive = was_already_active
+                    && self
+                        .live
+                        .write()
+                        .await
+                        .mihomo_process
+                        .as_mut()
+                        .is_some_and(|p| p.is_running());
+                if mihomo_still_alive {
+                    warn!(
+                        "Pre-reload Kill-Switch shield failed while active tunnel is still running; preserving live session fail-closed: {err}"
+                    );
+                    {
+                        let mut live = self.live.write().await;
+                        live.connection_state = prev_state;
+                        live.last_error = Some(err.to_string());
+                        if has_ks {
+                            live.kill_switch_warning =
+                                Some(make_ks_engage_failed_warning(&err.to_string()));
+                        }
+                    }
+                    let wd = self
+                        .spawn_watchdog(has_enabled_apps_pre && prev_state == ConnectionState::Degraded);
+                    self.live.write().await.watchdog = Some(wd);
+                    self.emit_status().await;
+                    return Err(err);
+                }
                 warn!("Pre-connect Kill-Switch engagement failed, aborting connect fail-closed: {err}");
-                self.record_connect_error_with_ks(&err, false).await;
+                // If the reload shield failed (e.g. transient targets issue), still attempt a direct
+                // `engage_block` for real KS targets during teardown.
+                self.record_connect_error_with_ks(&err, use_reload_shield && has_ks)
+                    .await;
+                if has_ks && !self.live.read().await.kill_switch_blocked {
+                    self.live.write().await.kill_switch_warning =
+                        Some(make_ks_engage_failed_warning(&err.to_string()));
+                    self.emit_status().await;
+                }
                 return Err(err);
             }
             let has_transient = res.unwrap_or(false);
@@ -1650,6 +1807,7 @@ impl Orchestrator {
             transient_shield_engaged = has_transient;
             let mut live = self.live.write().await;
             live.kill_switch_blocked = has_ks;
+            live.kill_switch_warning = None;
             live.transient_shield_active = has_transient;
         } else {
             let was_blocked = self.live.read().await.kill_switch_blocked
@@ -2281,6 +2439,28 @@ impl Orchestrator {
             &resolved_virt_aliases,
         );
         let live_profile_sig = compute_profile_signature(&profile);
+        let live_ks_sig = compute_ks_signature(&app_rules, &module_hooks);
+        let live_routing_sig = compute_routing_signature(
+            &settings,
+            &app_rules,
+            &network_rules,
+            &module_hooks,
+            effective_bound_phys.as_deref(),
+        );
+
+        let ks_target_warnings = if has_ks {
+            let ks = self.kill_switch.clone();
+            let rules_c = app_rules.clone();
+            let settings_c = settings.clone();
+            let hooks_c = module_hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                ks.inspect_target_warnings(&rules_c, &settings_c, &hooks_c)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         {
             let mut live = self.live.write().await;
@@ -2306,17 +2486,29 @@ impl Orchestrator {
             live.live_mihomo_bin = Some(bin_path);
             live.live_proxifyre_sig = Some(live_proxifyre_sig);
             live.live_profile_sig = Some(live_profile_sig);
+            live.live_ks_sig = Some(live_ks_sig);
+            live.live_routing_sig = Some(live_routing_sig);
             live.active_session_profile_id = Some(profile.id.clone());
             live.proxy_name_map = generated.profile_proxy_names;
             live.traffic_stream = Some(traffic_stream);
             live.connections_stream = Some(connections_stream);
             live.interceptor_state = interceptor_state;
             live.kill_switch_blocked = ks_still_blocked;
+            live.kill_switch_target_warnings = ks_target_warnings;
+            if final_state == ConnectionState::Connected {
+                live.kill_switch_warning = None;
+            }
             live.transient_shield_active = false;
-            live.bound_physical_interface = effective_bound_phys;
+            live.bound_physical_interface = effective_bound_phys.clone();
+            live.physical_binding_warning = build_physical_binding_warning(
+                settings.bind_physical_interface,
+                &profile.server,
+                effective_bound_phys.as_deref(),
+            );
             live.bound_virtual_interfaces = resolved_virt_aliases;
             live.protected_dns_active = protected_dns_active;
             live.protected_dns_warning = protected_dns_warning;
+            live.protected_dns_upstream_warning = None;
             live.last_mihomo_logs.clear();
             live.last_error = last_error;
         }
@@ -2356,11 +2548,11 @@ impl Orchestrator {
             .await
             .unwrap_or_default();
 
-        self.stop_streams_and_process().await;
-
-        // Re-engage fail-closed WFP block for Kill-Switch apps before stopping interceptor.
+        // Re-engage fail-closed WFP block for Kill-Switch apps BEFORE tearing down Protected DNS,
+        // mihomo, or ProxiFyre so KS apps never have a fail-open window during disconnect.
         let mut ks_blocked = false;
         let mut ks_error: Option<String> = None;
+        let mut ks_warning: Option<HealthWarning> = None;
         if KillSwitchManager::has_kill_switch_rules(&app_rules) {
             let ks = self.kill_switch.clone();
             let rules_clone = app_rules.clone();
@@ -2375,11 +2567,15 @@ impl Orchestrator {
 
             if let Err(err) = res {
                 warn!("Could not engage disconnect Kill-Switch block: {err}");
-                ks_error = Some(err.to_string());
+                let msg = err.to_string();
+                ks_warning = Some(make_ks_engage_failed_warning(&msg));
+                ks_error = Some(msg);
             } else {
                 ks_blocked = true;
             }
         }
+
+        self.stop_streams_and_process().await;
 
         let interceptor = Arc::clone(&self.interceptor);
         let settings_stop = settings.clone();
@@ -2402,11 +2598,14 @@ impl Orchestrator {
             live.connection_state = ConnectionState::Disconnected;
             live.interceptor_state.active = false;
             live.kill_switch_blocked = ks_blocked;
+            live.kill_switch_warning = ks_warning;
             live.transient_shield_active = false;
             live.bound_physical_interface = None;
+            live.physical_binding_warning = None;
             live.bound_virtual_interfaces.clear();
             live.protected_dns_active = false;
             live.protected_dns_warning = None;
+            live.protected_dns_upstream_warning = None;
             live.session_auth_password = None;
             live.api_port = None;
             live.api_secret = None;
@@ -2418,6 +2617,8 @@ impl Orchestrator {
             live.live_mihomo_bin = None;
             live.live_proxifyre_sig = None;
             live.live_profile_sig = None;
+            live.live_ks_sig = None;
+            live.live_routing_sig = None;
             live.active_session_profile_id = None;
             live.proxy_name_map.clear();
             live.last_connections.clear();
@@ -2454,17 +2655,26 @@ impl Orchestrator {
             .await
             .unwrap_or_default();
 
+        // Apply persistent Kill-Switch policy BEFORE tearing down Protected DNS, mihomo,
+        // or ProxiFyre so persistent-KS apps never have a fail-open leak window on exit.
+        {
+            let ks = self.kill_switch.clone();
+            let rules_ks = app_rules.clone();
+            let settings_ks = settings.clone();
+            let hooks_ks = module_hooks.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = ks.apply_shutdown_policy(&rules_ks, &settings_ks, &hooks_ks) {
+                    warn!("Shutdown Kill-Switch policy error: {err}");
+                }
+            })
+            .await;
+        }
+
         self.stop_streams_and_process().await;
 
-        // Apply persistent Kill-Switch policy BEFORE stopping ProxiFyre so persistent-KS apps
-        // never have a fail-open leak window on exit.
         let interceptor = Arc::clone(&self.interceptor);
-        let ks = self.kill_switch.clone();
         let modules_shutdown = Arc::clone(&self.modules);
         let _ = tokio::task::spawn_blocking(move || {
-            if let Err(err) = ks.apply_shutdown_policy(&app_rules, &settings, &module_hooks) {
-                warn!("Shutdown Kill-Switch policy error: {err}");
-            }
             let _ = interceptor.stop(&settings);
             modules_shutdown.notify_disconnected();
             modules_shutdown.notify_shutdown();
@@ -2484,26 +2694,29 @@ impl Orchestrator {
         self: &Arc<Self>,
         profile_id: &str,
     ) -> AppResult<RuntimeStatus> {
-        let target_profile = {
+        let (target_profile, all_profiles) = {
             let data = self.data.read().await;
-            data.profiles
+            let chosen = data
+                .profiles
                 .iter()
                 .find(|p| p.id == profile_id)
                 .cloned()
-                .ok_or_else(|| AppError::NotFound(format!("Профиль '{profile_id}' не найден")))?
+                .ok_or_else(|| AppError::NotFound(format!("Профиль '{profile_id}' не найден")))?;
+            (chosen, data.profiles.clone())
         };
         let is_active = matches!(
             self.live.read().await.connection_state,
             ConnectionState::Connected | ConnectionState::Connecting | ConnectionState::Degraded
         );
 
-        // When already connected, validate the target profile BEFORE mutating active_profile_id
-        // or disturbing the healthy connection (e.g. optional module route collision refusal).
+        // When already connected, validate the target profile (and any dialer-proxy underlay)
+        // BEFORE mutating active_profile_id or disturbing the healthy connection.
         if is_active {
             let modules_validate = Arc::clone(&self.modules);
             let prof_validate = target_profile.clone();
             tokio::task::spawn_blocking(move || {
-                modules_validate.validate_before_connect(&prof_validate)
+                modules_validate
+                    .validate_before_connect_with_profiles(&prof_validate, &all_profiles)
             })
             .await
             .map_err(|e| AppError::ModuleBlocked(format!("Module pre-switch check failed: {e}")))??;
@@ -2816,15 +3029,93 @@ impl Orchestrator {
                 .await
             {
                 Ok(ms) => ms,
-                Err(AppError::NotFound(_)) => tcp_ping_server(&profile.server, profile.port).await,
+                Err(AppError::NotFound(_)) => self.probe_server_tcp_safely(&profile).await,
                 Err(_) => None,
             }
         } else {
-            tcp_ping_server(&profile.server, profile.port).await
+            self.probe_server_tcp_safely(&profile).await
         };
 
         self.record_profile_latency(profile_id, latency).await;
         Ok(latency)
+    }
+
+    /// Performs a safe direct TCP latency probe when `mihomo` is disconnected (or the profile is
+    /// not yet loaded in `mihomo`):
+    /// 1. Validates optional module safety guards (`validate_before_connect`, e.g. Full Tunnel / route collision).
+    /// 2. When physical binding is active, resolves hostnames strictly via IP-addressed DoH bound to
+    ///    the physical adapter IPv4 (never OS `Dnscache`) and binds the probe TCP socket to that IPv4.
+    async fn probe_server_tcp_safely(&self, profile: &Profile) -> Option<u32> {
+        if is_loopback_server(&profile.server) {
+            return tcp_ping_server(&profile.server, profile.port, None).await;
+        }
+
+        let (bind_phys_setting, all_profiles) = {
+            let data = self.data.read().await;
+            (data.settings.bind_physical_interface, data.profiles.clone())
+        };
+        let modules_ref = Arc::clone(&self.modules);
+        let profile_clone = profile.clone();
+
+        let precheck = tokio::task::spawn_blocking(move || {
+            if let Err(err) = modules_ref
+                .validate_before_connect_with_profiles(&profile_clone, &all_profiles)
+            {
+                warn!(
+                    "Skipping raw TCP delay probe for '{}' ({}): blocked by module guard ({err})",
+                    profile_clone.name, profile_clone.server
+                );
+                return None;
+            }
+            let hooks = modules_ref.collect_hooks();
+            let wants_phys = bind_phys_setting
+                || hooks
+                    .outbound_interface_override
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !wants_phys {
+                return Some((false, None, false));
+            }
+            let adapters = list_adapters(&hooks.virtual_adapter_keywords).unwrap_or_default();
+            let has_virtual = adapters.iter().any(|a| a.is_virtual);
+            let phys_adapter = hooks
+                .outbound_interface_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|alias| {
+                    adapters
+                        .iter()
+                        .find(|a| a.alias.eq_ignore_ascii_case(alias))
+                        .cloned()
+                })
+                .or_else(|| {
+                    detect_physical_adapter(&hooks.virtual_adapter_keywords)
+                        .ok()
+                        .flatten()
+                });
+            let phys_v4 = phys_adapter.and_then(|a| {
+                a.ipv4_addresses
+                    .iter()
+                    .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+                    .find(|ip| is_usable_unicast_ipv4(*ip))
+            });
+            Some((true, phys_v4, has_virtual))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let (wants_phys, phys_v4, has_virtual) = precheck?;
+        if wants_phys && phys_v4.is_none() && has_virtual {
+            warn!(
+                "Skipping raw TCP delay probe for '{}': physical binding active, virtual adapter present, and no physical IPv4 found",
+                profile.server
+            );
+            return None;
+        }
+
+        tcp_ping_server(&profile.server, profile.port, phys_v4).await
     }
 
     async fn record_profile_latency(&self, profile_id: &str, latency: Option<u32>) {
@@ -2846,8 +3137,8 @@ impl Orchestrator {
     }
 
     /// Probes a single profile loaded in the active `mihomo` runtime without falling back
-    /// to raw TCP ping. Returns `false` if `mihomo` is no longer running.
-    async fn probe_loaded_profile_delay(&self, profile_id: &str) -> bool {
+    /// to raw TCP ping. Returns `None` if `mihomo` is no longer running, or `Some(latency_ms)`.
+    async fn probe_loaded_profile_delay(&self, profile_id: &str) -> Option<Option<u32>> {
         let (client, allocated_name, still_active) = {
             let live = self.live.read().await;
             let active = matches!(
@@ -2861,13 +3152,11 @@ impl Orchestrator {
             )
         };
         if !still_active {
-            return false;
+            return None;
         }
-        let Some(c) = client else {
-            return false;
-        };
+        let c = client?;
         let Some(proxy_name) = allocated_name else {
-            return true;
+            return Some(None);
         };
 
         let delay_url = effective_delay_test_url();
@@ -2888,11 +3177,53 @@ impl Orchestrator {
             ) && live.mihomo_client.is_some()
         };
         if !still_connected {
-            return false;
+            return None;
         }
 
         self.record_profile_latency(profile_id, latency).await;
-        true
+        Some(latency)
+    }
+
+    async fn update_protected_dns_upstream_health(
+        &self,
+        probe_latency: Option<u32>,
+        consecutive_failures: &mut u32,
+    ) {
+        if probe_latency.is_some() {
+            *consecutive_failures = 0;
+            let cleared = {
+                let mut live = self.live.write().await;
+                live.protected_dns_upstream_warning.take().is_some()
+            };
+            if cleared {
+                self.emit_status().await;
+            }
+            return;
+        }
+
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        if *consecutive_failures < 2 {
+            return;
+        }
+
+        let updated = {
+            let mut live = self.live.write().await;
+            if live.protected_dns_active && live.protected_dns_upstream_warning.is_none() {
+                live.protected_dns_upstream_warning = Some(HealthWarning {
+                    code: "PROTECTED_DNS_UPSTREAM_DOWN".to_string(),
+                    title: "Защищённый DNS: активный VPN-сервер не отвечает".to_string(),
+                    detail: "Защищённый DNS (127.0.0.1:53) перенаправляет системные запросы через активный прокси, но сервер перестал отвечать. Переключите сервер или отключите VPN для восстановления DNS."
+                        .to_string(),
+                    severity: HealthSeverity::Error,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.emit_status().await;
+        }
     }
 
     fn spawn_latency_poller(
@@ -2903,11 +3234,18 @@ impl Orchestrator {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(AUTO_PING_INITIAL_DELAY).await;
+            let mut consecutive_active_failures: u32 = 0;
 
             // Measure the active server immediately so the Dashboard shows live RTT right away.
-            if !this.probe_loaded_profile_delay(&active_profile_id).await {
+            let Some(initial_latency) = this.probe_loaded_profile_delay(&active_profile_id).await
+            else {
                 return;
-            }
+            };
+            this.update_protected_dns_upstream_health(
+                initial_latency,
+                &mut consecutive_active_failures,
+            )
+            .await;
 
             // For small personal server lists, also refresh sibling profiles once on connect
             // so the server dropdown and Servers tab show fresh RTT without manual clicks.
@@ -2931,9 +3269,15 @@ impl Orchestrator {
 
             loop {
                 interval.tick().await;
-                if !this.probe_loaded_profile_delay(&active_profile_id).await {
+                let Some(latency) = this.probe_loaded_profile_delay(&active_profile_id).await
+                else {
                     break;
-                }
+                };
+                this.update_protected_dns_upstream_health(
+                    latency,
+                    &mut consecutive_active_failures,
+                )
+                .await;
             }
         })
     }
@@ -3194,6 +3538,21 @@ impl Orchestrator {
             .unwrap_or_default();
         let ks = self.kill_switch.clone();
 
+        let target_warnings = if has_ks || has_persistent {
+            let ks_warn = self.kill_switch.clone();
+            let rules_warn = app_rules.clone();
+            let settings_warn = settings.clone();
+            let hooks_warn = hooks.clone();
+            tokio::task::spawn_blocking(move || {
+                ks_warn.inspect_target_warnings(&rules_warn, &settings_warn, &hooks_warn)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.live.write().await.kill_switch_target_warnings = target_warnings;
+
         if has_ks {
             let res = tokio::task::spawn_blocking(move || {
                 ks.engage_block(&app_rules, &settings, &hooks)
@@ -3201,15 +3560,21 @@ impl Orchestrator {
             .await;
             match res {
                 Ok(Ok(())) => {
-                    self.live.write().await.kill_switch_blocked = true;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = true;
+                    live.kill_switch_warning = None;
                 }
                 Ok(Err(err)) => {
                     warn!("Disconnected Kill-Switch reconcile warning: {err}");
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.kill_switch_warning = Some(make_ks_engage_failed_warning(&err.to_string()));
                 }
                 Err(err) => {
                     warn!("Disconnected Kill-Switch worker error: {err}");
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.kill_switch_warning = Some(make_ks_engage_failed_warning(&err.to_string()));
                 }
             }
         } else if has_persistent {
@@ -3219,15 +3584,21 @@ impl Orchestrator {
             .await;
             match res {
                 Ok(Ok(())) => {
-                    self.live.write().await.kill_switch_blocked = true;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = true;
+                    live.kill_switch_warning = None;
                 }
                 Ok(Err(err)) => {
                     warn!("Disconnected persistent Kill-Switch sync warning: {err}");
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.kill_switch_warning = Some(make_ks_engage_failed_warning(&err.to_string()));
                 }
                 Err(err) => {
                     warn!("Disconnected persistent Kill-Switch worker error: {err}");
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.kill_switch_warning = Some(make_ks_engage_failed_warning(&err.to_string()));
                 }
             }
         } else {
@@ -3240,7 +3611,9 @@ impl Orchestrator {
             .await;
             match res {
                 Ok(Ok(())) => {
-                    self.live.write().await.kill_switch_blocked = false;
+                    let mut live = self.live.write().await;
+                    live.kill_switch_blocked = false;
+                    live.kill_switch_warning = None;
                 }
                 Ok(Err(err)) if was_blocked => {
                     warn!("Disconnected Kill-Switch release warning: {err}");
@@ -3250,7 +3623,9 @@ impl Orchestrator {
                 }
                 _ => {
                     if !was_blocked {
-                        self.live.write().await.kill_switch_blocked = false;
+                        let mut live = self.live.write().await;
+                        live.kill_switch_blocked = false;
+                        live.kill_switch_warning = None;
                     }
                 }
             }
@@ -4191,10 +4566,6 @@ impl Orchestrator {
     }
 
     async fn record_connect_error_with_ks(&self, err: &AppError, try_engage_ks: bool) {
-        // Ensure no half-started mihomo or ProxiFyreService remains running pointing at a dead port
-        // (which would blackhole intercepted apps while UI reports Error/Disconnected).
-        self.stop_streams_and_process().await;
-
         let (settings, app_rules) = {
             let data = self.data.read().await;
             (data.settings.clone(), data.app_rules.clone())
@@ -4204,31 +4575,53 @@ impl Orchestrator {
             let live = self.live.read().await;
             (live.kill_switch_blocked, live.transient_shield_active)
         };
-        if (try_engage_ks && has_ks && (!ks_blocked || had_transient))
-            || (!has_ks && had_transient)
-        {
+        let mut ks_warning: Option<HealthWarning> = None;
+
+        // Engage real Kill-Switch blocks BEFORE stopping mihomo/Protected DNS/ProxiFyre so KS
+        // apps never experience a fail-open leak window during error teardown.
+        if try_engage_ks && has_ks && (!ks_blocked || had_transient) {
             let modules_hooks = Arc::clone(&self.modules);
             let hooks = tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
                 .await
                 .unwrap_or_default();
             let ks = self.kill_switch.clone();
+            let rules_ks = app_rules.clone();
             let settings_ks = settings.clone();
-            if try_engage_ks && has_ks {
-                if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                    ks.engage_block(&app_rules, &settings_ks, &hooks)
-                })
-                .await
-                {
+            match tokio::task::spawn_blocking(move || {
+                ks.engage_block(&rules_ks, &settings_ks, &hooks)
+            })
+            .await
+            {
+                Ok(Ok(())) => {
                     ks_blocked = true;
                 }
-            } else if had_transient {
-                // Never leave non-Kill-Switch apps blocked if a shielded reload failed.
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = ks.release_while_connected(&app_rules, &settings_ks, &hooks);
-                })
-                .await;
-                ks_blocked = false;
+                Ok(Err(ks_err)) => {
+                    ks_warning = Some(make_ks_engage_failed_warning(&ks_err.to_string()));
+                }
+                Err(join_err) => {
+                    ks_warning = Some(make_ks_engage_failed_warning(&join_err.to_string()));
+                }
             }
+        }
+
+        // Ensure no half-started mihomo or ProxiFyreService remains running pointing at a dead port
+        // (which would blackhole intercepted apps while UI reports Error/Disconnected).
+        self.stop_streams_and_process().await;
+
+        if !has_ks && had_transient {
+            // Never leave non-Kill-Switch apps blocked if a shielded reload failed.
+            let modules_hooks = Arc::clone(&self.modules);
+            let hooks = tokio::task::spawn_blocking(move || modules_hooks.collect_hooks())
+                .await
+                .unwrap_or_default();
+            let ks = self.kill_switch.clone();
+            let rules_ks = app_rules.clone();
+            let settings_ks = settings.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = ks.release_while_connected(&rules_ks, &settings_ks, &hooks);
+            })
+            .await;
+            ks_blocked = false;
         }
 
         let interceptor = Arc::clone(&self.interceptor);
@@ -4243,6 +4636,12 @@ impl Orchestrator {
             live.connection_state = ConnectionState::Error;
             live.interceptor_state.active = false;
             live.kill_switch_blocked = ks_blocked;
+            if has_ks && !ks_blocked {
+                live.kill_switch_warning = ks_warning
+                    .or_else(|| Some(make_ks_engage_failed_warning(&err.to_string())));
+            } else if ks_blocked || !has_ks {
+                live.kill_switch_warning = None;
+            }
             live.transient_shield_active = false;
             live.last_error = Some(err.to_string());
         }
@@ -4370,7 +4769,9 @@ impl Orchestrator {
             let had_protected_dns = live.protected_dns_active;
             live.protected_dns_active = false;
             live.protected_dns_warning = None;
+            live.protected_dns_upstream_warning = None;
             live.bound_physical_interface = None;
+            live.physical_binding_warning = None;
             live.bound_virtual_interfaces.clear();
             live.mihomo_client = None;
             live.session_auth_password = None;
@@ -4384,6 +4785,8 @@ impl Orchestrator {
             live.live_mihomo_bin = None;
             live.live_proxifyre_sig = None;
             live.live_profile_sig = None;
+            live.live_ks_sig = None;
+            live.live_routing_sig = None;
             live.active_session_profile_id = None;
             live.proxy_name_map.clear();
             live.last_connections.clear();
@@ -4484,10 +4887,10 @@ impl Orchestrator {
                 if !mihomo_alive {
                     warn!("Watchdog detected mihomo process exit");
                     let had_protected_dns = this.live.read().await.protected_dns_active;
-                    if had_protected_dns {
-                        this.clear_protected_dns_nrpt_best_effort().await;
-                    }
+                    // Engage Kill-Switch FIRST (before releasing Protected DNS NRPT or stopping
+                    // ProxiFyre) so KS apps never leak direct packets/DNS after mihomo crashes.
                     let mut ks_ok = false;
+                    let mut ks_warning: Option<HealthWarning> = None;
                     if has_ks {
                         let ks = this.kill_switch.clone();
                         let modules_hooks = Arc::clone(&this.modules);
@@ -4502,9 +4905,18 @@ impl Orchestrator {
                         .await
                         {
                             Ok(Ok(())) => ks_ok = true,
-                            Ok(Err(e)) => warn!("Watchdog Kill-Switch engage failed: {e}"),
-                            Err(e) => warn!("Watchdog Kill-Switch worker error: {e}"),
+                            Ok(Err(e)) => {
+                                warn!("Watchdog Kill-Switch engage failed: {e}");
+                                ks_warning = Some(make_ks_engage_failed_warning(&e.to_string()));
+                            }
+                            Err(e) => {
+                                warn!("Watchdog Kill-Switch worker error: {e}");
+                                ks_warning = Some(make_ks_engage_failed_warning(&e.to_string()));
+                            }
                         }
+                    }
+                    if had_protected_dns {
+                        this.clear_protected_dns_nrpt_best_effort().await;
                     }
                     // Stop ProxiFyre so non-KS apps are not blackholed against the dead loopback port.
                     let interceptor = Arc::clone(&this.interceptor);
@@ -4535,6 +4947,8 @@ impl Orchestrator {
                         live.live_mihomo_bin = None;
                         live.live_proxifyre_sig = None;
                         live.live_profile_sig = None;
+                        live.live_ks_sig = None;
+                        live.live_routing_sig = None;
                         live.active_session_profile_id = None;
                         live.transient_shield_active = false;
                         live.proxy_name_map.clear();
@@ -4545,11 +4959,14 @@ impl Orchestrator {
                         live.last_traffic = TrafficSample::default();
                         live.interceptor_state.active = false;
                         live.bound_physical_interface = None;
+                        live.physical_binding_warning = None;
                         live.bound_virtual_interfaces.clear();
                         live.protected_dns_active = false;
                         live.protected_dns_warning = None;
+                        live.protected_dns_upstream_warning = None;
                         live.connection_state = ConnectionState::Error;
                         live.kill_switch_blocked = ks_ok;
+                        live.kill_switch_warning = ks_warning;
                         live.last_error = Some(if has_ks && !ks_ok {
                             "Процесс mihomo завершился (ошибка активации Kill-Switch)".to_string()
                         } else {
@@ -4612,6 +5029,13 @@ impl Orchestrator {
                             live.interceptor_state.driver_running = interceptor_driver_running;
                             if has_ks {
                                 live.kill_switch_blocked = ks_ok;
+                                live.kill_switch_warning = if ks_ok {
+                                    None
+                                } else {
+                                    Some(make_ks_engage_failed_warning(
+                                        ks_err_detail.as_deref().unwrap_or("unknown error"),
+                                    ))
+                                };
                             }
                             live.last_error = Some(if has_ks && !ks_ok {
                                 match ks_err_detail {
@@ -4726,6 +5150,7 @@ impl Orchestrator {
                     {
                         let mut live = this.live.write().await;
                         live.kill_switch_blocked = false;
+                        live.kill_switch_warning = None;
                         if let Some(state) = recovered_state {
                             live.interceptor_state = state;
                         } else {
@@ -4778,6 +5203,87 @@ fn compute_profile_signature(profile: &Profile) -> String {
         &profile.extra_fields,
     ))
     .unwrap_or_default()
+}
+
+fn compute_ks_signature(
+    app_rules: &[AppRule],
+    module_hooks: &crate::modules::ModuleHooksSnapshot,
+) -> String {
+    let ks_rules: Vec<(&str, &AppTarget, bool, bool, bool)> = app_rules
+        .iter()
+        .filter(|r| r.kill_switch || r.kill_switch_persistent)
+        .map(|r| {
+            (
+                r.id.as_str(),
+                &r.target,
+                r.enabled,
+                r.kill_switch,
+                r.kill_switch_persistent,
+            )
+        })
+        .collect();
+    serde_json::to_string(&(ks_rules, &module_hooks.block_inbound_interfaces)).unwrap_or_default()
+}
+
+fn compute_routing_signature(
+    settings: &AppSettings,
+    app_rules: &[AppRule],
+    network_rules: &[NetworkRule],
+    module_hooks: &crate::modules::ModuleHooksSnapshot,
+    effective_bound_phys: Option<&str>,
+) -> String {
+    let tcp_only_ids: Vec<&str> = app_rules
+        .iter()
+        .filter(|r| r.enabled && r.tcp_only)
+        .map(|r| r.id.as_str())
+        .collect();
+    let enabled_net_rules: Vec<(&RuleMatchType, &str, &crate::core::models::RuleAction)> =
+        network_rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| (&r.match_type, r.value.as_str(), &r.action))
+            .collect();
+    serde_json::to_string(&(
+        settings.ru_direct,
+        settings.block_quic,
+        settings.ipv6_policy,
+        effective_bound_phys,
+        tcp_only_ids,
+        enabled_net_rules,
+        &module_hooks.top_priority_direct_domains,
+        &module_hooks.top_priority_dns_domains,
+        &module_hooks.top_priority_direct_dns_servers,
+    ))
+    .unwrap_or_default()
+}
+
+fn build_physical_binding_warning(
+    bind_physical_interface: bool,
+    server: &str,
+    effective_bound_phys: Option<&str>,
+) -> Option<HealthWarning> {
+    if bind_physical_interface && !is_loopback_server(server) && effective_bound_phys.is_none() {
+        Some(HealthWarning {
+            code: "PHYSICAL_ADAPTER_NOT_FOUND".to_string(),
+            title: "Физический сетевой адаптер не обнаружен".to_string(),
+            detail: "Привязка mihomo к физическому интерфейсу включена, но подходящий физический адаптер с рабочим IPv4 не найден — используется стандартная таблица маршрутизации Windows."
+                .to_string(),
+            severity: HealthSeverity::Warn,
+        })
+    } else {
+        None
+    }
+}
+
+fn make_ks_engage_failed_warning(detail: &str) -> HealthWarning {
+    HealthWarning {
+        code: "KILL_SWITCH_ENGAGE_FAILED".to_string(),
+        title: "Kill-Switch не удалось активировать (возможна утечка трафика)".to_string(),
+        detail: format!(
+            "Не удалось применить блокировку WFP/Firewall для приложений с Kill-Switch ({detail}). Проверьте службу lark-service в Настройках."
+        ),
+        severity: HealthSeverity::Error,
+    }
 }
 
 fn strip_app_rule_icons(rules: &[AppRule]) -> Arc<Vec<AppRule>> {
@@ -5000,17 +5506,62 @@ fn sync_geo_databases(mihomo_bin: &Path, storage: &PortableStorage) {
     }
 }
 
-async fn tcp_ping_server(server: &str, port: u16) -> Option<u32> {
-    let trimmed = server.trim();
-    let addr = if trimmed.contains(':') && !trimmed.starts_with('[') {
-        format!("[{trimmed}]:{port}")
+async fn tcp_ping_server(server: &str, port: u16, bind_v4: Option<Ipv4Addr>) -> Option<u32> {
+    let trimmed = server.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Fast path for loopback / literal IP without touching OS DNS.
+    let target_ips: Vec<IpAddr> = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        vec![ip]
+    } else if trimmed.eq_ignore_ascii_case("localhost") || is_loopback_server(trimmed) {
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
     } else {
-        format!("{trimmed}:{port}")
+        // Never use OS `Dnscache` (`TcpStream::connect(&host)`) for non-loopback server domains
+        // so pings never leak VPN server hostnames into local/ISP DNS.
+        match resolve_hostname_via_doh_async(trimmed, bind_v4.map(IpAddr::V4), None).await {
+            Ok(ips) if !ips.is_empty() => ips,
+            _ => return None,
+        }
     };
+
+    let deadline = Duration::from_millis(u64::from(DELAY_TEST_TIMEOUT_MS));
+
+    // When physical IPv4 binding is requested, probe IPv4 targets via a socket explicitly bound
+    // to `bind_v4` (never falling back to an unbound IPv6 socket that could enter a VPN tunnel).
+    if let Some(local_v4) = bind_v4 {
+        let Some(target_v4) = target_ips.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        }) else {
+            return None;
+        };
+        let socket = tokio::net::TcpSocket::new_v4().ok()?;
+        socket
+            .bind(SocketAddr::new(IpAddr::V4(local_v4), 0))
+            .ok()?;
+        let start = std::time::Instant::now();
+        return match tokio::time::timeout(
+            deadline,
+            socket.connect(SocketAddr::new(IpAddr::V4(target_v4), port)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Some(start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32),
+            _ => None,
+        };
+    }
+
+    let target_ip = target_ips
+        .iter()
+        .copied()
+        .find(IpAddr::is_ipv4)
+        .or_else(|| target_ips.first().copied())?;
     let start = std::time::Instant::now();
     match tokio::time::timeout(
-        Duration::from_millis(u64::from(DELAY_TEST_TIMEOUT_MS)),
-        tokio::net::TcpStream::connect(&addr),
+        deadline,
+        tokio::net::TcpStream::connect(SocketAddr::new(target_ip, port)),
     )
     .await
     {

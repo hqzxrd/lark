@@ -163,6 +163,7 @@ export interface ServiceStatus {
   ndisrdRunning: boolean;
   wfpDynamicActive: boolean;
   activeNrptCount: number;
+  firewallProfileDisabled?: boolean;
 }
 
 export interface UdpDiagnosticsReport {

@@ -522,13 +522,14 @@ fn build_dns(
         YamlValue::Mapping(fallback_filter),
     );
 
-    // Use encrypted DoT by IP so even hostname DoH bootstrap (e.g. Yandex DoH) never leaks UDP:53.
+    // Use encrypted DoT by IP bound to `DIRECT-PHYS` (when physical binding is active) so even
+    // hostname DoH bootstrap (e.g. Yandex DoH) never leaks UDP:53 or enters a third-party VPN.
     insert_str(
         &mut dns,
         "default-nameserver",
         YamlValue::Sequence(vec![
-            YamlValue::String("tls://1.1.1.1".to_string()),
-            YamlValue::String("tls://8.8.8.8".to_string()),
+            YamlValue::String(format!("tls://1.1.1.1{direct_suffix}")),
+            YamlValue::String(format!("tls://8.8.8.8{direct_suffix}")),
         ]),
     );
     // Resolve VPN server hostnames and direct domains over encrypted IP-based DoH bound to
@@ -561,10 +562,16 @@ fn build_dns(
 
     let mut policy = YamlMapping::new();
 
-    // Preserve split-horizon corporate / module top-priority direct domains using dynamically
+    // Preserve split-horizon module top-priority direct domains using dynamically
     // discovered module DNS servers (routed via OS `DIRECT`, never looping into `127.0.0.1:53`).
-    let top_domains =
-        collect_valid_top_priority_domains(&input.module_hooks.top_priority_direct_domains);
+    // When a module explicitly specifies `top_priority_dns_domains` (e.g. private module domains
+    // excluding public auth domains), only those domains are directed to module DNS servers.
+    let dns_policy_source = input
+        .module_hooks
+        .top_priority_dns_domains
+        .as_deref()
+        .unwrap_or(&input.module_hooks.top_priority_direct_domains);
+    let top_domains = collect_valid_top_priority_domains(dns_policy_source);
     let mut top_dns_seen = HashSet::new();
     let top_dns: Vec<YamlValue> = input
         .module_hooks
@@ -649,6 +656,110 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_ula || is_link_local
 }
 
+const LOCAL_OR_INTRANET_DOMAIN_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "lan",
+    "home",
+    "home.arpa",
+    "internal",
+    "intranet",
+    "corp",
+    "localdomain",
+    "arpa",
+    "ts.net",
+    "priv",
+    "private",
+];
+
+fn is_local_or_intranet_domain(raw: &str) -> bool {
+    let norm = normalize_domain_suffix(raw);
+    let lower = norm.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    // Single-label hostnames (e.g. `localhost`, `nas`, `router`) are local/intranet.
+    if !lower.contains('.') {
+        return true;
+    }
+    LOCAL_OR_INTRANET_DOMAIN_SUFFIXES
+        .iter()
+        .any(|&sfx| lower == sfx || lower.ends_with(&format!(".{sfx}")))
+}
+
+fn is_local_or_intranet_keyword(raw: &str) -> bool {
+    let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" {
+        return true;
+    }
+    const KEYWORD_LOCAL_SUFFIXES: &[&str] = &[
+        ".local",
+        ".lan",
+        ".home.arpa",
+        ".internal",
+        ".intranet",
+        ".localdomain",
+        ".ts.net",
+    ];
+    KEYWORD_LOCAL_SUFFIXES
+        .iter()
+        .any(|sfx| lower.ends_with(sfx))
+}
+
+fn ipv4_cidrs_overlap(a_ip: Ipv4Addr, a_prefix: u8, b_ip: Ipv4Addr, b_prefix: u8) -> bool {
+    let min_prefix = a_prefix.min(b_prefix);
+    if min_prefix == 0 {
+        return true;
+    }
+    let mask = !0u32 << (32 - u32::from(min_prefix));
+    (u32::from(a_ip) & mask) == (u32::from(b_ip) & mask)
+}
+
+fn ipv4_cidr_overlaps_non_public(ip: Ipv4Addr, prefix: u8) -> bool {
+    if is_non_public_ipv4(ip) {
+        return true;
+    }
+    const NON_PUBLIC_V4: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
+        (Ipv4Addr::new(100, 64, 0, 0), 10),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    NON_PUBLIC_V4
+        .iter()
+        .any(|&(net, pfx)| ipv4_cidrs_overlap(ip, prefix, net, pfx))
+}
+
+fn ipv6_cidrs_overlap(a_ip: Ipv6Addr, a_prefix: u8, b_ip: Ipv6Addr, b_prefix: u8) -> bool {
+    let min_prefix = a_prefix.min(b_prefix);
+    if min_prefix == 0 {
+        return true;
+    }
+    let mask = !0u128 << (128 - u32::from(min_prefix));
+    (u128::from(a_ip) & mask) == (u128::from(b_ip) & mask)
+}
+
+fn ipv6_cidr_overlaps_non_public(ip: Ipv6Addr, prefix: u8) -> bool {
+    if is_non_public_ipv6(ip) {
+        return true;
+    }
+    const NON_PUBLIC_V6: &[(Ipv6Addr, u8)] = &[
+        (Ipv6Addr::UNSPECIFIED, 128),
+        (Ipv6Addr::LOCALHOST, 128),
+        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+        (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+    ];
+    NON_PUBLIC_V6
+        .iter()
+        .any(|&(net, pfx)| ipv6_cidrs_overlap(ip, prefix, net, pfx))
+}
+
 fn rule_uses_public_direct(rule: &NetworkRule) -> bool {
     if !rule.enabled || !matches!(rule.action, RuleAction::Direct) {
         return false;
@@ -658,19 +769,66 @@ fn rule_uses_public_direct(rule: &NetworkRule) -> bool {
         return false;
     }
     match rule.match_type {
-        RuleMatchType::Domain | RuleMatchType::DomainKeyword => true,
-        RuleMatchType::DomainSuffix => !normalize_domain_suffix(raw_val).is_empty(),
+        RuleMatchType::Domain => !is_local_or_intranet_domain(raw_val),
+        RuleMatchType::DomainKeyword => !is_local_or_intranet_keyword(raw_val),
+        RuleMatchType::DomainSuffix => {
+            let norm = normalize_domain_suffix(raw_val);
+            !norm.is_empty() && !is_local_or_intranet_domain(&norm)
+        }
         RuleMatchType::IpCidr => validate_and_normalize_ipv4_cidr(raw_val)
-            .and_then(|cidr| cidr.split('/').next()?.parse::<Ipv4Addr>().ok())
-            .is_some_and(|ip| !is_non_public_ipv4(ip)),
+            .and_then(|cidr| {
+                let (ip_s, pfx_s) = cidr.split_once('/')?;
+                Some((ip_s.parse::<Ipv4Addr>().ok()?, pfx_s.parse::<u8>().ok()?))
+            })
+            .is_some_and(|(ip, prefix)| !ipv4_cidr_overlaps_non_public(ip, prefix)),
         RuleMatchType::IpCidr6 => validate_and_normalize_ipv6_cidr(raw_val)
-            .and_then(|cidr| cidr.split('/').next()?.parse::<Ipv6Addr>().ok())
-            .is_some_and(|ip| !is_non_public_ipv6(ip)),
+            .and_then(|cidr| {
+                let (ip_s, pfx_s) = cidr.split_once('/')?;
+                Some((ip_s.parse::<Ipv6Addr>().ok()?, pfx_s.parse::<u8>().ok()?))
+            })
+            .is_some_and(|(ip, prefix)| !ipv6_cidr_overlaps_non_public(ip, prefix)),
+    }
+}
+
+fn apply_runtime_proxy_defaults(profile: &Profile, map: &mut YamlMapping) {
+    // WireGuard / AmneziaWG proxies imported via raw YAML may omit `remote-dns-resolve`,
+    // which causes mihomo to resolve domain destinations through local DNS instead of inside
+    // the WireGuard tunnel. Default to `remote-dns-resolve: true` (preserving explicit false).
+    if profile.protocol.eq_ignore_ascii_case("wireguard") {
+        let remote_dns_key = YamlValue::String("remote-dns-resolve".to_string());
+        if !map.contains_key(&remote_dns_key) {
+            map.insert(remote_dns_key.clone(), YamlValue::Bool(true));
+        }
+        if map.get(&remote_dns_key) == Some(&YamlValue::Bool(true)) {
+            let dns_key = YamlValue::String("dns".to_string());
+            let dns_missing_or_empty = match map.get(&dns_key) {
+                None | Some(YamlValue::Null) => true,
+                Some(YamlValue::Sequence(seq)) => seq.is_empty(),
+                _ => false,
+            };
+            if dns_missing_or_empty {
+                map.insert(
+                    dns_key,
+                    YamlValue::Sequence(vec![
+                        YamlValue::String("1.1.1.1".to_string()),
+                        YamlValue::String("1.0.0.1".to_string()),
+                    ]),
+                );
+            }
+        }
     }
 }
 
 fn should_emit_direct_phys(input: &MihomoConfigInput<'_>) -> bool {
     effective_physical_interface(input).is_some()
+}
+
+fn has_dialer_proxy(profile: &Profile) -> bool {
+    profile
+        .extra_fields
+        .get("dialer-proxy")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 fn build_proxies(
@@ -689,12 +847,16 @@ fn build_proxies(
     let mut name_map = HashMap::with_capacity(1 + input.external_profiles.len());
 
     let active_name = allocate_unique_proxy_name(input.profile, &mut used_names);
-    let active_iface = if is_loopback_server(&input.profile.server) {
+    // Proxies specifying `dialer-proxy` dial through their underlay proxy rather than directly
+    // from a host NIC; omit `interface-name` on chained proxies so mihomo respects `dialer-proxy`.
+    let active_iface = if is_loopback_server(&input.profile.server) || has_dialer_proxy(input.profile)
+    {
         None
     } else {
         iface_override
     };
-    let active_map = profile_to_yaml_mapping(input.profile, Some(&active_name), active_iface);
+    let mut active_map = profile_to_yaml_mapping(input.profile, Some(&active_name), active_iface);
+    apply_runtime_proxy_defaults(input.profile, &mut active_map);
     proxies.push(YamlValue::Mapping(active_map));
     name_map.insert(input.profile.id.clone(), active_name.clone());
 
@@ -706,12 +868,13 @@ fn build_proxies(
             continue;
         }
         let ext_name = allocate_unique_proxy_name(ext, &mut used_names);
-        let ext_iface = if is_loopback_server(&ext.server) {
+        let ext_iface = if is_loopback_server(&ext.server) || has_dialer_proxy(ext) {
             None
         } else {
             iface_override
         };
-        let ext_map = profile_to_yaml_mapping(ext, Some(&ext_name), ext_iface);
+        let mut ext_map = profile_to_yaml_mapping(ext, Some(&ext_name), ext_iface);
+        apply_runtime_proxy_defaults(ext, &mut ext_map);
         proxies.push(YamlValue::Mapping(ext_map));
         name_map.insert(ext.id.clone(), ext_name);
     }
@@ -842,9 +1005,30 @@ fn build_rules(
         rules.push(YamlValue::String(format!("DOMAIN-SUFFIX,{domain},DIRECT")));
     }
 
+    let has_app_strict_listener = input.app_strict_port.is_some()
+        && input.app_rules.iter().any(|r| r.enabled && r.kill_switch);
+
     // 2. Fast-reject IPv6 when disabled so Happy Eyeballs falls back to IPv4 immediately.
+    // - Under `ForceReject`, reject ALL IPv6 globally above user rules.
+    // - Under `RejectWhenUnsupported`, reject IPv6 unconditionally for strict Kill-Switch
+    //   listeners above user rules (preventing KS bypass via user `IpCidr6` rules), while
+    //   placing the global `IP-CIDR6,::/0,REJECT,no-resolve` right after user rules so explicit
+    //   user `IpCidr6` rules remain reachable for non-KS traffic.
     if !effective_ipv6 {
-        rules.push(YamlValue::String("IP-CIDR6,::/0,REJECT,no-resolve".to_string()));
+        if input.settings.ipv6_policy == Ipv6Policy::ForceReject {
+            rules.push(YamlValue::String(
+                "IP-CIDR6,::/0,REJECT,no-resolve".to_string(),
+            ));
+        } else {
+            rules.push(YamlValue::String(
+                "AND,((IN-NAME,vpn-strict),(IP-CIDR6,::/0)),REJECT".to_string(),
+            ));
+            if has_app_strict_listener {
+                rules.push(YamlValue::String(
+                    "AND,((IN-NAME,vpn-app-strict),(IP-CIDR6,::/0)),REJECT".to_string(),
+                ));
+            }
+        }
     }
 
     // 2b. Fast-reject HTTP/3 QUIC (UDP/443) so browsers use crisp TCP HTTP/2 instead of
@@ -869,9 +1053,7 @@ fn build_rules(
 
     // 3. Strict Kill-Switch listeners always go through PROXY (above user rules & RU -> Direct).
     rules.push(YamlValue::String("IN-NAME,vpn-strict,PROXY".to_string()));
-    if input.app_strict_port.is_some()
-        && input.app_rules.iter().any(|r| r.enabled && r.kill_switch)
-    {
+    if has_app_strict_listener {
         rules.push(YamlValue::String("IN-NAME,vpn-app-strict,PROXY".to_string()));
     }
 
@@ -883,6 +1065,14 @@ fn build_rules(
         if let Some(rendered) = format_network_rule(rule, use_direct_phys) {
             rules.push(YamlValue::String(rendered));
         }
+    }
+
+    // 4b. Under `RejectWhenUnsupported` when active profile has no IPv6, fast-reject all
+    // remaining unmatched IPv6 traffic before private/RU/MATCH rules.
+    if !effective_ipv6 && input.settings.ipv6_policy != Ipv6Policy::ForceReject {
+        rules.push(YamlValue::String(
+            "IP-CIDR6,::/0,REJECT,no-resolve".to_string(),
+        ));
     }
 
     // 5. Private LAN ranges always bypass VPN via OS routing table (`DIRECT`, never `DIRECT-PHYS`)
@@ -1298,7 +1488,7 @@ mod tests {
             vec![
                 "DOMAIN-SUFFIX,corp.internal,DIRECT",
                 "DOMAIN-SUFFIX,intranet.local,DIRECT",
-                "IP-CIDR6,::/0,REJECT,no-resolve",
+                "AND,((IN-NAME,vpn-strict),(IP-CIDR6,::/0)),REJECT",
                 "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
                 "IN-NAME,vpn-strict,PROXY",
                 "DOMAIN,api.example.com,PROXY",
@@ -1306,6 +1496,7 @@ mod tests {
                 "IP-CIDR,10.20.30.40/32,DIRECT,no-resolve",
                 "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve",
                 "DOMAIN-KEYWORD,mykeyword,PROXY",
+                "IP-CIDR6,::/0,REJECT,no-resolve",
                 "GEOIP,private,DIRECT,no-resolve",
                 "DOMAIN-SUFFIX,ru,DIRECT",
                 "DOMAIN-SUFFIX,xn--p1ai,DIRECT",
@@ -1315,6 +1506,33 @@ mod tests {
                 "MATCH,PROXY",
             ]
         );
+
+        // ForceReject places `IP-CIDR6,::/0,REJECT,no-resolve` strictly above user rules.
+        let force_settings = AppSettings {
+            ipv6_policy: Ipv6Policy::ForceReject,
+            ..settings.clone()
+        };
+        let force_yaml = generate_mihomo_yaml(&MihomoConfigInput {
+            settings: &force_settings,
+            ..input
+        })
+        .unwrap();
+        let force_parsed: YamlValue = serde_yaml::from_str(&force_yaml).unwrap();
+        let force_rules: Vec<&str> = force_parsed["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let reject_idx = force_rules
+            .iter()
+            .position(|r| *r == "IP-CIDR6,::/0,REJECT,no-resolve")
+            .unwrap();
+        let user_v6_idx = force_rules
+            .iter()
+            .position(|r| *r == "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve")
+            .unwrap();
+        assert!(reject_idx < user_v6_idx);
     }
 
     #[test]
@@ -1982,7 +2200,7 @@ PersistentKeepalive = 25
             );
             assert_eq!(
                 parsed["dns"]["default-nameserver"][0].as_str(),
-                Some("tls://1.1.1.1")
+                Some("tls://1.1.1.1#DIRECT-PHYS")
             );
             assert_eq!(
                 parsed["dns"]["nameserver-policy"]["+.corp.internal"][0].as_str(),
@@ -2056,5 +2274,158 @@ PersistentKeepalive = 25
                 }
             }
         }
+    }
+
+    #[test]
+    fn keeps_sso_domains_off_corp_dns_and_local_rules_off_direct_phys_and_defaults_wg_remote_dns() {
+        let mut wg_extra = Map::new();
+        wg_extra.insert("private-key".to_string(), json!("priv"));
+        wg_extra.insert("public-key".to_string(), json!("pub"));
+        wg_extra.insert("ip".to_string(), json!("10.66.0.2"));
+        let wg_yaml_profile = Profile {
+            id: "wg-yaml".to_string(),
+            name: "WG-YAML".to_string(),
+            protocol: "wireguard".to_string(),
+            server: "198.51.100.12".to_string(),
+            port: 51820,
+            supports_ipv6: false,
+            source_format: Some("yaml".to_string()),
+            subscription_url: None,
+            latency_ms: None,
+            extra_fields: wg_extra.clone(),
+            updated_at: String::new(),
+        };
+
+        let mut wg_explicit_false_extra = wg_extra;
+        wg_explicit_false_extra.insert("remote-dns-resolve".to_string(), json!(false));
+        let wg_explicit_false = Profile {
+            id: "wg-false".to_string(),
+            name: "WG-False".to_string(),
+            extra_fields: wg_explicit_false_extra,
+            ..wg_yaml_profile.clone()
+        };
+
+        let settings = AppSettings {
+            ru_direct: true,
+            bind_physical_interface: true,
+            ..AppSettings::default()
+        };
+        let hooks = ModuleHooksSnapshot {
+            top_priority_direct_domains: vec![
+                "private.example".to_string(),
+                "auth.example.com".to_string(),
+            ],
+            top_priority_dns_domains: Some(vec!["private.example".to_string()]),
+            top_priority_direct_dns_servers: vec!["10.10.0.53".to_string()],
+            outbound_interface_override: Some("Wi-Fi".to_string()),
+            ..ModuleHooksSnapshot::default()
+        };
+        let network_rules = vec![
+            NetworkRule {
+                id: "local-dom".to_string(),
+                match_type: RuleMatchType::DomainSuffix,
+                value: "printer.local".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+            NetworkRule {
+                id: "single-label".to_string(),
+                match_type: RuleMatchType::Domain,
+                value: "intranet".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+            NetworkRule {
+                id: "supernet-v4".to_string(),
+                match_type: RuleMatchType::IpCidr,
+                value: "172.0.0.0/8".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+            NetworkRule {
+                id: "public-dom".to_string(),
+                match_type: RuleMatchType::DomainSuffix,
+                value: "example.org".to_string(),
+                action: RuleAction::Direct,
+                enabled: true,
+                comment: None,
+            },
+        ];
+
+        let externals = vec![wg_explicit_false];
+        let generated = generate_mihomo_config(&MihomoConfigInput {
+            profile: &wg_yaml_profile,
+            settings: &settings,
+            app_rules: &[],
+            network_rules: &network_rules,
+            module_hooks: &hooks,
+            api_port: 19090,
+            app_standard_port: None,
+            app_strict_port: None,
+            api_secret: "secret",
+            session_auth_password: "pw",
+            external_profiles: &externals,
+        })
+        .unwrap();
+
+        let parsed: YamlValue = serde_yaml::from_str(&generated.yaml).unwrap();
+
+        // 7d: Public auth domain stays in DIRECT rules, but NOT in private module DNS nameserver-policy.
+        let policy = parsed["dns"]["nameserver-policy"].as_mapping().unwrap();
+        assert!(policy.contains_key(&YamlValue::String("+.private.example".to_string())));
+        for (k, _) in policy {
+            assert!(
+                !k.as_str().unwrap_or("").contains("auth.example.com"),
+                "Public auth domain must not be sent to private module DNS: {k:?}"
+            );
+        }
+
+        let rules: Vec<&str> = parsed["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(rules.contains(&"DOMAIN-SUFFIX,auth.example.com,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,printer.local,DIRECT"));
+        assert!(rules.contains(&"DOMAIN,intranet,DIRECT"));
+        assert!(rules.contains(&"IP-CIDR,172.0.0.0/8,DIRECT,no-resolve"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,example.org,DIRECT-PHYS"));
+
+        // 7f: YAML WireGuard defaults `remote-dns-resolve: true` + `dns`, while explicit `false` is kept.
+        let proxies = parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(proxies[0]["remote-dns-resolve"].as_bool(), Some(true));
+        assert_eq!(proxies[0]["dns"][0].as_str(), Some("1.1.1.1"));
+        assert_eq!(proxies[1]["remote-dns-resolve"].as_bool(), Some(false));
+        assert!(proxies[1].get("dns").is_none());
+
+        // 9c: Proxies with explicit `dialer-proxy` must NOT have `interface-name` injected.
+        let mut chained = sample_reality_profile("Chained-Exit", "00a1b2");
+        chained
+            .extra_fields
+            .insert("dialer-proxy".to_string(), json!("WG-YAML"));
+        let chained_externals = vec![wg_yaml_profile];
+        let chained_gen = generate_mihomo_config(&MihomoConfigInput {
+            profile: &chained,
+            settings: &settings,
+            app_rules: &[],
+            network_rules: &[],
+            module_hooks: &hooks,
+            api_port: 19090,
+            app_standard_port: None,
+            app_strict_port: None,
+            api_secret: "secret",
+            session_auth_password: "pw",
+            external_profiles: &chained_externals,
+        })
+        .unwrap();
+        let chained_parsed: YamlValue = serde_yaml::from_str(&chained_gen.yaml).unwrap();
+        let chained_proxies = chained_parsed["proxies"].as_sequence().unwrap();
+        assert_eq!(chained_proxies[0]["dialer-proxy"].as_str(), Some("WG-YAML"));
+        assert!(chained_proxies[0].get("interface-name").is_none());
+        assert_eq!(chained_proxies[1]["interface-name"].as_str(), Some("Wi-Fi"));
     }
 }

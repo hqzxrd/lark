@@ -35,8 +35,10 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+    ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -260,6 +262,7 @@ struct ServiceRuntime {
     last_proxifyre_exe: Option<String>,
     last_persistent_ks_targets: Vec<KillSwitchTarget>,
     last_session_ks_targets: Vec<KillSwitchTarget>,
+    last_blocked_loopback_ports: Vec<u16>,
     owner_pid: Option<u32>,
     watch_gen: u64,
     pf_watch_gen: u64,
@@ -279,6 +282,7 @@ impl ServiceRuntime {
             last_proxifyre_exe: None,
             last_persistent_ks_targets: persisted.persistent_ks_targets,
             last_session_ks_targets: Vec::new(),
+            last_blocked_loopback_ports: Vec::new(),
             owner_pid: None,
             watch_gen: 0,
             pf_watch_gen: 0,
@@ -334,6 +338,7 @@ impl ServiceRuntime {
                 transient_targets: Vec::new(),
                 proxifyre_exe_path: self.last_proxifyre_exe.clone(),
                 block_inbound_interfaces: Vec::new(),
+                blocked_loopback_ports: self.last_blocked_loopback_ports.clone(),
             };
             match self.wfp.set_kill_switch_state(&ks_req) {
                 Ok(_) => {
@@ -401,6 +406,7 @@ impl ServiceRuntime {
                 transient_targets: Vec::new(),
                 proxifyre_exe_path: self.last_proxifyre_exe.clone(),
                 block_inbound_interfaces: Vec::new(),
+                blocked_loopback_ports: self.last_blocked_loopback_ports.clone(),
             };
             match self.wfp.set_kill_switch_state(&ks_req) {
                 Ok(_) => {
@@ -465,6 +471,7 @@ impl ServiceRuntime {
             ServiceRequest::HealthCheck { proxifyre_exe_path } => {
                 let pf = proxifyre_mgr::query_status(proxifyre_exe_path.as_deref());
                 let active_nrpt_count = nrpt::count_managed_rules();
+                let firewall_profile_disabled = wfp::is_any_active_firewall_profile_disabled();
                 ServiceResponse::Health(ServiceHealthPayload {
                     service_version: SERVICE_VERSION.to_string(),
                     proxifyre_installed: pf.installed,
@@ -474,6 +481,7 @@ impl ServiceRuntime {
                     ndisrd_running: pf.ndisrd_running,
                     wfp_dynamic_active: self.wfp.is_dynamic_active(),
                     active_nrpt_count,
+                    firewall_profile_disabled,
                 })
             }
 
@@ -584,6 +592,11 @@ impl ServiceRuntime {
                     .cloned()
                     .collect();
 
+                let prev_released = self.persistent_ks_released;
+                let prev_persistent = self.last_persistent_ks_targets.clone();
+                let prev_session = self.last_session_ks_targets.clone();
+                let prev_blocked_ports = self.last_blocked_loopback_ports.clone();
+
                 if !ks_req.block_active {
                     // Persist `persistent_ks_released = true` to HKLM BEFORE removing persistent
                     // firewall rules so an unexpected power loss / BSOD re-engages them on boot.
@@ -595,6 +608,7 @@ impl ServiceRuntime {
                     self.last_persistent_ks_targets = next_persistent.clone();
                     self.persistent_ks_released = released;
                     self.last_session_ks_targets = ks_req.targets.clone();
+                    self.last_blocked_loopback_ports = ks_req.blocked_loopback_ports.clone();
                 }
 
                 match self.wfp.set_kill_switch_state(ks_req) {
@@ -603,6 +617,7 @@ impl ServiceRuntime {
                             self.last_persistent_ks_targets = next_persistent.clone();
                             self.persistent_ks_released = false;
                             self.last_session_ks_targets = ks_req.targets.clone();
+                            self.last_blocked_loopback_ports = ks_req.blocked_loopback_ports.clone();
                             write_persisted_ks_state(&PersistedKsRecoveryState {
                                 persistent_ks_released: false,
                                 persistent_ks_targets: self.last_persistent_ks_targets.clone(),
@@ -610,10 +625,24 @@ impl ServiceRuntime {
                         }
                         ServiceResponse::Ok { message: msg }
                     }
-                    Err(e) => ServiceResponse::Error {
-                        code: "KILL_SWITCH_FAILED".to_string(),
-                        message: e,
-                    },
+                    Err(e) => {
+                        if !ks_req.block_active {
+                            // Fail-closed release error: persistent firewall rules were NOT removed,
+                            // so roll back the speculative HKLM / in-memory released state.
+                            self.persistent_ks_released = prev_released;
+                            self.last_persistent_ks_targets = prev_persistent.clone();
+                            self.last_session_ks_targets = prev_session;
+                            self.last_blocked_loopback_ports = prev_blocked_ports;
+                            write_persisted_ks_state(&PersistedKsRecoveryState {
+                                persistent_ks_released: prev_released,
+                                persistent_ks_targets: prev_persistent,
+                            });
+                        }
+                        ServiceResponse::Error {
+                            code: "KILL_SWITCH_FAILED".to_string(),
+                            message: e,
+                        }
+                    }
                 }
             }
 
@@ -1064,9 +1093,252 @@ fn run_service_loop(
         stop_event,
         allowed_exe.as_deref(),
         |client_pid, req| {
-            let (resp, should_watch, watch_gen) = match runtime.lock() {
+            // Execute slow external/stateless I/O (`HealthCheck`, `SetNrptPolicy`, `SetUdpOffload`,
+            // `ProxiFyreService` stop/start) OUTSIDE `runtime.lock()` so `ProxiFyreCrashWatcher`
+            // and `ClientCrashWatcher` can acquire `runtime.lock()` immediately to engage fail-closed WFP.
+            let resp = match req {
+                ServiceRequest::HealthCheck { proxifyre_exe_path } => {
+                    let pf = proxifyre_mgr::query_status(proxifyre_exe_path.as_deref());
+                    let active_nrpt_count = nrpt::count_managed_rules();
+                    let firewall_profile_disabled = wfp::is_any_active_firewall_profile_disabled();
+                    let wfp_dynamic_active = runtime
+                        .lock()
+                        .map(|rt| rt.wfp.is_dynamic_active())
+                        .unwrap_or(false);
+                    ServiceResponse::Health(ServiceHealthPayload {
+                        service_version: SERVICE_VERSION.to_string(),
+                        proxifyre_installed: pf.installed,
+                        proxifyre_running: pf.running,
+                        proxifyre_version: pf.version,
+                        proxifyre_start_type: pf.start_type,
+                        ndisrd_running: pf.ndisrd_running,
+                        wfp_dynamic_active,
+                        active_nrpt_count,
+                        firewall_profile_disabled,
+                    })
+                }
+
+                ServiceRequest::SetNrptPolicy(nrpt_req) => match nrpt::apply_policy(nrpt_req) {
+                    Ok(msg) => {
+                        let active_now = nrpt::count_managed_rules() > 0;
+                        if let Ok(mut rt) = runtime.lock() {
+                            rt.nrpt_active = active_now;
+                        }
+                        ServiceResponse::Ok { message: msg }
+                    }
+                    Err(e) => ServiceResponse::Error {
+                        code: "NRPT_POLICY_FAILED".to_string(),
+                        message: e,
+                    },
+                },
+
+                ServiceRequest::SetUdpOffload { enabled } => {
+                    if !*enabled {
+                        snapshot_original_udp_offload_if_absent();
+                    }
+                    match apply_udp_offload_setting(*enabled) {
+                        Ok(msg) => {
+                            if let Ok(mut rt) = runtime.lock() {
+                                rt.udp_offload_disabled = !*enabled;
+                            }
+                            ServiceResponse::Ok { message: msg }
+                        }
+                        Err(e) => ServiceResponse::Error {
+                            code: "UDP_OFFLOAD_FAILED".to_string(),
+                            message: e,
+                        },
+                    }
+                }
+
+                ServiceRequest::ApplyInterceptorConfig(apply_req) => {
+                    let pre = match runtime.lock() {
+                        Ok(mut rt) => {
+                            rt.cancel_proxifyre_watch();
+                            let will_be_active = apply_req.start_service
+                                && apply_req.proxies.iter().any(|p| !p.app_names.is_empty());
+                            if will_be_active && !apply_req.proxifyre_exe_path.trim().is_empty() {
+                                if let Err(e) = rt.wfp.ensure_proxifyre_inbound_allow(
+                                    &apply_req.proxifyre_exe_path,
+                                    &apply_req.virtual_interface_aliases,
+                                ) {
+                                    Err(ServiceResponse::Error {
+                                        code: "FIREWALL_PROXIFYRE_ALLOW_FAILED".to_string(),
+                                        message: e,
+                                    })
+                                } else {
+                                    rt.last_proxifyre_exe =
+                                        Some(apply_req.proxifyre_exe_path.clone());
+                                    if !apply_req.block_inbound_interfaces.is_empty() {
+                                        if let Err(e) = rt.wfp.set_interface_inbound_block(
+                                            &apply_req.block_inbound_interfaces,
+                                            true,
+                                        ) {
+                                            warn!(
+                                                "Best-effort interface inbound block warning during interceptor apply: {e}"
+                                            );
+                                        }
+                                    }
+                                    Ok((
+                                        apply_req.start_service && !rt.udp_offload_disabled,
+                                        rt.watch_gen,
+                                    ))
+                                }
+                            } else {
+                                if !will_be_active {
+                                    rt.wfp.remove_proxifyre_inbound_rules();
+                                }
+                                if !apply_req.block_inbound_interfaces.is_empty() {
+                                    if let Err(e) = rt.wfp.set_interface_inbound_block(
+                                        &apply_req.block_inbound_interfaces,
+                                        true,
+                                    ) {
+                                        warn!(
+                                            "Best-effort interface inbound block warning during interceptor apply: {e}"
+                                        );
+                                    }
+                                }
+                                Ok((
+                                    apply_req.start_service && !rt.udp_offload_disabled,
+                                    rt.watch_gen,
+                                ))
+                            }
+                        }
+                        Err(_) => Err(ServiceResponse::Error {
+                            code: "INTERNAL_LOCK_POISONED".to_string(),
+                            message: "Service runtime state mutex poisoned".to_string(),
+                        }),
+                    };
+
+                    match pre {
+                        Err(err_resp) => err_resp,
+                        Ok((need_udp_disable, pre_watch_gen)) => {
+                            let mut disabled_udp_now = false;
+                            if need_udp_disable {
+                                snapshot_original_udp_offload_if_absent();
+                                match apply_udp_offload_setting(false) {
+                                    Ok(msg) => {
+                                        info!("{msg}");
+                                        disabled_udp_now = true;
+                                    }
+                                    Err(e) => warn!("Auto-disable UDP offload warning: {e}"),
+                                }
+                            }
+
+                            let apply_res = proxifyre_mgr::apply_config(apply_req);
+                            match runtime.lock() {
+                                Ok(mut rt) => {
+                                    if disabled_udp_now {
+                                        rt.udp_offload_disabled = true;
+                                    }
+                                    // Guard against client dying while `apply_config` ran outside lock.
+                                    if rt.watch_gen != pre_watch_gen {
+                                        warn!(
+                                            "Client crashed while ApplyInterceptorConfig was in flight; stopping ProxiFyreService fail-closed"
+                                        );
+                                        let cfg_path = apply_req.proxifyre_config_path.trim();
+                                        let cfg_opt =
+                                            (!cfg_path.is_empty()).then_some(cfg_path);
+                                        let _ = proxifyre_mgr::stop_service(cfg_opt);
+                                        rt.interceptor_active = false;
+                                        rt.wfp.remove_proxifyre_inbound_rules();
+                                        ServiceResponse::Error {
+                                            code: "CLIENT_EXITED".to_string(),
+                                            message:
+                                                "Client exited during interceptor reload"
+                                                    .to_string(),
+                                        }
+                                    } else {
+                                        match apply_res {
+                                            Ok(msg) => {
+                                                let active = apply_req.start_service
+                                                    && apply_req
+                                                        .proxies
+                                                        .iter()
+                                                        .any(|p| !p.app_names.is_empty());
+                                                rt.interceptor_active = active;
+                                                let cfg_path =
+                                                    apply_req.proxifyre_config_path.trim();
+                                                if !cfg_path.is_empty() {
+                                                    rt.last_proxifyre_cfg =
+                                                        Some(cfg_path.to_string());
+                                                    let _ = write_helper_reg_string(
+                                                        REG_VAL_LAST_PROXIFYRE_CFG,
+                                                        cfg_path,
+                                                    );
+                                                }
+                                                if let Some(dirty_path) =
+                                                    read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH)
+                                                {
+                                                    let cfg_path_owned =
+                                                        apply_req.proxifyre_config_path.clone();
+                                                    let _ =
+                                                        update_dirty_state(&dirty_path, |st| {
+                                                            st.interceptor_active = active;
+                                                            st.proxifyre_config_path =
+                                                                Some(cfg_path_owned);
+                                                        });
+                                                }
+                                                ServiceResponse::Ok { message: msg }
+                                            }
+                                            Err(e) => {
+                                                rt.interceptor_active = false;
+                                                rt.wfp.remove_proxifyre_inbound_rules();
+                                                ServiceResponse::Error {
+                                                    code: "INTERCEPTOR_APPLY_FAILED".to_string(),
+                                                    message: e,
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => ServiceResponse::Error {
+                                    code: "INTERNAL_LOCK_POISONED".to_string(),
+                                    message: "Service runtime state mutex poisoned".to_string(),
+                                },
+                            }
+                        }
+                    }
+                }
+
+                ServiceRequest::StopInterceptor {
+                    proxifyre_config_path,
+                } => {
+                    if let Ok(mut rt) = runtime.lock() {
+                        rt.cancel_proxifyre_watch();
+                        rt.wfp.remove_proxifyre_inbound_rules();
+                    }
+                    match proxifyre_mgr::stop_service(proxifyre_config_path.as_deref()) {
+                        Ok(msg) => {
+                            if let Ok(mut rt) = runtime.lock() {
+                                rt.interceptor_active = false;
+                            }
+                            if let Some(dirty_path) =
+                                read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH)
+                            {
+                                let _ = update_dirty_state(&dirty_path, |st| {
+                                    st.interceptor_active = false;
+                                });
+                            }
+                            ServiceResponse::Ok { message: msg }
+                        }
+                        Err(e) => ServiceResponse::Error {
+                            code: "INTERCEPTOR_STOP_FAILED".to_string(),
+                            message: e,
+                        },
+                    }
+                }
+
+                other => match runtime.lock() {
+                    Ok(mut rt) => rt.dispatch(other),
+                    Err(_) => ServiceResponse::Error {
+                        code: "INTERNAL_LOCK_POISONED".to_string(),
+                        message: "Service runtime state mutex poisoned".to_string(),
+                    },
+                },
+            };
+
+            let (should_watch, watch_gen) = match runtime.lock() {
                 Ok(mut rt) => {
-                    let resp = rt.dispatch(req);
                     let active = rt.has_active_session();
                     if active {
                         if rt.owner_pid != Some(client_pid) {
@@ -1079,16 +1351,9 @@ fn run_service_loop(
                     }
                     let gen = rt.watch_gen;
                     rt.ensure_proxifyre_watching(Arc::clone(&runtime));
-                    (resp, active, gen)
+                    (active, gen)
                 }
-                Err(_) => (
-                    ServiceResponse::Error {
-                        code: "INTERNAL_LOCK_POISONED".to_string(),
-                        message: "Service runtime state mutex poisoned".to_string(),
-                    },
-                    false,
-                    0,
-                ),
+                Err(_) => (false, 0),
             };
             if should_watch {
                 crash_watcher.ensure_watching(client_pid, watch_gen, Arc::clone(&runtime));
@@ -1106,9 +1371,11 @@ fn run_service_loop(
     on_stopping();
 
     // Graceful teardown (including `ServiceControl::Shutdown`):
-    // Re-engage any released persistent Kill-Switch firewall rules BEFORE stopping ProxiFyre
-    // and releasing dynamic WFP filters, and clean up temporary `Lark-Managed-InboundBlock-*` rules.
-    if let Ok(mut rt) = runtime.lock() {
+    // 1. Cancel ProxiFyre crash watch & re-engage any released persistent Kill-Switch rules FIRST.
+    // 2. Stop ProxiFyreService & clear NRPT WHILE dynamic WFP filters are STILL active so
+    //    Kill-Switch apps have zero fail-open window during teardown.
+    // 3. Release dynamic WFP filters and temporary ProxiFyre/interface inbound firewall rules LAST.
+    let last_cfg = if let Ok(mut rt) = runtime.lock() {
         rt.cancel_proxifyre_watch();
         if rt.persistent_ks_released && !rt.last_persistent_ks_targets.is_empty() {
             match WfpManager::reengage_persistent_ks_rules_static(&rt.last_persistent_ks_targets) {
@@ -1122,9 +1389,9 @@ fn run_service_loop(
                 Err(e) => warn!("Service teardown persistent Kill-Switch re-engage warning: {e}"),
             }
         }
-        rt.wfp.clear_dynamic_filters();
-        rt.wfp.remove_proxifyre_inbound_rules();
-        rt.wfp.clear_all_interface_inbound_blocks();
+        rt.last_proxifyre_cfg
+            .clone()
+            .or_else(|| read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG))
     } else {
         let persisted = read_persisted_ks_state();
         if persisted.persistent_ks_released && !persisted.persistent_ks_targets.is_empty() {
@@ -1137,15 +1404,24 @@ fn run_service_loop(
                 });
             }
         }
-        WfpManager::cleanup_proxifyre_inbound_rules_static();
-        WfpManager::cleanup_inbound_block_rules_static();
-    }
+        read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG)
+    };
 
-    let last_cfg = read_helper_reg_string(REG_VAL_LAST_PROXIFYRE_CFG);
     let _ = proxifyre_mgr::stop_service(last_cfg.as_deref());
     if nrpt::count_managed_rules() > 0 {
         let _ = nrpt::clear_managed_rules();
         nrpt::flush_dns_cache();
+    }
+
+    if let Ok(mut rt) = runtime.lock() {
+        rt.interceptor_active = false;
+        rt.nrpt_active = false;
+        rt.wfp.clear_dynamic_filters();
+        rt.wfp.remove_proxifyre_inbound_rules();
+        rt.wfp.clear_all_interface_inbound_blocks();
+    } else {
+        WfpManager::cleanup_proxifyre_inbound_rules_static();
+        WfpManager::cleanup_inbound_block_rules_static();
     }
 
     res
@@ -1768,7 +2044,9 @@ fn cmd_install(
         error_control: ServiceErrorControl::Normal,
         executable_path: final_service_exe,
         launch_arguments: Vec::new(),
-        dependencies: Vec::new(),
+        // Depend strictly on Base Filtering Engine (`BFE`) so WFP is ready on boot,
+        // without depending on `MpsSvc` (so users with Windows Firewall disabled can still run).
+        dependencies: vec![ServiceDependency::Service(OsString::from("BFE"))],
         account_name: None, // LocalSystem
         account_password: None,
     };
@@ -1819,6 +2097,31 @@ fn cmd_install(
             created
         }
     };
+
+    // Configure automatic SCM crash recovery (restart on unexpected termination: 1s / 5s / 15s)
+    // so dynamic WFP Kill-Switch + crash recovery stay resilient even if the helper process crashes.
+    let failure_actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(1),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(15),
+            },
+        ]),
+    };
+    if let Err(e) = service.update_failure_actions(failure_actions) {
+        warn!("Could not configure SCM crash-recovery failure actions for {SERVICE_NAME}: {e}");
+    }
 
     service
         .start::<&str>(&[])
@@ -2156,6 +2459,7 @@ fn cmd_test_pipe(
                     ndisrd_running: st.ndisrd_running,
                     wfp_dynamic_active: st.wfp_dynamic_active,
                     active_nrpt_count: st.active_nrpt_count,
+                    firewall_profile_disabled: false,
                 })
             }
             ServiceRequest::ApplyInterceptorConfig(apply_req) => {

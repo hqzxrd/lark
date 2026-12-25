@@ -12,6 +12,11 @@ pub mod local;
 pub struct ModuleHooksSnapshot {
     /// Domains forced to `DIRECT` at the very top of `mihomo` rules (above `vpn-strict` and `RU -> Direct`).
     pub top_priority_direct_domains: Vec<String>,
+    /// Optional subset of `top_priority_direct_domains` that should resolve via
+    /// `top_priority_direct_dns_servers` in `mihomo` `dns.nameserver-policy`.
+    /// When `None`, falls back to `top_priority_direct_domains`; when `Some(list)`, only those
+    /// domains use module DNS (so public domains aren't sent to private module DNS).
+    pub top_priority_dns_domains: Option<Vec<String>>,
     /// Optional DNS server IPs (e.g. dynamically read from an active third-party VPN adapter)
     /// used by `mihomo` `dns.nameserver-policy` to resolve `top_priority_direct_domains`
     /// without breaking split-horizon private domains or looping into `127.0.0.1:53`.
@@ -41,6 +46,16 @@ pub trait FeatureModule: Send + Sync {
     /// to prevent unsafe routing collisions.
     fn validate_before_connect(&self, _profile: &Profile) -> AppResult<()> {
         Ok(())
+    }
+
+    /// Invoked before opening a tunnel to `profile`, supplying the full profile list so modules
+    /// can also inspect chained `dialer-proxy` underlay hops.
+    fn validate_before_connect_with_profiles(
+        &self,
+        profile: &Profile,
+        _all_profiles: &[Profile],
+    ) -> AppResult<()> {
+        self.validate_before_connect(profile)
     }
 
     /// Invoked after a tunnel connects cleanly.
@@ -76,8 +91,19 @@ impl ModuleRegistry {
 
     pub fn collect_hooks(&self) -> ModuleHooksSnapshot {
         let mut combined = ModuleHooksSnapshot::default();
+        let mut any_explicit_dns_domains = false;
+        let mut merged_dns_domains = Vec::new();
         for module in &self.modules {
             let h = module.collect_hooks();
+            match h.top_priority_dns_domains {
+                Some(dns_domains) => {
+                    any_explicit_dns_domains = true;
+                    merged_dns_domains.extend(dns_domains);
+                }
+                None => {
+                    merged_dns_domains.extend(h.top_priority_direct_domains.iter().cloned());
+                }
+            }
             combined
                 .top_priority_direct_domains
                 .extend(h.top_priority_direct_domains);
@@ -104,12 +130,26 @@ impl ModuleRegistry {
                 combined.enforce_loopback_only = true;
             }
         }
+        if any_explicit_dns_domains {
+            combined.top_priority_dns_domains = Some(merged_dns_domains);
+        }
         combined
     }
 
     pub fn validate_before_connect(&self, profile: &Profile) -> AppResult<()> {
         for module in &self.modules {
             module.validate_before_connect(profile)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_before_connect_with_profiles(
+        &self,
+        profile: &Profile,
+        all_profiles: &[Profile],
+    ) -> AppResult<()> {
+        for module in &self.modules {
+            module.validate_before_connect_with_profiles(profile, all_profiles)?;
         }
         Ok(())
     }

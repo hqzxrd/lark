@@ -85,6 +85,11 @@ pub struct KillSwitchStateRequest {
     pub proxifyre_exe_path: Option<String>,
     /// Interfaces to protect from inbound exposure when firewall rules are ensured.
     pub block_inbound_interfaces: Vec<String>,
+    /// Local loopback ports (e.g. `vpn-standard` 10808) blocked specifically for Kill-Switch apps
+    /// at higher WFP weight than the generic loopback PERMIT so KS apps cannot connect directly
+    /// to `vpn-standard` and bypass strict `PROXY`-only routing.
+    #[serde(default)]
+    pub blocked_loopback_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +157,10 @@ pub struct ServiceHealthPayload {
     pub ndisrd_running: bool,
     pub wfp_dynamic_active: bool,
     pub active_nrpt_count: usize,
+    /// True when Windows Defender Firewall is disabled on at least one currently active network
+    /// profile (Domain / Private / Public), meaning persistent COM Firewall rules will not enforce.
+    #[serde(default)]
+    pub firewall_profile_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

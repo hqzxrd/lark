@@ -62,6 +62,8 @@ pub struct ServiceStatus {
     pub ndisrd_running: bool,
     pub wfp_dynamic_active: bool,
     pub active_nrpt_count: usize,
+    #[serde(default)]
+    pub firewall_profile_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

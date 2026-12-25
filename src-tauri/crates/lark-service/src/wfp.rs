@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
@@ -13,19 +13,20 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
     FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_PACKAGE_ID,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
-    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
-    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
+    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB,
+    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID,
+    FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwPolicy2, INetFwRule, INetFwRule3, INetFwRules, NetFwPolicy2, NetFwRule,
     NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_ANY, NET_FW_IP_PROTOCOL_TCP,
-    NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIRECTION, NET_FW_RULE_DIR_IN,
-    NET_FW_RULE_DIR_OUT,
+    NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
+    NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIRECTION, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{PSID, SID};
@@ -63,11 +64,16 @@ extern "system" {
     fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
 }
 
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn ConvertInterfaceAliasToLuid(interface_alias: PCWSTR, interface_luid: *mut u64) -> u32;
+}
+
 use crate::nrpt::{open_hklm, path_has_reparse_point, to_wide_null};
 
 const RPC_C_AUTHN_WINNT: u32 = 10;
-const WINDOWS_APPS_MAX_DEPTH: usize = 6;
-const WINDOWS_APPS_MAX_EXES: usize = 128;
+const WINDOWS_APPS_MAX_DEPTH: usize = 8;
+const WINDOWS_APPS_MAX_EXES: usize = 256;
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
 const FWP_E_SESSION_ABORTED: u32 = 0x8032_001D;
 const RPC_S_SERVER_UNAVAILABLE: u32 = 0x0000_06BA;
@@ -117,11 +123,26 @@ const PROXIFYRE_BLOCKED_LAN_REMOTES: &str = "LocalSubnet,0.0.0.0-0.255.255.255,1
 /// RFC1918, CGNAT, Link-Local, ULA, and Multicast ranges).
 const PROXIFYRE_ALLOWED_INBOUND_REMOTES: &str = "1.0.0.0-9.255.255.255,11.0.0.0-100.63.255.255,100.128.0.0-169.253.255.255,169.255.0.0-172.15.255.255,172.32.0.0-192.167.255.255,192.169.0.0-223.255.255.255,::1/128,2000::/3";
 
-/// Fixed sublayer GUID owned by Lark's dynamic WFP session.
+/// Fixed sublayer GUID owned by Lark's dynamic WFP session for Kill-Switch filters.
 /// Because the WFP engine session is opened with `FWPM_SESSION_FLAG_DYNAMIC`, the Windows
 /// kernel automatically removes this sublayer and every filter inside it when the service
 /// exits, crashes, or the OS reboots.
 const LARK_WFP_SUBLAYER_GUID: GUID = GUID::from_u128(0x8e4c_7a21_5b39_4d12_a91f_3c6e_2b74_9f01);
+
+/// Dedicated second dynamic WFP sublayer GUID for ephemeral inbound-isolation hardening
+/// (`ProxiFyre.exe` LAN/virtual-interface inbound blocks and per-interface inbound blocks).
+/// Kept strictly separate from `LARK_WFP_SUBLAYER_GUID` so kernel BFE enforces inbound isolation
+/// even when Windows Defender Firewall profiles are disabled, without affecting Kill-Switch sublayer state.
+const LARK_WFP_INBOUND_SUBLAYER_GUID: GUID =
+    GUID::from_u128(0x9f5d_8b32_6c4a_4e23_b02e_4d7f_3c85_a012);
+
+/// WFP filter weights (strictly within FWP_UINT8 range `0..=15`):
+/// - `10`: General Kill-Switch BLOCK (non-loopback / ConnectedLeakGuard DNS53 & LAN subnets)
+/// - `12`: Loopback PERMIT (`127.0.0.0/8`, `::1/128`)
+/// - `14`: Kill-Switch loopback standard-port BLOCK (overrides loopback PERMIT for `standard_port` only)
+const WFP_WEIGHT_KS_BLOCK: u8 = 10;
+const WFP_WEIGHT_LOOPBACK_PERMIT: u8 = 12;
+const WFP_WEIGHT_KS_LOOPBACK_PORT_BLOCK: u8 = 14;
 
 /// Non-loopback IPv4 ranges for persistent Windows Firewall rules (`127.0.0.0/8` excluded).
 const NON_LOOPBACK_V4_RANGES: &str = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255";
@@ -198,6 +219,8 @@ impl Drop for WfpAppIdBlob {
 pub struct WfpManager {
     engine: Option<WfpEngineHandle>,
     active_filter_ids: Vec<u64>,
+    proxifyre_inbound_wfp_ids: Vec<u64>,
+    interface_inbound_wfp_ids: HashMap<String, Vec<u64>>,
     /// True ONLY when full Kill-Switch (`block_active == true`) is engaged; kept `false` when
     /// only connected-state port-53 DNS leak-guard filters are installed.
     full_block_active: bool,
@@ -210,6 +233,8 @@ impl WfpManager {
         Self {
             engine: None,
             active_filter_ids: Vec::new(),
+            proxifyre_inbound_wfp_ids: Vec::new(),
+            interface_inbound_wfp_ids: HashMap::new(),
             full_block_active: false,
             last_proxifyre_exe: None,
             active_inbound_blocks: HashSet::new(),
@@ -273,10 +298,269 @@ impl WfpManager {
             return Err(format!("FwpmSubLayerAdd0 failed: 0x{sub_rc:08X}"));
         }
 
+        let mut in_sub_name_w = to_wide_null("Lark Inbound Isolation Sublayer");
+        let mut in_sub_desc_w = to_wide_null(
+            "Dynamic kernel-level inbound isolation for ProxiFyre and protected virtual interfaces",
+        );
+        let in_sublayer = FWPM_SUBLAYER0 {
+            subLayerKey: LARK_WFP_INBOUND_SUBLAYER_GUID,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(in_sub_name_w.as_mut_ptr()),
+                description: PWSTR(in_sub_desc_w.as_mut_ptr()),
+            },
+            flags: 0,
+            providerKey: std::ptr::null_mut(),
+            providerData: FWP_BYTE_BLOB::default(),
+            weight: u16::MAX - 1,
+        };
+        let in_sub_rc = unsafe { FwpmSubLayerAdd0(guard.0, &in_sublayer, None) };
+        if in_sub_rc != 0 && in_sub_rc != FWP_E_ALREADY_EXISTS {
+            return Err(format!(
+                "FwpmSubLayerAdd0(inbound) failed: 0x{in_sub_rc:08X}"
+            ));
+        }
+
         let raw = guard.0;
         self.engine = Some(guard);
-        info!("Opened dynamic WFP session for Kill-Switch");
+        info!("Opened dynamic WFP session for Kill-Switch and inbound isolation");
         Ok(raw)
+    }
+
+    fn reset_stale_engine(&mut self) {
+        self.engine = None;
+        self.active_filter_ids.clear();
+        self.proxifyre_inbound_wfp_ids.clear();
+        self.interface_inbound_wfp_ids.clear();
+        self.full_block_active = false;
+    }
+
+    fn delete_wfp_filter_ids(engine: HANDLE, ids: &mut Vec<u64>) {
+        for filter_id in ids.drain(..) {
+            let rc = unsafe { FwpmFilterDeleteById0(engine, filter_id) };
+            if rc != 0 {
+                warn!("FwpmFilterDeleteById0({filter_id}) returned 0x{rc:08X}");
+            }
+        }
+    }
+
+    fn clear_proxifyre_inbound_wfp_filters(&mut self) {
+        if let Some(ref engine) = self.engine {
+            Self::delete_wfp_filter_ids(engine.0, &mut self.proxifyre_inbound_wfp_ids);
+        } else {
+            self.proxifyre_inbound_wfp_ids.clear();
+        }
+    }
+
+    fn clear_interface_inbound_wfp_filters(&mut self, alias_lower: Option<&str>) {
+        if let Some(key) = alias_lower {
+            if let Some(mut ids) = self.interface_inbound_wfp_ids.remove(key) {
+                if let Some(ref engine) = self.engine {
+                    Self::delete_wfp_filter_ids(engine.0, &mut ids);
+                }
+            }
+        } else {
+            let drained: Vec<(String, Vec<u64>)> = self.interface_inbound_wfp_ids.drain().collect();
+            if let Some(ref engine) = self.engine {
+                for (_, mut ids) in drained {
+                    Self::delete_wfp_filter_ids(engine.0, &mut ids);
+                }
+            }
+        }
+    }
+
+    /// Mirrors `ProxiFyre.exe` LAN/private/CGNAT/ULA/multicast and virtual-interface inbound blocks
+    /// into kernel BFE (`LARK_WFP_INBOUND_SUBLAYER_GUID`) so inbound isolation holds even when
+    /// Windows Defender Firewall profiles are disabled.
+    fn apply_proxifyre_inbound_wfp_blocks(
+        &mut self,
+        exe_path: &str,
+        virtual_interfaces: &[String],
+    ) -> Result<usize, String> {
+        self.clear_proxifyre_inbound_wfp_filters();
+        let clean_path = strip_extended_prefix(exe_path);
+        if !Path::new(clean_path).exists() {
+            return Ok(0);
+        }
+        let engine = self.ensure_engine()?;
+
+        let wide_path = to_wide_null(clean_path);
+        let mut raw_blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+        let rc = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut raw_blob) };
+        if rc != 0 || raw_blob.is_null() {
+            return Err(format!(
+                "FwpmGetAppIdFromFileName0('{clean_path}') failed: 0x{rc:08X}"
+            ));
+        }
+        let app_blob = WfpAppIdBlob(raw_blob);
+        let app_cond = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    byteBlob: app_blob.0,
+                },
+            },
+        };
+
+        let mut added_ids = Vec::new();
+        let build_res: Result<(), String> = (|| {
+            for &(addr, mask, cidr_label) in CONNECTED_KS_BLOCKED_V4_SUBNETS {
+                let mut v4_subnet = FWP_V4_ADDR_AND_MASK { addr, mask };
+                let mut conditions = [
+                    app_cond,
+                    FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_V4_ADDR_MASK,
+                            Anonymous: FWP_CONDITION_VALUE0_0 {
+                                v4AddrMask: &mut v4_subnet,
+                            },
+                        },
+                    },
+                ];
+                Self::add_single_wfp_block_filter_in_sublayer(
+                    engine,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                    LARK_WFP_INBOUND_SUBLAYER_GUID,
+                    WFP_WEIGHT_KS_BLOCK,
+                    &format!("Lark ProxiFyre Inbound Block V4 {cidr_label}"),
+                    "Kernel-level inbound LAN/CGNAT/multicast isolation for ProxiFyre.exe",
+                    &mut conditions,
+                    &format!("ProxiFyre In V4 {cidr_label}"),
+                    &mut added_ids,
+                )?;
+            }
+
+            for &(addr, prefix_len, cidr_label) in CONNECTED_KS_BLOCKED_V6_SUBNETS {
+                let mut v6_subnet = FWP_V6_ADDR_AND_MASK {
+                    addr,
+                    prefixLength: prefix_len,
+                };
+                let mut conditions = [
+                    app_cond,
+                    FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_V6_ADDR_MASK,
+                            Anonymous: FWP_CONDITION_VALUE0_0 {
+                                v6AddrMask: &mut v6_subnet,
+                            },
+                        },
+                    },
+                ];
+                Self::add_single_wfp_block_filter_in_sublayer(
+                    engine,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    LARK_WFP_INBOUND_SUBLAYER_GUID,
+                    WFP_WEIGHT_KS_BLOCK,
+                    &format!("Lark ProxiFyre Inbound Block V6 {cidr_label}"),
+                    "Kernel-level inbound IPv6 ULA/link-local/multicast isolation for ProxiFyre.exe",
+                    &mut conditions,
+                    &format!("ProxiFyre In V6 {cidr_label}"),
+                    &mut added_ids,
+                )?;
+            }
+
+            for alias in virtual_interfaces {
+                let Some(mut luid) = interface_alias_to_luid(alias) else {
+                    continue;
+                };
+                for &(layer_key, tag) in &[
+                    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "V4"),
+                    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "V6"),
+                ] {
+                    let mut conditions = [
+                        app_cond,
+                        FWPM_FILTER_CONDITION0 {
+                            fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                            matchType: FWP_MATCH_EQUAL,
+                            conditionValue: FWP_CONDITION_VALUE0 {
+                                r#type: FWP_UINT64,
+                                Anonymous: FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
+                            },
+                        },
+                    ];
+                    Self::add_single_wfp_block_filter_in_sublayer(
+                        engine,
+                        layer_key,
+                        LARK_WFP_INBOUND_SUBLAYER_GUID,
+                        WFP_WEIGHT_KS_BLOCK,
+                        &format!("Lark ProxiFyre VirtIf Block {tag} ({alias})"),
+                        "Kernel-level virtual-interface inbound block for ProxiFyre.exe",
+                        &mut conditions,
+                        &format!("ProxiFyre VirtIf {tag} '{alias}'"),
+                        &mut added_ids,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+
+        match build_res {
+            Ok(()) => {
+                let count = added_ids.len();
+                self.proxifyre_inbound_wfp_ids = added_ids;
+                Ok(count)
+            }
+            Err(e) => {
+                Self::delete_wfp_filter_ids(engine, &mut added_ids);
+                Err(e)
+            }
+        }
+    }
+
+    /// Mirrors `Lark-Managed-InboundBlock-<alias>` (per-interface inbound protection)
+    /// into kernel BFE (`LARK_WFP_INBOUND_SUBLAYER_GUID`) via `FWPM_CONDITION_IP_LOCAL_INTERFACE`.
+    fn apply_interface_inbound_wfp_block(&mut self, alias: &str) -> Result<usize, String> {
+        let key = alias.to_lowercase();
+        self.clear_interface_inbound_wfp_filters(Some(&key));
+        let Some(mut luid) = interface_alias_to_luid(alias) else {
+            return Ok(0);
+        };
+        let engine = self.ensure_engine()?;
+        let mut added_ids = Vec::new();
+        let build_res: Result<(), String> = (|| {
+            for &(layer_key, tag) in &[
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "V4"),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "V6"),
+            ] {
+                let mut conditions = [FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT64,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint64: &mut luid },
+                    },
+                }];
+                Self::add_single_wfp_block_filter_in_sublayer(
+                    engine,
+                    layer_key,
+                    LARK_WFP_INBOUND_SUBLAYER_GUID,
+                    WFP_WEIGHT_KS_BLOCK,
+                    &format!("Lark Interface Inbound Block {tag} ({alias})"),
+                    "Kernel-level inbound block on protected virtual interface",
+                    &mut conditions,
+                    &format!("Interface Inbound {tag} '{alias}'"),
+                    &mut added_ids,
+                )?;
+            }
+            Ok(())
+        })();
+
+        match build_res {
+            Ok(()) => {
+                let count = added_ids.len();
+                self.interface_inbound_wfp_ids.insert(key, added_ids);
+                Ok(count)
+            }
+            Err(e) => {
+                Self::delete_wfp_filter_ids(engine, &mut added_ids);
+                Err(e)
+            }
+        }
     }
 
     /// Remove all active dynamic WFP filters while keeping the dynamic session alive.
@@ -353,7 +637,9 @@ impl WfpManager {
                 subLayerKey: LARK_WFP_SUBLAYER_GUID,
                 weight: FWP_VALUE0 {
                     r#type: FWP_UINT8,
-                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                    Anonymous: FWP_VALUE0_0 {
+                        uint8: WFP_WEIGHT_LOOPBACK_PERMIT,
+                    },
                 },
                 numFilterConditions: v4_cond.len() as u32,
                 filterCondition: v4_cond.as_mut_ptr(),
@@ -402,7 +688,9 @@ impl WfpManager {
                 subLayerKey: LARK_WFP_SUBLAYER_GUID,
                 weight: FWP_VALUE0 {
                     r#type: FWP_UINT8,
-                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                    Anonymous: FWP_VALUE0_0 {
+                        uint8: WFP_WEIGHT_LOOPBACK_PERMIT,
+                    },
                 },
                 numFilterConditions: v6_cond.len() as u32,
                 filterCondition: v6_cond.as_mut_ptr(),
@@ -431,6 +719,7 @@ impl WfpManager {
         exe_path: &str,
         app_id_label: &str,
         mode: DynamicBlockMode,
+        blocked_loopback_ports: &[u16],
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let clean_path = strip_extended_prefix(exe_path);
@@ -461,7 +750,15 @@ impl WfpManager {
             },
         };
 
-        self.add_dynamic_filters_for_identity(engine, app_cond, app_id_label, clean_path, mode, out_ids)
+        self.add_dynamic_filters_for_identity(
+            engine,
+            app_cond,
+            app_id_label,
+            clean_path,
+            mode,
+            blocked_loopback_ports,
+            out_ids,
+        )
     }
 
     /// Add dynamic WFP IPv4/IPv6 block filters by MSIX Package Family Name using
@@ -471,6 +768,7 @@ impl WfpManager {
         package_family_name: &str,
         app_id_label: &str,
         mode: DynamicBlockMode,
+        blocked_loopback_ports: &[u16],
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let pfn = package_family_name.trim();
@@ -504,6 +802,7 @@ impl WfpManager {
             &format!("MSIX {app_id_label}"),
             pfn,
             mode,
+            blocked_loopback_ports,
             out_ids,
         )
     }
@@ -511,6 +810,31 @@ impl WfpManager {
     fn add_single_wfp_block_filter(
         engine: HANDLE,
         layer_key: GUID,
+        name: &str,
+        description: &str,
+        conditions: &mut [FWPM_FILTER_CONDITION0],
+        err_context: &str,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), String> {
+        Self::add_single_wfp_block_filter_in_sublayer(
+            engine,
+            layer_key,
+            LARK_WFP_SUBLAYER_GUID,
+            WFP_WEIGHT_KS_BLOCK,
+            name,
+            description,
+            conditions,
+            err_context,
+            out_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_single_wfp_block_filter_in_sublayer(
+        engine: HANDLE,
+        layer_key: GUID,
+        sublayer_key: GUID,
+        weight: u8,
         name: &str,
         description: &str,
         conditions: &mut [FWPM_FILTER_CONDITION0],
@@ -525,10 +849,10 @@ impl WfpManager {
                 description: PWSTR(desc_w.as_mut_ptr()),
             },
             layerKey: layer_key,
-            subLayerKey: LARK_WFP_SUBLAYER_GUID,
+            subLayerKey: sublayer_key,
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: 10 },
+                Anonymous: FWP_VALUE0_0 { uint8: weight },
             },
             numFilterConditions: conditions.len() as u32,
             filterCondition: conditions.as_mut_ptr(),
@@ -554,9 +878,93 @@ impl WfpManager {
         app_id_label: &str,
         target_desc: &str,
         mode: DynamicBlockMode,
+        blocked_loopback_ports: &[u16],
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let mut added = 0usize;
+
+        // Block KS app from connecting directly to listed local loopback ports (e.g. `vpn-standard`
+        // 10808) at weight 14 > loopback PERMIT weight 12 so KS apps cannot bypass `vpn-strict`.
+        for &port in blocked_loopback_ports {
+            if port == 0 {
+                continue;
+            }
+            let mut v4_loopback = FWP_V4_ADDR_AND_MASK {
+                addr: 0x7F00_0000,
+                mask: 0xFF00_0000,
+            };
+            let mut v4_conds = [
+                identity_cond,
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4_loopback,
+                        },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                    },
+                },
+            ];
+            Self::add_single_wfp_block_filter_in_sublayer(
+                engine,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                LARK_WFP_SUBLAYER_GUID,
+                WFP_WEIGHT_KS_LOOPBACK_PORT_BLOCK,
+                &format!("Lark Kill-Switch Loopback Port {port} V4 ({app_id_label})"),
+                "Block Kill-Switch app from connecting to non-strict local loopback proxy port",
+                &mut v4_conds,
+                &format!("Loopback port {port} V4 for '{target_desc}'"),
+                out_ids,
+            )?;
+            added += 1;
+
+            let mut v6_loopback = FWP_V6_ADDR_AND_MASK {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                prefixLength: 128,
+            };
+            let mut v6_conds = [
+                identity_cond,
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6_loopback,
+                        },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+                    },
+                },
+            ];
+            Self::add_single_wfp_block_filter_in_sublayer(
+                engine,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                LARK_WFP_SUBLAYER_GUID,
+                WFP_WEIGHT_KS_LOOPBACK_PORT_BLOCK,
+                &format!("Lark Kill-Switch Loopback Port {port} V6 ({app_id_label})"),
+                "Block Kill-Switch app from connecting to non-strict local loopback proxy port",
+                &mut v6_conds,
+                &format!("Loopback port {port} V6 for '{target_desc}'"),
+                out_ids,
+            )?;
+            added += 1;
+        }
 
         match mode {
             DynamicBlockMode::FullNonLoopback => {
@@ -768,8 +1176,16 @@ impl WfpManager {
         )?;
 
         self.last_proxifyre_exe = Some(trimmed.to_string());
+        let wfp_inbound_count = match self.apply_proxifyre_inbound_wfp_blocks(trimmed, &valid_virt_ifs)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("Best-effort kernel WFP ProxiFyre inbound isolation warning: {e}");
+                0
+            }
+        };
         info!(
-            "Ensured hardened ProxiFyre firewall rules for '{trimmed}' (virtual_if_blocks={})",
+            "Ensured hardened ProxiFyre firewall rules for '{trimmed}' (virtual_if_blocks={}, wfp_inbound_filters={wfp_inbound_count})",
             valid_virt_ifs.len()
         );
         Ok(())
@@ -778,6 +1194,7 @@ impl WfpManager {
     /// Remove all `Lark-Managed-ProxiFyre-*` rules when interception stops so zero firewall
     /// allow rules linger while VPN is disconnected.
     pub fn remove_proxifyre_inbound_rules(&mut self) -> usize {
+        self.clear_proxifyre_inbound_wfp_filters();
         self.last_proxifyre_exe = None;
         delete_firewall_rules_with_prefix(PROXIFYRE_RULE_PREFIX)
     }
@@ -817,6 +1234,9 @@ impl WfpManager {
             if enabled {
                 if self.active_inbound_blocks.contains(&rule_name)
                     && existing_rules.contains(&rule_name)
+                    && self
+                        .interface_inbound_wfp_ids
+                        .contains_key(&alias.to_lowercase())
                 {
                     updated += 1;
                     continue;
@@ -827,6 +1247,9 @@ impl WfpManager {
                 };
                 session.remove_all_by_exact_name(&rule_name);
                 session.add_interface_inbound_block_rule(&rule_name, &alias)?;
+                if let Err(e) = self.apply_interface_inbound_wfp_block(&alias) {
+                    warn!("Best-effort kernel WFP interface inbound block warning on '{alias}': {e}");
+                }
                 self.active_inbound_blocks.insert(rule_name);
             } else {
                 let session = match session_opt {
@@ -834,6 +1257,7 @@ impl WfpManager {
                     None => session_opt.insert(FwComSession::open()?),
                 };
                 session.remove_all_by_exact_name(&rule_name);
+                self.clear_interface_inbound_wfp_filters(Some(&alias.to_lowercase()));
                 self.active_inbound_blocks.remove(&rule_name);
             }
             updated += 1;
@@ -846,6 +1270,7 @@ impl WfpManager {
 
     /// Remove all `Lark-Managed-InboundBlock-*` firewall rules cleanly.
     pub fn clear_all_interface_inbound_blocks(&mut self) -> usize {
+        self.clear_interface_inbound_wfp_filters(None);
         self.active_inbound_blocks.clear();
         delete_firewall_rules_with_prefix(INBOUND_BLOCK_PREFIX)
     }
@@ -894,16 +1319,9 @@ impl WfpManager {
 
     /// Handle `ServiceRequest::SetKillSwitchState`.
     pub fn set_kill_switch_state(&mut self, req: &KillSwitchStateRequest) -> Result<String, String> {
-        // Step 1: Ensure ProxiFyre Inbound Allow only when releasing blocks for connected
-        // interception (`!block_active`), so fail-closed WFP blocking (`block_active == true`)
-        // is NEVER aborted by a ProxiFyre path or COM Firewall error.
-        if !req.block_active {
-            if let Some(ref exe) = req.proxifyre_exe_path {
-                if !exe.trim().is_empty() && self.last_proxifyre_exe.is_none() {
-                    self.ensure_proxifyre_inbound_allow(exe, &[])?;
-                }
-            }
-        }
+        // ProxiFyre Inbound Allow + LAN/virtual-interface rules are managed strictly by
+        // `ApplyInterceptorConfig` / `StopInterceptor` (never re-created with an empty
+        // virtual-interface list during disconnected Kill-Switch reconciliation).
         if !req.block_inbound_interfaces.is_empty() {
             if let Err(err) =
                 self.set_interface_inbound_block(&req.block_inbound_interfaces, true)
@@ -920,24 +1338,31 @@ impl WfpManager {
                 // connected-state leak guards (non-loopback remote port 53 + all non-loopback
                 // private/corporate/LAN/CGNAT/link-local/multicast/broadcast subnets) so apps
                 // cannot bypass ProxiFyre (`dns.mode = "Direct"`, `bypassLan = true`).
-                let (new_ids, guard_count) = match self
-                    .apply_dynamic_kill_switch_tx(&req.targets, DynamicBlockMode::ConnectedLeakGuard)
-                {
+                let (new_ids, guard_count) = match self.apply_dynamic_kill_switch_tx(
+                    &req.targets,
+                    &[],
+                    DynamicBlockMode::ConnectedLeakGuard,
+                    &req.blocked_loopback_ports,
+                ) {
                     Ok(res) => res,
                     Err((rc, first_err)) if is_stale_engine_error(rc) => {
                         warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
-                        self.engine = None;
-                        self.active_filter_ids.clear();
+                        self.reset_stale_engine();
                         self.apply_dynamic_kill_switch_tx(
                             &req.targets,
+                            &[],
                             DynamicBlockMode::ConnectedLeakGuard,
+                            &req.blocked_loopback_ports,
                         )
                         .map_err(|(_, e)| e)?
                     }
                     Err((_, e)) => {
-                        warn!("Connected Kill-Switch leak-guard warning ({e}); clearing dynamic filters");
-                        self.clear_dynamic_filters();
-                        (Vec::new(), 0)
+                        // Fail-closed: `apply_dynamic_kill_switch_tx` aborted its WFP transaction,
+                        // so existing `FullNonLoopback` filters and persistent firewall rules remain
+                        // intact. Never clear filters or return `Ok` on a leak-guard error.
+                        return Err(format!(
+                            "Failed to install connected-state Kill-Switch leak guard (preserving fail-closed blocks): {e}"
+                        ));
                     }
                 };
                 self.active_filter_ids = new_ids;
@@ -959,25 +1384,24 @@ impl WfpManager {
             return Ok("Kill-Switch engaged (no targets)".to_string());
         }
 
-        let mut dynamic_targets = Vec::with_capacity(req.targets.len() + req.transient_targets.len());
-        dynamic_targets.extend(req.targets.iter().cloned());
-        dynamic_targets.extend(req.transient_targets.iter().cloned());
-
         // Step 2: Atomically replace dynamic WFP filters inside a WFP transaction (retrying once
         // if BFE restarted and invalidated our cached dynamic session handle). Existing blocks stay
         // enforced if the transaction aborts — never fail-open!
-        let (new_ids, dynamic_count) = match self
-            .apply_dynamic_kill_switch_tx(&dynamic_targets, DynamicBlockMode::FullNonLoopback)
-        {
+        let (new_ids, dynamic_count) = match self.apply_dynamic_kill_switch_tx(
+            &req.targets,
+            &req.transient_targets,
+            DynamicBlockMode::FullNonLoopback,
+            &req.blocked_loopback_ports,
+        ) {
             Ok(res) => res,
             Err((rc, first_err)) if is_stale_engine_error(rc) => {
                 warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
-                self.engine = None;
-                self.active_filter_ids.clear();
-                self.full_block_active = false;
+                self.reset_stale_engine();
                 self.apply_dynamic_kill_switch_tx(
-                    &dynamic_targets,
+                    &req.targets,
+                    &req.transient_targets,
                     DynamicBlockMode::FullNonLoopback,
+                    &req.blocked_loopback_ports,
                 )
                 .map_err(|(_, e)| e)?
             }
@@ -1031,8 +1455,10 @@ impl WfpManager {
 
     fn apply_dynamic_kill_switch_tx(
         &mut self,
-        targets: &[KillSwitchTarget],
+        ks_targets: &[KillSwitchTarget],
+        transient_targets: &[KillSwitchTarget],
         mode: DynamicBlockMode,
+        blocked_loopback_ports: &[u16],
     ) -> Result<(Vec<u64>, usize), (u32, String)> {
         let engine = self.ensure_engine().map_err(|e| (0u32, e))?;
         let tx_rc = unsafe { FwpmTransactionBegin0(engine, 0) };
@@ -1049,6 +1475,14 @@ impl WfpManager {
         let mut seen_dynamic = HashSet::new();
         let mut seen_packages = HashSet::new();
 
+        // Only real KS targets get `blocked_loopback_ports` (e.g. `vpn-standard` 10808);
+        // transient reload-shielded non-KS apps are allowed to use `standard_port`.
+        let tagged_targets: Vec<(&KillSwitchTarget, &[u16])> = ks_targets
+            .iter()
+            .map(|t| (t, blocked_loopback_ports))
+            .chain(transient_targets.iter().map(|t| (t, &[][..])))
+            .collect();
+
         let build_res: Result<(), String> = (|| {
             for old_id in &old_ids {
                 let rc = unsafe { FwpmFilterDeleteById0(engine, *old_id) };
@@ -1062,7 +1496,7 @@ impl WfpManager {
             // also blocks inbound private/LAN/multicast layers.
             self.add_dynamic_loopback_permits(true, &mut permit_ids)?;
 
-            for target in targets {
+            for (target, target_blocked_ports) in tagged_targets {
                 let effective_exes = resolve_effective_target_executables(target);
                 let mut target_filters = 0usize;
                 for exe in &effective_exes {
@@ -1076,6 +1510,7 @@ impl WfpManager {
                             trimmed,
                             &target.app_id,
                             mode,
+                            target_blocked_ports,
                             &mut new_ids,
                         )?;
                     } else if Path::new(trimmed).exists() {
@@ -1091,6 +1526,7 @@ impl WfpManager {
                                 pfn_trimmed,
                                 &target.app_id,
                                 mode,
+                                target_blocked_ports,
                                 &mut new_ids,
                             )?;
                         } else if derive_package_sid_string(pfn_trimmed).is_some() {
@@ -1167,6 +1603,8 @@ impl WfpManager {
     /// `Lark-Managed-*` Windows Firewall rules cleanly.
     pub fn cleanup_all(&mut self) -> Result<String, String> {
         self.clear_dynamic_filters();
+        self.clear_proxifyre_inbound_wfp_filters();
+        self.clear_interface_inbound_wfp_filters(None);
         self.engine = None;
         self.last_proxifyre_exe = None;
         self.active_inbound_blocks.clear();
@@ -1188,6 +1626,48 @@ impl Default for WfpManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn interface_alias_to_luid(alias: &str) -> Option<u64> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wide = to_wide_null(trimmed);
+    let mut luid: u64 = 0;
+    let rc = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
+    if rc == 0 && luid != 0 {
+        Some(luid)
+    } else {
+        None
+    }
+}
+
+/// Checks via `INetFwPolicy2` whether Windows Defender Firewall is disabled on any currently
+/// active network profile (Domain / Private / Public). Used to warn users when persistent
+/// Windows Firewall Kill-Switch rules cannot enforce while Lark is closed.
+pub fn is_any_active_firewall_profile_disabled() -> bool {
+    let Ok(session) = FwComSession::open() else {
+        return false;
+    };
+    let current_mask = match unsafe { session._policy.CurrentProfileTypes() } {
+        Ok(mask) => mask,
+        Err(_) => return false,
+    };
+    let profiles = [
+        NET_FW_PROFILE2_DOMAIN,
+        NET_FW_PROFILE2_PRIVATE,
+        NET_FW_PROFILE2_PUBLIC,
+    ];
+    for profile in profiles {
+        if (current_mask & profile.0) != 0 {
+            match unsafe { session._policy.get_FirewallEnabled(profile) } {
+                Ok(enabled) if enabled != VARIANT_TRUE => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn strip_extended_prefix(path: &str) -> &str {
@@ -1983,6 +2463,15 @@ mod tests {
         // Opening INetFwPolicy2 for read/inspection works even non-elevated.
         let session = FwComSession::open();
         assert!(session.is_ok(), "FwComSession::open failed: {:?}", session.err());
+        let _ = is_any_active_firewall_profile_disabled();
+        assert!(WFP_WEIGHT_KS_BLOCK < WFP_WEIGHT_LOOPBACK_PERMIT);
+        assert!(WFP_WEIGHT_LOOPBACK_PERMIT < WFP_WEIGHT_KS_LOOPBACK_PORT_BLOCK);
+        assert!(WFP_WEIGHT_KS_LOOPBACK_PORT_BLOCK <= 15);
+        assert_ne!(LARK_WFP_SUBLAYER_GUID, LARK_WFP_INBOUND_SUBLAYER_GUID);
+        assert!(
+            interface_alias_to_luid("Loopback Pseudo-Interface 1").is_some(),
+            "ConvertInterfaceAliasToLuid should resolve Windows loopback interface"
+        );
     }
 
     #[test]

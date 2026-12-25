@@ -570,6 +570,7 @@ pub fn count_managed_rules() -> usize {
 struct ScopedNrptCache {
     module_rules: Vec<(String, Vec<String>)>,
     protected_dns_rules: Vec<(String, Vec<String>)>,
+    generation: u64,
 }
 
 fn scoped_nrpt_cache() -> &'static Mutex<ScopedNrptCache> {
@@ -672,10 +673,11 @@ fn validate_dns_servers(servers: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn compose_scoped_nrpt_plan(
+fn compose_scoped_nrpt_plan_with_gen(
     module_rules: &[(String, Vec<String>)],
     protected_dns_rules: &[(String, Vec<String>)],
-) -> Vec<(String, &'static str, String, Vec<String>)> {
+    generation: Option<u64>,
+) -> Vec<(String, String, &'static str, String, Vec<String>)> {
     let protected_has_catch_all = protected_dns_rules.iter().any(|(ns, _)| ns == ".");
     let mut plan = Vec::with_capacity(module_rules.len() + protected_dns_rules.len());
 
@@ -685,16 +687,26 @@ fn compose_scoped_nrpt_plan(
             // so Dnscache never evaluates two competing `.` NRPT rules.
             continue;
         }
+        let subkey_name = match generation {
+            Some(g) => format!("Lark-NRPT-g{g}-{idx}"),
+            None => format!("Lark-NRPT-{idx}"),
+        };
         plan.push((
-            format!(r"{NRPT_ROOT_SUBKEY}\Lark-NRPT-{idx}"),
+            format!(r"{NRPT_ROOT_SUBKEY}\{subkey_name}"),
+            subkey_name,
             NRPT_MANAGED_TAG,
             ns.clone(),
             servers.clone(),
         ));
     }
     for (idx, (ns, servers)) in protected_dns_rules.iter().enumerate() {
+        let subkey_name = match generation {
+            Some(g) => format!("Lark-NRPT-ProtectedDns-g{g}-{idx}"),
+            None => format!("Lark-NRPT-ProtectedDns-{idx}"),
+        };
         plan.push((
-            format!(r"{NRPT_ROOT_SUBKEY}\Lark-NRPT-ProtectedDns-{idx}"),
+            format!(r"{NRPT_ROOT_SUBKEY}\{subkey_name}"),
+            subkey_name,
             NRPT_PROTECTED_DNS_TAG,
             ns.clone(),
             servers.clone(),
@@ -703,9 +715,81 @@ fn compose_scoped_nrpt_plan(
     plan
 }
 
+#[cfg(test)]
+fn compose_scoped_nrpt_plan(
+    module_rules: &[(String, Vec<String>)],
+    protected_dns_rules: &[(String, Vec<String>)],
+) -> Vec<(String, &'static str, String, Vec<String>)> {
+    compose_scoped_nrpt_plan_with_gen(module_rules, protected_dns_rules, None)
+        .into_iter()
+        .map(|(path, _name, tag, ns, servers)| (path, tag, ns, servers))
+        .collect()
+}
+
+fn delete_named_nrpt_subkeys(subkey_names: &[String]) -> Result<usize, String> {
+    if subkey_names.is_empty() {
+        return Ok(0);
+    }
+    let root = match open_hklm(NRPT_ROOT_SUBKEY, KEY_ALL_ACCESS) {
+        Ok(k) => k,
+        Err(_) => {
+            let wide = to_wide_null(NRPT_ROOT_SUBKEY);
+            let mut tmp = HKEY::default();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(wide.as_ptr()),
+                    0,
+                    KEY_READ,
+                    &mut tmp,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(0);
+            }
+            if status == ERROR_SUCCESS {
+                let _guard = RegKeyGuard(tmp);
+            }
+            return Err(format!(
+                "Unable to open HKLM\\{NRPT_ROOT_SUBKEY} for cleanup (status: {:?})",
+                status
+            ));
+        }
+    };
+
+    let mut removed = 0usize;
+    for subkey in subkey_names {
+        let wide_sub = to_wide_null(subkey);
+        let status = unsafe { RegDeleteTreeW(root.0, PCWSTR(wide_sub.as_ptr())) };
+        if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+            removed += 1;
+        } else {
+            return Err(format!(
+                "Failed to delete managed NRPT subkey '{subkey}': {:?}",
+                status
+            ));
+        }
+    }
+    Ok(removed)
+}
+
+fn list_managed_nrpt_subkeys() -> Vec<String> {
+    let Ok(root) = open_hklm(NRPT_ROOT_SUBKEY, KEY_READ) else {
+        return Vec::new();
+    };
+    enum_subkeys(root.0)
+        .into_iter()
+        .filter(|name| is_managed_nrpt_subkey(root.0, name))
+        .collect()
+}
+
 /// Apply or clear Lark-managed NRPT policy rules cleanly, composing optional module rules
 /// (`scope = None` / `"module"`) with base Protected DNS rules (`scope = Some("protected-dns")`)
 /// without clobbering or creating duplicate `"."` catch-all rules in Windows `Dnscache`.
+///
+/// Writes new generation-tagged subkeys BEFORE deleting obsolete managed subkeys so `Dnscache`
+/// never observes a zero-rule DNS leak window, and rolls back ONLY the newly staged subkeys +
+/// failing scope cache on write error (preserving the unaffected scope).
 pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
     // Validate ALL requested rules upfront BEFORE mutating or clearing active Registry entries.
     let mut validated = Vec::new();
@@ -720,26 +804,39 @@ pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
 
     let is_protected = is_protected_dns_scope(req.scope.as_deref());
 
-    let render_plan: Vec<(String, &'static str, String, Vec<String>)> = {
+    let (prev_scope_rules, render_plan) = {
         let mut cache = scoped_nrpt_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if is_protected {
-            cache.protected_dns_rules = validated;
+        cache.generation = cache.generation.wrapping_add(1);
+        let gen = cache.generation;
+        let prev = if is_protected {
+            std::mem::replace(&mut cache.protected_dns_rules, validated)
         } else {
-            cache.module_rules = validated;
-        }
-        compose_scoped_nrpt_plan(&cache.module_rules, &cache.protected_dns_rules)
+            std::mem::replace(&mut cache.module_rules, validated)
+        };
+        let plan =
+            compose_scoped_nrpt_plan_with_gen(&cache.module_rules, &cache.protected_dns_rules, Some(gen));
+        (prev, plan)
     };
 
-    // Clear previous Lark-managed registry subkeys only after validation succeeded.
-    let cleared = clear_managed_registry_subkeys()?;
+    let existing_before = list_managed_nrpt_subkeys();
 
-    let mut created = 0usize;
+    let mut created_names: Vec<String> = Vec::with_capacity(render_plan.len());
     if !render_plan.is_empty() {
-        let _root = create_hklm(NRPT_ROOT_SUBKEY, KEY_ALL_ACCESS)?;
+        if let Err(e) = create_hklm(NRPT_ROOT_SUBKEY, KEY_ALL_ACCESS) {
+            let mut cache = scoped_nrpt_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if is_protected {
+                cache.protected_dns_rules = prev_scope_rules;
+            } else {
+                cache.module_rules = prev_scope_rules;
+            }
+            return Err(e);
+        }
 
-        for (subkey_path, comment_tag, ns, servers) in render_plan {
+        for (subkey_path, subkey_name, comment_tag, ns, servers) in render_plan {
             let write_res = (|| -> Result<(), String> {
                 let subkey = create_hklm(&subkey_path, KEY_WRITE)?;
                 // Write Name and GenericDNSServers BEFORE enabling ConfigOptions = 8 so Dnscache
@@ -752,13 +849,31 @@ pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
                 Ok(())
             })();
             if let Err(e) = write_res {
-                let _ = clear_managed_rules();
+                // Clean up ONLY the partially staged new subkeys and restore ONLY the failing scope's
+                // cached rules — never wipe the other scope's live NRPT rules.
+                created_names.push(subkey_name);
+                let _ = delete_named_nrpt_subkeys(&created_names);
+                let mut cache = scoped_nrpt_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if is_protected {
+                    cache.protected_dns_rules = prev_scope_rules;
+                } else {
+                    cache.module_rules = prev_scope_rules;
+                }
                 flush_dns_cache();
                 return Err(e);
             }
-            created += 1;
+            created_names.push(subkey_name);
         }
     }
+
+    let obsolete: Vec<String> = existing_before
+        .into_iter()
+        .filter(|old| !created_names.iter().any(|n| n.eq_ignore_ascii_case(old)))
+        .collect();
+    let cleared = delete_named_nrpt_subkeys(&obsolete)?;
+    let created = created_names.len();
 
     flush_dns_cache();
 

@@ -4,9 +4,9 @@ use lark_ipc::{KillSwitchStateRequest, KillSwitchTarget, ServiceRequest, Service
 use tracing::{info, warn};
 
 use crate::core::error::{AppError, AppResult};
-use crate::core::models::{AppRule, AppSettings, AppTarget};
+use crate::core::models::{AppRule, AppSettings, AppTarget, HealthSeverity, HealthWarning};
 use crate::infra::interceptor::proxifyre::{
-    resolve_proxifyre_exe_path, resolve_target_executables, sanitize_target_path,
+    resolve_proxifyre_exe_path, resolve_target_executables_detailed, sanitize_target_path,
     wildcard_matches_path,
 };
 use crate::infra::service_client::ServiceClient;
@@ -117,8 +117,9 @@ fn resolve_single_kill_switch_target(
     mihomo_path: Option<&str>,
     proxifyre_exe: Option<&Path>,
     interceptor_excludes: &[String],
-) -> Option<KillSwitchTarget> {
-    let executable_paths: Vec<String> = resolve_target_executables(target)
+) -> (Option<KillSwitchTarget>, bool) {
+    let (raw_exes, truncated) = resolve_target_executables_detailed(target);
+    let executable_paths: Vec<String> = raw_exes
         .into_iter()
         .filter(|exe| {
             !is_excluded_kill_switch_executable(
@@ -142,15 +143,18 @@ fn resolve_single_kill_switch_target(
     };
 
     if executable_paths.is_empty() && package_family_name.is_none() {
-        return None;
+        return (None, truncated);
     }
 
-    Some(KillSwitchTarget {
-        app_id: app_id.to_string(),
-        executable_paths,
-        package_family_name,
-        persistent,
-    })
+    (
+        Some(KillSwitchTarget {
+            app_id: app_id.to_string(),
+            executable_paths,
+            package_family_name,
+            persistent,
+        }),
+        truncated,
+    )
 }
 
 /// Coordinates Per-App Kill-Switch enforcement with `LarkHelperService` (dynamic WFP
@@ -191,7 +195,7 @@ impl KillSwitchManager {
         rules: &[AppRule],
         settings: Option<&AppSettings>,
         module_hooks: Option<&ModuleHooksSnapshot>,
-    ) -> (Vec<KillSwitchTarget>, Vec<String>) {
+    ) -> (Vec<KillSwitchTarget>, Vec<String>, Vec<String>) {
         let mihomo_path = settings.and_then(|s| s.mihomo_path.as_deref());
         let pf_exe_buf = settings.map(resolve_proxifyre_exe_path);
         let excludes: &[String] = module_hooks
@@ -200,22 +204,65 @@ impl KillSwitchManager {
 
         let mut targets = Vec::new();
         let mut unresolved = Vec::new();
+        let mut truncated_rules = Vec::new();
 
         for rule in rules.iter().filter(|r| r.enabled && r.kill_switch) {
-            match resolve_single_kill_switch_target(
+            let (resolved, truncated) = resolve_single_kill_switch_target(
                 &rule.id,
                 &rule.target,
                 rule.kill_switch_persistent,
                 mihomo_path,
                 pf_exe_buf.as_deref(),
                 excludes,
-            ) {
+            );
+            if truncated {
+                truncated_rules.push(format!("'{}'", rule.display_name));
+            }
+            match resolved {
                 Some(t) => targets.push(t),
                 None => unresolved.push(format!("'{}' ({})", rule.display_name, rule.id)),
             }
         }
 
-        (targets, unresolved)
+        (targets, unresolved, truncated_rules)
+    }
+
+    /// Inspects enabled Kill-Switch rules and returns non-blocking health warnings when
+    /// any individual rule resolves to 0 executables (`KS_TARGET_UNRESOLVED`) or exceeds
+    /// the folder/wildcard enumeration cap (`KS_TARGET_TRUNCATED`), without disturbing
+    /// healthy Kill-Switch targets.
+    pub fn inspect_target_warnings(
+        &self,
+        rules: &[AppRule],
+        settings: &AppSettings,
+        module_hooks: &ModuleHooksSnapshot,
+    ) -> Vec<HealthWarning> {
+        let (_, unresolved, truncated) =
+            self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
+        let mut warnings = Vec::new();
+        if !unresolved.is_empty() {
+            warnings.push(HealthWarning {
+                code: "KS_TARGET_UNRESOLVED".to_string(),
+                title: "Kill-Switch: не найдены исполняемые файлы для части правил".to_string(),
+                detail: format!(
+                    "Следующие правила с Kill-Switch не удалось сопоставить ни с одним .exe (остальные правила работают): {}. Проверьте путь к приложению.",
+                    unresolved.join(", ")
+                ),
+                severity: HealthSeverity::Warn,
+            });
+        }
+        if !truncated.is_empty() {
+            warnings.push(HealthWarning {
+                code: "KS_TARGET_TRUNCATED".to_string(),
+                title: "Kill-Switch: папка правила превысила лимит сканирования .exe".to_string(),
+                detail: format!(
+                    "Правила {} содержат слишком много подпапок или .exe-файлов (лимит 256 / глубина 8) — часть дочерних бинарников может быть не покрыта WFP. Сузьте путь до конкретной папки приложения.",
+                    truncated.join(", ")
+                ),
+                severity: HealthSeverity::Warn,
+            });
+        }
+        warnings
     }
 
     /// Resolve all enabled `AppRule`s with `kill_switch == true` into concrete executable
@@ -251,7 +298,7 @@ impl KillSwitchManager {
 
         let mut targets = Vec::new();
         for rule in rules.iter().filter(|r| r.enabled && !r.kill_switch) {
-            if let Some(t) = resolve_single_kill_switch_target(
+            if let (Some(t), _) = resolve_single_kill_switch_target(
                 &rule.id,
                 &rule.target,
                 false,
@@ -303,7 +350,7 @@ impl KillSwitchManager {
         include_transient_non_ks: bool,
     ) -> AppResult<bool> {
         let has_ks_rules = Self::has_kill_switch_rules(rules);
-        let (targets, unresolved) =
+        let (targets, unresolved, _) =
             self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
 
         if has_ks_rules && targets.is_empty() {
@@ -348,12 +395,19 @@ impl KillSwitchManager {
             transient_targets.len()
         );
 
+        let blocked_loopback_ports = if !targets.is_empty() && settings.standard_port > 0 {
+            vec![settings.standard_port]
+        } else {
+            Vec::new()
+        };
+
         let res = self.send_kill_switch_request(KillSwitchStateRequest {
             block_active,
             targets,
             transient_targets,
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: module_hooks.block_inbound_interfaces.clone(),
+            blocked_loopback_ports,
         });
 
         match res {
@@ -374,13 +428,19 @@ impl KillSwitchManager {
         settings: &AppSettings,
         module_hooks: &ModuleHooksSnapshot,
     ) -> AppResult<()> {
-        let (targets, _) =
+        let (targets, _, _) =
             self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
         let proxifyre_exe = Some(
             resolve_proxifyre_exe_path(settings)
                 .to_string_lossy()
                 .to_string(),
         );
+
+        let blocked_loopback_ports = if !targets.is_empty() && settings.standard_port > 0 {
+            vec![settings.standard_port]
+        } else {
+            Vec::new()
+        };
 
         info!("KillSwitchManager::release_while_connected");
 
@@ -390,6 +450,7 @@ impl KillSwitchManager {
             transient_targets: Vec::new(),
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: module_hooks.block_inbound_interfaces.clone(),
+            blocked_loopback_ports,
         })
     }
 
@@ -403,7 +464,7 @@ impl KillSwitchManager {
         settings: &AppSettings,
         module_hooks: &ModuleHooksSnapshot,
     ) -> AppResult<()> {
-        let (resolved, _) =
+        let (resolved, _, _) =
             self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
         let persistent_targets: Vec<KillSwitchTarget> =
             resolved.into_iter().filter(|t| t.persistent).collect();
@@ -421,12 +482,19 @@ impl KillSwitchManager {
             persistent_targets.len()
         );
 
+        let blocked_loopback_ports = if keep_persistent && settings.standard_port > 0 {
+            vec![settings.standard_port]
+        } else {
+            Vec::new()
+        };
+
         self.send_kill_switch_request(KillSwitchStateRequest {
             block_active: keep_persistent,
             targets: persistent_targets,
             transient_targets: Vec::new(),
             proxifyre_exe_path: proxifyre_exe,
             block_inbound_interfaces: Vec::new(),
+            blocked_loopback_ports,
         })
     }
 }
@@ -507,6 +575,7 @@ mod tests {
             Some(pf_exe),
             &module_excludes
         )
+        .0
         .is_none());
     }
 

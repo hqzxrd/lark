@@ -931,6 +931,7 @@ impl ServiceClient {
                         status.ndisrd_running = health.ndisrd_running;
                         status.wfp_dynamic_active = health.wfp_dynamic_active;
                         status.active_nrpt_count = health.active_nrpt_count;
+                        status.firewall_profile_disabled = health.firewall_profile_disabled;
                     }
                     Ok(ServiceResponse::Ok { .. }) => {
                         status.pipe_connected = true;
@@ -995,6 +996,7 @@ impl ServiceClient {
                     status.ndisrd_running = health.ndisrd_running;
                     status.wfp_dynamic_active = health.wfp_dynamic_active;
                     status.active_nrpt_count = health.active_nrpt_count;
+                    status.firewall_profile_disabled = health.firewall_profile_disabled;
                 }
                 Ok(ServiceResponse::Error { code, message }) => {
                     warn!("Service HealthCheck rejected: [{code}] {message}");
@@ -1149,6 +1151,7 @@ mod tests {
                         ndisrd_running: true,
                         wfp_dynamic_active: false,
                         active_nrpt_count: 0,
+                        firewall_profile_disabled: false,
                     });
                     if let Ok(bytes) = encode_message(&resp) {
                         let mut written = 0u32;
