@@ -643,7 +643,9 @@ export function AppsPage() {
           </Tooltip>
           <AddAppMenu
             onAdded={() => {
-              void Promise.all([refreshAppRules(), refreshStatus()]);
+              void Promise.all([refreshAppRules(), refreshStatus()]).catch(
+                (err) => notify(formatError(err), "error")
+              );
               notify("Приложение добавлено", "ok");
             }}
             onError={(msg) => notify(msg, "error")}

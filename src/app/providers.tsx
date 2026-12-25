@@ -152,7 +152,8 @@ function isSameServiceStatus(
 function mergeProfilesWithLiveLatencies(
   incoming: Profile[],
   prev: Profile[],
-  latencyUpdatedAt: Map<string, number>
+  latencyUpdatedAt: Map<string, number>,
+  requestStartedAt: number
 ): Profile[] {
   const incomingIds = new Set(incoming.map((p) => p.id));
   for (const id of Array.from(latencyUpdatedAt.keys())) {
@@ -173,7 +174,7 @@ function mergeProfilesWithLiveLatencies(
       latencyUpdatedAt.delete(p.id);
       return p;
     }
-    return latencyUpdatedAt.has(p.id)
+    return (latencyUpdatedAt.get(p.id) ?? 0) >= requestStartedAt
       ? { ...p, latencyMs: existing.latencyMs }
       : p;
   });
@@ -256,6 +257,24 @@ function ruleMatchesRunningProc(
     default:
       return false;
   }
+}
+
+function collectActivePidsForRule(
+  rule: AppRule,
+  procs: RunningProcessInfo[]
+): Set<number> {
+  const pids = new Set<number>();
+  for (const p of procs) {
+    if (
+      p &&
+      typeof p === "object" &&
+      p.hasActiveSockets &&
+      ruleMatchesRunningProc(rule, p)
+    ) {
+      pids.add(p.pid);
+    }
+  }
+  return pids;
 }
 
 function setsEqual(a: Set<string>, b: Set<string>): boolean {
@@ -371,6 +390,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const serviceActionRef = useRef(false);
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
   const statusEpochRef = useRef(0);
+  const connectionsEpochRef = useRef(0);
   const refreshStatusSeqRef = useRef(0);
   const committedRefreshSeqRef = useRef(0);
   const liveStatusSeenRef = useRef(false);
@@ -436,32 +456,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         statusRef.current.state === "degraded";
       if (!isVpnActive || !rule.enabled) return;
 
-      const collectActivePids = (procs: RunningProcessInfo[]) => {
-        const pids = new Set<number>();
-        for (const p of procs) {
-          if (
-            p &&
-            typeof p === "object" &&
-            p.hasActiveSockets &&
-            ruleMatchesRunningProc(rule, p)
-          ) {
-            pids.add(p.pid);
-          }
-        }
-        return pids;
-      };
-
       const cached = latestRunningProcsRef.current;
       if (cached) {
-        const pids = collectActivePids(cached);
+        const pids = collectActivePidsForRule(rule, cached);
         if (pids.size > 0) {
           restartBaselinePidsRef.current.set(busyKey, pids);
           syncRestartHintKeysState();
-          return;
         }
       }
 
-      // Probe fresh running processes once in case the app was launched since the last scan
+      // Always probe fresh running processes so stale cached PIDs cannot hide new sockets
       void larkApi
         .listRunningApps()
         .then((fresh) => {
@@ -474,12 +478,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             (r) => r.enabled && getRuleBusyKey(r) === busyKey
           );
           if (!stillVpnActive || !currentRule) return;
-          if (restartBaselinePidsRef.current.has(busyKey)) return;
-          const pids = collectActivePids(arr);
+          const pids = collectActivePidsForRule(currentRule, arr);
           if (pids.size > 0) {
             restartBaselinePidsRef.current.set(busyKey, pids);
-            syncRestartHintKeysState();
+          } else {
+            restartBaselinePidsRef.current.delete(busyKey);
           }
+          syncRestartHintKeysState();
         })
         .catch(() => {});
     },
@@ -488,6 +493,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const commitStatus = useCallback(
     (raw: RuntimeStatus) => {
+      const prevState = statusRef.current.state;
       const normalized = normalizeStatus(raw);
       statusRef.current = normalized;
       setStatus(normalized);
@@ -498,31 +504,52 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return synced;
       });
       if (normalized.state === "disconnected" || normalized.state === "error") {
+        connectionsEpochRef.current += 1;
+        pendingConnectionsRef.current = null;
+        setConnections((prev) => (prev.length === 0 ? prev : []));
+        latestTrafficRef.current = DEFAULT_TRAFFIC;
+        hasPendingTrafficRef.current = false;
+        setTraffic(DEFAULT_TRAFFIC);
         if (restartBaselinePidsRef.current.size > 0) {
           restartBaselinePidsRef.current.clear();
           syncRestartHintKeysState();
         }
-        const prevTraffic = latestTrafficRef.current;
-        if (
-          prevTraffic.upBytesPerSec !== 0 ||
-          prevTraffic.downBytesPerSec !== 0
-        ) {
-          const zeroed: TrafficSample = {
-            ...prevTraffic,
-            upBytesPerSec: 0,
-            downBytesPerSec: 0,
-          };
-          latestTrafficRef.current = zeroed;
-          if (isDocumentHidden()) {
-            hasPendingTrafficRef.current = true;
-          } else {
-            hasPendingTrafficRef.current = false;
-            setTraffic(zeroed);
-          }
-        }
+        return;
+      }
+
+      const wasActive =
+        prevState === "connected" || prevState === "degraded";
+      const isNowActive =
+        normalized.state === "connected" || normalized.state === "degraded";
+      if (!wasActive && isNowActive) {
+        void larkApi
+          .listRunningApps()
+          .then((fresh) => {
+            const arr = ensureArray(fresh);
+            reportRunningProcesses(arr);
+            const stillVpnActive =
+              statusRef.current.state === "connected" ||
+              statusRef.current.state === "degraded";
+            if (!stillVpnActive) return;
+            for (const rule of appRulesRef.current) {
+              if (!rule.enabled) continue;
+              const pids = collectActivePidsForRule(rule, arr);
+              if (pids.size > 0) {
+                const key = getRuleBusyKey(rule);
+                const existing = restartBaselinePidsRef.current.get(key);
+                if (existing) {
+                  for (const pid of pids) existing.add(pid);
+                } else {
+                  restartBaselinePidsRef.current.set(key, pids);
+                }
+              }
+            }
+            syncRestartHintKeysState();
+          })
+          .catch(() => {});
       }
     },
-    [syncRestartHintKeysState]
+    [reportRunningProcesses, syncRestartHintKeysState]
   );
 
   const notify = useCallback((message: string, tone: ToastTone = "info") => {
@@ -583,9 +610,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshProfiles = useCallback(async () => {
     dirtyProfilesRef.current = true;
+    const requestStartedAt = Date.now();
     const list = ensureArray(await larkApi.listProfiles());
     setProfiles((prev) =>
-      mergeProfilesWithLiveLatencies(list, prev, latencyUpdatedAtRef.current)
+      mergeProfilesWithLiveLatencies(
+        list,
+        prev,
+        latencyUpdatedAtRef.current,
+        requestStartedAt
+      )
     );
   }, []);
 
@@ -684,7 +717,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshConnections = useCallback(async () => {
+    const epoch = connectionsEpochRef.current;
     const list = ensureArray(await larkApi.listConnections());
+    if (connectionsEpochRef.current !== epoch) return;
     if (isDocumentHidden()) {
       pendingConnectionsRef.current = list;
     } else {
@@ -700,8 +735,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (typeof document === "undefined") return;
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
+    const flushAndSync = () => {
       if (hasPendingTrafficRef.current) {
         hasPendingTrafficRef.current = false;
         setTraffic(latestTrafficRef.current);
@@ -711,12 +745,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pendingConnectionsRef.current = null;
         setConnections(nextConns);
       }
+      if (
+        statusRef.current.state === "connected" ||
+        statusRef.current.state === "degraded"
+      ) {
+        void refreshConnections().catch(() => {});
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      flushAndSync();
+    };
+    const onFocus = () => {
+      flushAndSync();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
     };
-  }, []);
+  }, [refreshConnections]);
 
   // Independent slice hydration so slow calls never block or clobber live updates
   useEffect(() => {
@@ -743,27 +792,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
       .finally(doneOne);
 
     const initStatusEpoch = statusEpochRef.current;
+    const initSeq = ++refreshStatusSeqRef.current;
     larkApi
       .getStatus()
       .then((st) => {
         if (
           active &&
           !liveStatusSeenRef.current &&
-          statusEpochRef.current === initStatusEpoch
+          statusEpochRef.current === initStatusEpoch &&
+          initSeq >= committedRefreshSeqRef.current
         ) {
+          committedRefreshSeqRef.current = initSeq;
           commitStatus(st);
         }
       })
       .catch(() => {})
       .finally(doneOne);
 
+    const profilesRequestStartedAt = Date.now();
     larkApi
       .listProfiles()
       .then((prof) => {
         if (!active || dirtyProfilesRef.current) return;
         const list = ensureArray(prof);
         setProfiles((prev) =>
-          mergeProfilesWithLiveLatencies(list, prev, latencyUpdatedAtRef.current)
+          mergeProfilesWithLiveLatencies(
+            list,
+            prev,
+            latencyUpdatedAtRef.current,
+            profilesRequestStartedAt
+          )
         );
       })
       .catch(() => {})
@@ -789,10 +847,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       .catch(() => {})
       .finally(doneOne);
 
+    const initConnectionsEpoch = connectionsEpochRef.current;
     larkApi
       .listConnections()
       .then((conns) => {
-        if (active && !liveConnectionsSeenRef.current) {
+        if (
+          active &&
+          !liveConnectionsSeenRef.current &&
+          connectionsEpochRef.current === initConnectionsEpoch
+        ) {
           const arr = ensureArray(conns);
           if (isDocumentHidden()) {
             pendingConnectionsRef.current = arr;
@@ -853,6 +916,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (!disposed) {
             const arr = ensureArray(list);
             liveConnectionsSeenRef.current = true;
+            connectionsEpochRef.current += 1;
             if (isDocumentHidden()) {
               pendingConnectionsRef.current = arr;
             } else {

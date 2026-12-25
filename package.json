@@ -16,7 +16,7 @@
     "tauri:dev:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','tauri','dev','--config',JSON.stringify({build:{beforeDevCommand:'bun run dev:local'}}),'--','--features','local-modules'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "tauri:build": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r=Bun.spawnSync([process.execPath,'x','tauri','build'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "tauri:build:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','tauri','build','--config',JSON.stringify({build:{beforeBuildCommand:'bun run build:local'}}),'--','--features','local-modules'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
-    "test:e2e": "bun tests/e2e/run-e2e.ts --binary src-tauri/target/release/lark.exe --service-binary src-tauri/target/release/lark-service.exe",
+    "test:e2e": "bun tests/e2e/run-e2e.ts --binary src-tauri/target/e2e-harness/release/lark.exe --service-binary src-tauri/target/e2e-harness/release/lark-service.exe",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1",
     "verify:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1 -WithSandbox"
   },

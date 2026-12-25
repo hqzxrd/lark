@@ -38,7 +38,9 @@ export function PowerControl({
   const isTransitioning = isConnecting || isDisconnecting;
 
   // Fire single ignition ripple only on genuine connect (not after a failed disconnect)
-  const prevStateRef = useRef<ConnectionState>(state);
+  const prevStateRef = useRef<ConnectionState>(
+    isConnecting ? "connecting" : state
+  );
   const prevBusyRef = useRef<VpnBusyAction>(busyAction);
   const [rippleKey, setRippleKey] = useState(0);
 
@@ -48,9 +50,9 @@ export function PowerControl({
     if (isConnected && !wasAlreadyConnected && !cameFromDisconnect) {
       setRippleKey((k) => k + 1);
     }
-    prevStateRef.current = state;
+    prevStateRef.current = isConnecting ? "connecting" : state;
     prevBusyRef.current = busyAction;
-  }, [isConnected, state, busyAction]);
+  }, [isConnected, isConnecting, state, busyAction]);
 
   const label = isDisconnecting
     ? "Отключение…"
