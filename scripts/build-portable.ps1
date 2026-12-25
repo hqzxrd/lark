@@ -49,9 +49,54 @@ function Copy-SafeBin($src, $dstDir, $name) {
     }
 }
 
+function Get-PortableEncodedRustFlags($rootPath) {
+    $flags = New-Object System.Collections.Generic.List[string]
+    $flags.Add('-C')
+    $flags.Add('target-feature=+crt-static')
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $addRemap = {
+        param([string]$from, [string]$to)
+        if ([string]::IsNullOrWhiteSpace($from)) { return }
+        $trimmed = $from.TrimEnd('\', '/')
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { return }
+        $variants = New-Object System.Collections.Generic.List[string]
+        $variants.Add($trimmed)
+        if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':') {
+            $variants.Add($trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1))
+            $variants.Add($trimmed.Substring(0, 1).ToLowerInvariant() + $trimmed.Substring(1))
+        }
+        foreach ($v in @($variants)) {
+            $variants.Add(($v -replace '\\', '/'))
+        }
+        foreach ($v in $variants) {
+            $arg = "--remap-path-prefix=$v=$to"
+            if ($seen.Add($arg)) {
+                $flags.Add($arg)
+            }
+        }
+    }
+
+    # rustc evaluates --remap-path-prefix in reverse order (last match wins):
+    # register broad USERPROFILE first, then more specific CARGO_HOME and repoRoot.
+    if ($env:USERPROFILE) { & $addRemap $env:USERPROFILE '/user' }
+    $cargoHome = if ($env:CARGO_HOME) {
+        $env:CARGO_HOME
+    } elseif ($env:USERPROFILE) {
+        Join-Path $env:USERPROFILE '.cargo'
+    } else {
+        $null
+    }
+    if ($cargoHome) { & $addRemap $cargoHome '/cargo' }
+    if ($rootPath) { & $addRemap $rootPath '/src' }
+
+    return ($flags -join [char]0x1f)
+}
+
 function Assert-ProductionBinary($path) {
     $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $path))
     $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
 
     $vcHits = [regex]::Matches($ascii, '(?i)(VCRUNTIME\d+(_\d+)?|MSVCP\d+(_\d+)?)\.dll')
     if ($vcHits.Count -gt 0) {
@@ -63,6 +108,27 @@ function Assert-ProductionBinary($path) {
     if ($hookHits.Count -gt 0) {
         Write-Host "SECURITY FAIL: Production binary $path contains test-hooks!" -ForegroundColor Red
         exit 1
+    }
+
+    $leakPatterns = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $up = $env:USERPROFILE.TrimEnd('\', '/')
+        $leakPatterns.Add([regex]::Escape($up))
+        $leakPatterns.Add([regex]::Escape(($up -replace '\\', '/')))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+        $leakPatterns.Add('Users[\\/]' + [regex]::Escape($env:USERNAME) + '(?=[\\/]|$)')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($repoRoot)) {
+        $rr = $repoRoot.TrimEnd('\', '/')
+        $leakPatterns.Add([regex]::Escape($rr))
+        $leakPatterns.Add([regex]::Escape(($rr -replace '\\', '/')))
+    }
+    foreach ($pat in $leakPatterns) {
+        if ([regex]::IsMatch($ascii, "(?i)$pat") -or [regex]::IsMatch($utf16, "(?i)$pat")) {
+            Write-Host "PRIVACY FAIL: Production binary $path embeds unremapped local build paths!" -ForegroundColor Red
+            exit 1
+        }
     }
 }
 
@@ -103,10 +169,20 @@ try {
     }
 
     Step ("Cargo release build ({0})" -f ($(if ($LocalModules) { 'local-modules' } else { 'base' }))) {
-        if ($LocalModules) {
-            cargo build --manifest-path src-tauri/Cargo.toml --workspace --release --features local-modules
-        } else {
-            cargo build --manifest-path src-tauri/Cargo.toml --workspace --release
+        $prevEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+        $env:CARGO_ENCODED_RUSTFLAGS = Get-PortableEncodedRustFlags $repoRoot
+        try {
+            if ($LocalModules) {
+                cargo build --manifest-path src-tauri/Cargo.toml --workspace --release --features local-modules
+            } else {
+                cargo build --manifest-path src-tauri/Cargo.toml --workspace --release
+            }
+        } finally {
+            if ($null -eq $prevEncodedFlags) {
+                Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+            } else {
+                $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedFlags
+            }
         }
     }
 
@@ -121,7 +197,7 @@ try {
     Write-Host "`n=== Verifying portable production binaries ===" -ForegroundColor Cyan
     Assert-ProductionBinary $larkExe
     Assert-ProductionBinary $serviceExe
-    Write-Host "Portable static-CRT binaries verified (0 external VC++ DLLs, 0 test-hooks)"
+    Write-Host "Portable static-CRT binaries verified (0 external VC++ DLLs, 0 test-hooks, 0 local path leaks)"
 
     Write-Host "`n=== Staging portable release -> $targetDir ===" -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path (Join-Path $targetDir 'bin') | Out-Null

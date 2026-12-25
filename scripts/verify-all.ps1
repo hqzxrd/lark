@@ -49,6 +49,91 @@ function Assert-PortableImports($files) {
     }
 }
 
+function Get-PortableEncodedRustFlags($rootPath) {
+    $flags = New-Object System.Collections.Generic.List[string]
+    $flags.Add('-C')
+    $flags.Add('target-feature=+crt-static')
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $addRemap = {
+        param([string]$from, [string]$to)
+        if ([string]::IsNullOrWhiteSpace($from)) { return }
+        $trimmed = $from.TrimEnd('\', '/')
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { return }
+        $variants = New-Object System.Collections.Generic.List[string]
+        $variants.Add($trimmed)
+        if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':') {
+            $variants.Add($trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1))
+            $variants.Add($trimmed.Substring(0, 1).ToLowerInvariant() + $trimmed.Substring(1))
+        }
+        foreach ($v in @($variants)) {
+            $variants.Add(($v -replace '\\', '/'))
+        }
+        foreach ($v in $variants) {
+            $arg = "--remap-path-prefix=$v=$to"
+            if ($seen.Add($arg)) {
+                $flags.Add($arg)
+            }
+        }
+    }
+
+    if ($env:USERPROFILE) { & $addRemap $env:USERPROFILE '/user' }
+    $cargoHome = if ($env:CARGO_HOME) {
+        $env:CARGO_HOME
+    } elseif ($env:USERPROFILE) {
+        Join-Path $env:USERPROFILE '.cargo'
+    } else {
+        $null
+    }
+    if ($cargoHome) { & $addRemap $cargoHome '/cargo' }
+    if ($rootPath) { & $addRemap $rootPath '/src' }
+
+    return ($flags -join [char]0x1f)
+}
+
+function Invoke-PortableReleaseBuild([string[]]$extraArgs) {
+    $prevEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $env:CARGO_ENCODED_RUSTFLAGS = Get-PortableEncodedRustFlags $repoRoot
+    try {
+        & cargo build --manifest-path src-tauri/Cargo.toml --workspace --release @extraArgs
+    } finally {
+        if ($null -eq $prevEncodedFlags) {
+            Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevEncodedFlags
+        }
+    }
+}
+
+function Assert-NoLocalPathLeaks($files) {
+    $leakPatterns = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $up = $env:USERPROFILE.TrimEnd('\', '/')
+        $leakPatterns.Add([regex]::Escape($up))
+        $leakPatterns.Add([regex]::Escape(($up -replace '\\', '/')))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+        $leakPatterns.Add('Users[\\/]' + [regex]::Escape($env:USERNAME) + '(?=[\\/]|$)')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($repoRoot)) {
+        $rr = $repoRoot.TrimEnd('\', '/')
+        $leakPatterns.Add([regex]::Escape($rr))
+        $leakPatterns.Add([regex]::Escape(($rr -replace '\\', '/')))
+    }
+    foreach ($f in $files) {
+        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
+        $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+        $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+        foreach ($pat in $leakPatterns) {
+            if ([regex]::IsMatch($ascii, "(?i)$pat") -or [regex]::IsMatch($utf16, "(?i)$pat")) {
+                Write-Host "PRIVACY FAIL: Production binary $f embeds unremapped local build paths!" -ForegroundColor Red
+                exit 1
+            }
+        }
+        Write-Host "Local path hygiene OK: $f (0 local build path leaks)"
+    }
+}
+
 function Assert-NoTestHooks($files) {
     foreach ($f in $files) {
         $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
@@ -80,11 +165,12 @@ try {
         }
 
         Step "Cargo production release build (base, zero test-hooks)" {
-            cargo build --manifest-path src-tauri/Cargo.toml --workspace --release
+            Invoke-PortableReleaseBuild @()
         }
 
         Assert-NoTestHooks @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
         Assert-PortableImports @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
+        Assert-NoLocalPathLeaks @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
 
         Write-Host "`n=== Updating production release/lark ===" -ForegroundColor Cyan
         if (Copy-SafeBin 'src-tauri/target/release/lark.exe' 'release/lark' 'lark.exe') {
@@ -127,11 +213,12 @@ try {
 
             if (-not $SkipReleaseBuild) {
                 Step "Cargo production release build (local-modules, zero test-hooks)" {
-                    cargo build --manifest-path src-tauri/Cargo.toml --workspace --release --features local-modules
+                    Invoke-PortableReleaseBuild @('--features', 'local-modules')
                 }
 
                 Assert-NoTestHooks @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
                 Assert-PortableImports @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
+                Assert-NoLocalPathLeaks @('src-tauri/target/release/lark.exe', 'src-tauri/target/release/lark-service.exe')
 
                 Write-Host "`n=== Updating production release/lark-local ===" -ForegroundColor Cyan
                 $null = Copy-SafeBin 'src-tauri/target/release/lark.exe' 'release/lark-local' 'lark.exe'

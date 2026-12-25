@@ -15,8 +15,12 @@ bin/
 release/
 profiles/
 settings.json
+app-config.json
 apps.json
+app_rules.json
 rules.json
+network_rules.json
+dirty-state.json
 mihomo.yaml
 *.conf
 *.ovpn
@@ -24,6 +28,12 @@ mihomo.yaml
 *.pem
 *.p12
 *.pfx
+*.bak
+*.corrupt.bak
+*.dmp
+*.pcap
+*.pcapng
+*.har
 .env
 .env.*
 
