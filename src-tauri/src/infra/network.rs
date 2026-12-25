@@ -31,6 +31,7 @@ const STUN_BINDING_SUCCESS: u16 = 0x0101;
 const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_ATTR_SOFTWARE: u16 = 0x8022;
+const STUN_ATTR_PADDING_OPT: u16 = 0xC057;
 
 const STUN_ENDPOINTS: &[(&str, u16)] = &[
     ("stun.cloudflare.com", 3478),
@@ -108,7 +109,10 @@ pub fn disable_windows_system_proxy() -> AppResult<()> {
     }
 }
 
-/// Finds the owning `(pid, process_name)` listening on IPv4 TCP `127.0.0.1:<port>` or `0.0.0.0:<port>`.
+#[cfg(windows)]
+pub(crate) use windows_impl::system32_dir;
+
+/// Finds the owning `(pid, process_name)` bound on local TCP (IPv4/IPv6 listener) or UDP (IPv4/IPv6) `<port>`.
 pub fn find_tcp_port_owner(port: u16) -> Option<(u32, String)> {
     #[cfg(windows)]
     {
@@ -521,9 +525,11 @@ async fn probe_stun_via_socks(
 }
 
 /// Constructs an RFC 5389 STUN Binding Request padded to at least `target_payload_len` bytes
-/// (minimum 20, rounded up to 4-byte STUN boundary) using the comprehension-optional `SOFTWARE`
-/// attribute (`0x8022`).
+/// (minimum 20, rounded up to 4-byte STUN boundary). Keeps `SOFTWARE` (`0x8022`) <= 64 bytes
+/// per RFC 5389 §15.10 and pads remaining space with comprehension-optional unknown attributes
+/// (`0xC057`) in chunks <= 512 bytes each.
 fn build_stun_binding_request(tx_id: &[u8; 12], target_payload_len: usize) -> Vec<u8> {
+    const MAX_PAD_CHUNK_TLV_BYTES: usize = 512;
     let aligned_len = (target_payload_len.max(20) + 3) & !3;
     let attr_total = aligned_len.saturating_sub(20);
     let mut pkt = Vec::with_capacity(aligned_len);
@@ -533,14 +539,33 @@ fn build_stun_binding_request(tx_id: &[u8; 12], target_payload_len: usize) -> Ve
     pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
     pkt.extend_from_slice(tx_id);
 
-    if attr_total >= 4 {
-        let value_len = attr_total - 4;
-        pkt.extend_from_slice(&STUN_ATTR_SOFTWARE.to_be_bytes());
-        pkt.extend_from_slice(&(value_len as u16).to_be_bytes());
+    let mut remaining = attr_total;
+    if remaining >= 4 {
         let label = b"Lark-UDP-Probe";
-        let prefix_len = label.len().min(value_len);
-        pkt.extend_from_slice(&label[..prefix_len]);
-        pkt.resize(20 + attr_total, b' ');
+        if remaining >= 20 {
+            pkt.extend_from_slice(&STUN_ATTR_SOFTWARE.to_be_bytes());
+            pkt.extend_from_slice(&(label.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(label);
+            pkt.extend_from_slice(&[0, 0]);
+            remaining -= 20;
+        } else {
+            let val_len = remaining - 4;
+            pkt.extend_from_slice(&STUN_ATTR_SOFTWARE.to_be_bytes());
+            pkt.extend_from_slice(&(val_len as u16).to_be_bytes());
+            let prefix_len = label.len().min(val_len);
+            pkt.extend_from_slice(&label[..prefix_len]);
+            pkt.resize(pkt.len() + (val_len - prefix_len), b' ');
+            remaining = 0;
+        }
+    }
+
+    while remaining >= 4 {
+        let chunk_total = remaining.min(MAX_PAD_CHUNK_TLV_BYTES);
+        let val_len = chunk_total - 4;
+        pkt.extend_from_slice(&STUN_ATTR_PADDING_OPT.to_be_bytes());
+        pkt.extend_from_slice(&(val_len as u16).to_be_bytes());
+        pkt.resize(pkt.len() + val_len, 0);
+        remaining -= chunk_total;
     }
 
     pkt
@@ -683,22 +708,29 @@ fn decode_stun_mapped(val: &[u8]) -> Option<SocketAddr> {
 #[cfg(windows)]
 mod windows_impl {
     use std::collections::HashMap;
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
+    use std::io::Read;
     use std::net::{Ipv4Addr, Ipv6Addr};
-
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
-        ERROR_SUCCESS, HANDLE, NO_ERROR,
+        ERROR_SUCCESS, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetAdaptersAddresses, GetExtendedTcpTable, GetIpForwardTable2,
-        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_SOFTWARE_LOOPBACK,
-        IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        FreeMibTable, GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable,
+        GetIpForwardTable2, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
+        IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        UDP_TABLE_OWNER_PID,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{
@@ -709,8 +741,8 @@ mod windows_impl {
         KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        WaitForSingleObject, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -1160,88 +1192,211 @@ mod windows_impl {
     }
 
     pub fn find_tcp_port_owner(port: u16) -> Option<(u32, String)> {
+        let pid = find_tcp4_listener_pid(port)
+            .or_else(|| find_tcp6_listener_pid(port))
+            .or_else(|| find_udp4_owner_pid(port))
+            .or_else(|| find_udp6_owner_pid(port))?;
+        let name = query_process_name_by_pid(pid).unwrap_or_else(|| format!("PID {pid}"));
+        Some((pid, name))
+    }
+
+    fn is_local_bind_v6(addr: Ipv6Addr) -> bool {
+        addr.is_loopback()
+            || addr.is_unspecified()
+            || addr
+                .to_ipv4_mapped()
+                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+    }
+
+    fn query_iphelper_aligned<F>(mut call: F) -> Option<(Vec<u64>, usize)>
+    where
+        F: FnMut(Option<*mut c_void>, *mut u32) -> u32,
+    {
+        const MAX_BYTES: u32 = 16 * 1024 * 1024;
         let mut size: u32 = 0;
-        let mut aligned: Vec<u64> = Vec::new();
-        let mut cap: u32 = 0;
+        let probe = call(None, &mut size);
+        if probe != ERROR_INSUFFICIENT_BUFFER.0 && probe != NO_ERROR.0 {
+            return None;
+        }
+        if size == 0 || size > MAX_BYTES {
+            return None;
+        }
 
         for _ in 0..3 {
-            if size == 0 {
-                // SAFETY: Size probe for IPv4 TCP listener table.
-                let probe = unsafe {
-                    GetExtendedTcpTable(
-                        None,
-                        &mut size,
-                        false,
-                        AF_INET.0 as u32,
-                        TCP_TABLE_OWNER_PID_LISTENER,
-                        0,
-                    )
-                };
-                if probe != ERROR_INSUFFICIENT_BUFFER.0 && probe != NO_ERROR.0 {
-                    return None;
-                }
-            }
-            if size == 0 || size > 16 * 1024 * 1024 {
-                return None;
-            }
             let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
-            aligned = vec![0u64; words];
-            cap = (words * std::mem::size_of::<u64>()) as u32;
-            // SAFETY: `aligned` is 8-byte aligned and sized to `cap` bytes.
-            let rc = unsafe {
-                GetExtendedTcpTable(
-                    Some(aligned.as_mut_ptr() as *mut c_void),
-                    &mut cap,
-                    false,
-                    AF_INET.0 as u32,
-                    TCP_TABLE_OWNER_PID_LISTENER,
-                    0,
-                )
-            };
-            if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+            let mut aligned = vec![0u64; words];
+            let mut cap = (words * std::mem::size_of::<u64>()) as u32;
+            let rc = call(Some(aligned.as_mut_ptr() as *mut c_void), &mut cap);
+            if rc == NO_ERROR.0 {
+                let valid = (cap as usize).min(words * std::mem::size_of::<u64>());
+                return Some((aligned, valid));
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER.0 && cap <= MAX_BYTES {
                 size = cap.max(size.saturating_add(4096));
                 continue;
             }
-            if rc != NO_ERROR.0 || (cap as usize) < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
+            return None;
+        }
+        None
+    }
+
+    fn find_tcp4_listener_pid(port: u16) -> Option<u32> {
+        let (aligned, byte_len) = query_iphelper_aligned(|ptr, size| unsafe {
+            GetExtendedTcpTable(
+                ptr,
+                size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        })?;
+        if byte_len < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
+            return None;
+        }
+        // SAFETY: `aligned` is 8-byte aligned and bounds-checked against `byte_len`.
+        unsafe {
+            let table_ptr = aligned.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            if count == 0 {
                 return None;
             }
-            break;
-        }
-
-        if (cap as usize) < std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() {
-            return None;
-        }
-
-        // SAFETY: Use raw pointer projection (`addr_of!`) to avoid stacked-borrows provenance UB
-        // when slicing the flexible array member `table: [MIB_TCPROW_OWNER_PID; 1]`.
-        let table_ptr = aligned.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
-        let count = unsafe { std::ptr::addr_of!((*table_ptr).dwNumEntries).read() } as usize;
-        if count == 0 {
-            return None;
-        }
-        let header_size = std::mem::size_of::<u32>();
-        let needed = header_size.checked_add(
-            count.checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())?,
-        )?;
-        if needed > cap as usize {
-            return None;
-        }
-
-        // SAFETY: All `count` rows fit inside `aligned`.
-        let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table) as *const MIB_TCPROW_OWNER_PID };
-        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-        let target_port_net = port.to_be() as u32;
-        for row in rows {
-            let local_port = row.dwLocalPort & 0xFFFF;
-            if local_port != target_port_net {
-                continue;
+            let base_offset =
+                std::ptr::addr_of!((*table_ptr).table) as usize - table_ptr as usize;
+            let needed = base_offset
+                .checked_add(count.checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())?)?;
+            if needed > byte_len {
+                return None;
             }
-            let addr = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
-            if addr == Ipv4Addr::LOCALHOST || addr == Ipv4Addr::UNSPECIFIED {
-                let pid = row.dwOwningPid;
-                let name = query_process_name_by_pid(pid)
-                    .unwrap_or_else(|| format!("PID {pid}"));
-                return Some((pid, name));
+            let rows_ptr =
+                std::ptr::addr_of!((*table_ptr).table) as *const MIB_TCPROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for row in rows {
+                if u16::from_be((row.dwLocalPort & 0xFFFF) as u16) != port {
+                    continue;
+                }
+                let addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                if addr.is_loopback() || addr.is_unspecified() {
+                    return Some(row.dwOwningPid);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_tcp6_listener_pid(port: u16) -> Option<u32> {
+        let (aligned, byte_len) = query_iphelper_aligned(|ptr, size| unsafe {
+            GetExtendedTcpTable(
+                ptr,
+                size,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        })?;
+        if byte_len < std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() {
+            return None;
+        }
+        // SAFETY: `aligned` is 8-byte aligned and bounds-checked against `byte_len`.
+        unsafe {
+            let table_ptr = aligned.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            if count == 0 {
+                return None;
+            }
+            let base_offset =
+                std::ptr::addr_of!((*table_ptr).table) as usize - table_ptr as usize;
+            let needed = base_offset
+                .checked_add(count.checked_mul(std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>())?)?;
+            if needed > byte_len {
+                return None;
+            }
+            let rows_ptr =
+                std::ptr::addr_of!((*table_ptr).table) as *const MIB_TCP6ROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for row in rows {
+                if u16::from_be((row.dwLocalPort & 0xFFFF) as u16) != port {
+                    continue;
+                }
+                let addr = Ipv6Addr::from(row.ucLocalAddr);
+                if is_local_bind_v6(addr) {
+                    return Some(row.dwOwningPid);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_udp4_owner_pid(port: u16) -> Option<u32> {
+        let (aligned, byte_len) = query_iphelper_aligned(|ptr, size| unsafe {
+            GetExtendedUdpTable(ptr, size, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        })?;
+        if byte_len < std::mem::size_of::<MIB_UDPTABLE_OWNER_PID>() {
+            return None;
+        }
+        // SAFETY: `aligned` is 8-byte aligned and bounds-checked against `byte_len`.
+        unsafe {
+            let table_ptr = aligned.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            if count == 0 {
+                return None;
+            }
+            let base_offset =
+                std::ptr::addr_of!((*table_ptr).table) as usize - table_ptr as usize;
+            let needed = base_offset
+                .checked_add(count.checked_mul(std::mem::size_of::<MIB_UDPROW_OWNER_PID>())?)?;
+            if needed > byte_len {
+                return None;
+            }
+            let rows_ptr =
+                std::ptr::addr_of!((*table_ptr).table) as *const MIB_UDPROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for row in rows {
+                if u16::from_be((row.dwLocalPort & 0xFFFF) as u16) != port {
+                    continue;
+                }
+                let addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                if addr.is_loopback() || addr.is_unspecified() {
+                    return Some(row.dwOwningPid);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_udp6_owner_pid(port: u16) -> Option<u32> {
+        let (aligned, byte_len) = query_iphelper_aligned(|ptr, size| unsafe {
+            GetExtendedUdpTable(ptr, size, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        })?;
+        if byte_len < std::mem::size_of::<MIB_UDP6TABLE_OWNER_PID>() {
+            return None;
+        }
+        // SAFETY: `aligned` is 8-byte aligned and bounds-checked against `byte_len`.
+        unsafe {
+            let table_ptr = aligned.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            if count == 0 {
+                return None;
+            }
+            let base_offset =
+                std::ptr::addr_of!((*table_ptr).table) as usize - table_ptr as usize;
+            let needed = base_offset
+                .checked_add(count.checked_mul(std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>())?)?;
+            if needed > byte_len {
+                return None;
+            }
+            let rows_ptr =
+                std::ptr::addr_of!((*table_ptr).table) as *const MIB_UDP6ROW_OWNER_PID;
+            let rows = std::slice::from_raw_parts(rows_ptr, count);
+            for row in rows {
+                if u16::from_be((row.dwLocalPort & 0xFFFF) as u16) != port {
+                    continue;
+                }
+                let addr = Ipv6Addr::from(row.ucLocalAddr);
+                if is_local_bind_v6(addr) {
+                    return Some(row.dwOwningPid);
+                }
             }
         }
         None
@@ -1272,6 +1427,7 @@ mod windows_impl {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
         fn MultiByteToWideChar(
             code_page: u32,
             flags: u32,
@@ -1280,6 +1436,38 @@ mod windows_impl {
             wide_char_str: *mut u16,
             wide_char_len: i32,
         ) -> i32;
+    }
+
+    /// Resolves the canonical Windows `System32` directory via Win32 `GetSystemDirectoryW`
+    /// so system utilities (`netsh.exe`, `cmd.exe`, `msiexec.exe`) are never resolved from CWD or `PATH`.
+    pub(crate) fn system32_dir() -> AppResult<PathBuf> {
+        let mut buf = vec![0u16; 260];
+        // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` WCHARs.
+        let mut len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if (len as usize) >= buf.len() {
+            buf.resize((len as usize) + 1, 0);
+            // SAFETY: Resized to the exact required length reported by `GetSystemDirectoryW`.
+            len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        }
+        if len == 0 || (len as usize) >= buf.len() {
+            return Err(AppError::Network(
+                "Не удалось определить системный каталог Windows System32".to_string(),
+            ));
+        }
+        let path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err(AppError::Network(
+                "GetSystemDirectoryW вернул некорректный путь System32".to_string(),
+            ));
+        }
+        Ok(path)
+    }
+
+    fn path_to_wide_null(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn decode_oem_console_bytes(bytes: &[u8]) -> String {
@@ -1313,20 +1501,115 @@ mod windows_impl {
         String::from_utf16_lossy(&wide[..(written as usize).min(wide.len())])
     }
 
+    #[derive(Default)]
+    struct UdpOffloadFlight {
+        in_flight: bool,
+        generation: u64,
+        last_result: bool,
+    }
+
+    fn udp_offload_flight() -> &'static (Mutex<UdpOffloadFlight>, Condvar) {
+        static FLIGHT: OnceLock<(Mutex<UdpOffloadFlight>, Condvar)> = OnceLock::new();
+        FLIGHT.get_or_init(|| (Mutex::new(UdpOffloadFlight::default()), Condvar::new()))
+    }
+
+    struct FlightResetGuard<'a> {
+        lock: &'a Mutex<UdpOffloadFlight>,
+        cvar: &'a Condvar,
+        result: bool,
+    }
+
+    impl Drop for FlightResetGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.last_result = self.result;
+            st.generation = st.generation.wrapping_add(1);
+            st.in_flight = false;
+            self.cvar.notify_all();
+        }
+    }
+
     pub fn is_windows_udp_offload_enabled() -> bool {
+        let (lock, cvar) = udp_offload_flight();
+        {
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if st.in_flight {
+                let observed_gen = st.generation;
+                while st.in_flight && st.generation == observed_gen {
+                    st = cvar.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                return st.last_result;
+            }
+            st.in_flight = true;
+        }
+
+        let mut guard = FlightResetGuard {
+            lock,
+            cvar,
+            result: false,
+        };
+        guard.result = probe_windows_udp_offload_once();
+        guard.result
+    }
+
+    fn probe_windows_udp_offload_once() -> bool {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(output) = std::process::Command::new("netsh")
+        const NETSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+        let Ok(sys32) = system32_dir() else {
+            return false;
+        };
+        let netsh_path = sys32.join("netsh.exe");
+
+        let Ok(mut child) = std::process::Command::new(&netsh_path)
+            .current_dir(&sys32)
             .args(["int", "udp", "show", "global"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .spawn()
         else {
             return false;
         };
-        if !output.status.success() {
+
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + NETSH_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
             return false;
         }
+
         // Decode console OEM codepage (handles Russian CP866, English, German, etc.).
-        let text = decode_oem_console_bytes(&output.stdout).to_lowercase();
+        let text = decode_oem_console_bytes(&stdout_bytes).to_lowercase();
         text.lines().any(|line| {
             let trimmed = line.trim();
             let is_offload_key = trimmed.contains("receive offload")
@@ -1340,43 +1623,65 @@ mod windows_impl {
     }
 
     pub fn disable_windows_udp_offload_elevated() -> AppResult<()> {
+        let sys32 = system32_dir()?;
+        let cmd_path = sys32.join("cmd.exe");
+        let netsh_path = sys32.join("netsh.exe");
+        let netsh_raw = netsh_path
+            .to_str()
+            .ok_or_else(|| AppError::Network("Некорректный путь к netsh.exe".to_string()))?;
+        let netsh_clean = netsh_raw.strip_prefix(r"\\?\").unwrap_or(netsh_raw);
+        if netsh_clean.contains('"') {
+            return Err(AppError::Network(
+                "Путь к netsh.exe содержит недопустимые символы".to_string(),
+            ));
+        }
+
         let verb = to_wide_null("runas");
-        let file = to_wide_null("cmd.exe");
-        // Set `uro` and `uso` independently so older Win11 builds without `uso` still disable `uro`.
-        let params = to_wide_null(
-            "/c netsh int udp set global uro=disabled & netsh int udp set global uso=disabled",
-        );
+        let file = path_to_wide_null(&cmd_path);
+        let dir = path_to_wide_null(&sys32);
+        let params = to_wide_null(&format!(
+            "/d /s /c \"\"{netsh_clean}\" int udp set global uro=disabled & \"{netsh_clean}\" int udp set global uso=disabled\""
+        ));
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
+            lpDirectory: PCWSTR(dir.as_ptr()),
             nShow: SW_HIDE.0,
             ..Default::default()
         };
         // SAFETY: All wide string pointers remain alive across `ShellExecuteExW`.
-        unsafe { ShellExecuteExW(&mut info) }
-            .map_err(|e| AppError::Network(format!("Не удалось запустить netsh от администратора: {e}")))?;
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+            AppError::Network(format!("Не удалось запустить netsh от администратора: {e}"))
+        })?;
 
-        if !info.hProcess.is_invalid() {
-            let _guard = ProcHandleGuard(info.hProcess);
-            // SAFETY: Valid process handle from `ShellExecuteExW`.
-            let wait = unsafe { WaitForSingleObject(info.hProcess, 15_000) };
-            if wait.0 != 0 {
-                return Err(AppError::Network(
-                    "Превышено время ожидания отключения UDP Offload (URO/USO)".to_string(),
-                ));
+        if info.hProcess.is_invalid() || info.hProcess.0.is_null() {
+            return Err(AppError::Network(
+                "Windows не вернула дескриптор процесса netsh".to_string(),
+            ));
+        }
+
+        let _guard = ProcHandleGuard(info.hProcess);
+        // SAFETY: Valid process handle from `ShellExecuteExW`.
+        let wait = unsafe { WaitForSingleObject(info.hProcess, 15_000) };
+        if wait != WAIT_OBJECT_0 {
+            if wait == WAIT_TIMEOUT {
+                let _ = unsafe { TerminateProcess(info.hProcess, 1) };
             }
-            let mut exit_code: u32 = 0;
-            if unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) }.is_ok()
-                && exit_code != 0
-                && is_windows_udp_offload_enabled()
-            {
-                return Err(AppError::Network(format!(
-                    "netsh завершился с кодом {exit_code}"
-                )));
-            }
+            return Err(AppError::Network(
+                "Превышено время ожидания отключения UDP Offload (URO/USO)".to_string(),
+            ));
+        }
+        let mut exit_code: u32 = 1;
+        unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) }.map_err(|e| {
+            AppError::Network(format!("Не удалось получить код завершения netsh: {e}"))
+        })?;
+        if exit_code != 0 {
+            return Err(AppError::Network(format!(
+                "netsh завершился с кодом {exit_code}"
+            )));
         }
         Ok(())
     }
@@ -1423,7 +1728,27 @@ mod tests {
         assert_eq!(build_stun_binding_request(&tx_id, 20).len(), 20);
         assert_eq!(build_stun_binding_request(&tx_id, 1200).len(), 1200);
         assert_eq!(build_stun_binding_request(&tx_id, 1350).len(), 1352);
-        assert_eq!(build_stun_binding_request(&tx_id, 1400).len(), 1400);
+        let pkt_1400 = build_stun_binding_request(&tx_id, 1400);
+        assert_eq!(pkt_1400.len(), 1400);
+
+        // Verify RFC 5389 TLV framing: SOFTWARE (0x8022) <= 64 bytes and padding chunks <= 512 bytes.
+        let attr_len = u16::from_be_bytes([pkt_1400[2], pkt_1400[3]]) as usize;
+        assert_eq!(20 + attr_len, 1400);
+        let mut pos = 20usize;
+        while pos < pkt_1400.len() {
+            let atype = u16::from_be_bytes([pkt_1400[pos], pkt_1400[pos + 1]]);
+            let alen = u16::from_be_bytes([pkt_1400[pos + 2], pkt_1400[pos + 3]]) as usize;
+            let padded = (alen + 3) & !3;
+            let tlv_total = 4 + padded;
+            if atype == STUN_ATTR_SOFTWARE {
+                assert!(tlv_total <= 64, "SOFTWARE TLV exceeded 64 bytes: {tlv_total}");
+            } else {
+                assert_eq!(atype, STUN_ATTR_PADDING_OPT);
+                assert!(tlv_total <= 512, "padding TLV exceeded 512 bytes: {tlv_total}");
+            }
+            pos += tlv_total;
+        }
+        assert_eq!(pos, 1400);
 
         // Construct a synthetic STUN Binding Success response with XOR-MAPPED-ADDRESS 203.0.113.5:54321
         let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
@@ -1471,6 +1796,21 @@ mod tests {
                 "  adapter: alias={:?} if_index={} virtual={} default_route={} ipv4={:?} dns={:?}",
                 a.alias, a.if_index, a.is_virtual, a.has_default_route, a.ipv4_addresses, a.dns_servers
             );
+        }
+
+        let sys32 = system32_dir().expect("system32_dir");
+        assert!(sys32.join("netsh.exe").is_file());
+
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp4");
+        let udp_port = udp.local_addr().unwrap().port();
+        let (owner_pid, _) = find_tcp_port_owner(udp_port).expect("find udp4 owner");
+        assert_eq!(owner_pid, std::process::id());
+        drop(udp);
+
+        if let Ok(tcp6) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let tcp6_port = tcp6.local_addr().unwrap().port();
+            let (owner6_pid, _) = find_tcp_port_owner(tcp6_port).expect("find tcp6 owner");
+            assert_eq!(owner6_pid, std::process::id());
         }
     }
 }

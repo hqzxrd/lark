@@ -102,11 +102,24 @@ struct GithubRelease {
 }
 
 fn build_http_client(proxy_port: Option<u16>, total_timeout: Duration) -> AppResult<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 10 {
+            return attempt.error("Превышено допустимое число HTTP-перенаправлений (макс. 10)");
+        }
+        if attempt.url().scheme() != "https" {
+            let bad_scheme = attempt.url().scheme().to_string();
+            return attempt.error(format!(
+                "Заблокировано небезопасное перенаправление на не-HTTPS схему '{bad_scheme}'"
+            ));
+        }
+        attempt.follow()
+    });
+
     let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(total_timeout)
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .redirect(redirect_policy);
 
     if let Some(port) = proxy_port {
         let proxy_url = format!("http://127.0.0.1:{port}");
@@ -266,12 +279,43 @@ fn select_proxifyre_windows_asset<'a>(
 
     let sha = chosen.and_then(|asset| {
         let expected_sha_name = format!("{}.sha256", asset.name);
-        assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(&expected_sha_name))
+        let expected_shasum_name = format!("{}.sha256sum", asset.name);
+        assets.iter().find(|a| {
+            a.name.eq_ignore_ascii_case(&expected_sha_name)
+                || a.name.eq_ignore_ascii_case(&expected_shasum_name)
+        })
     });
 
     (chosen, sha)
+}
+
+fn find_asset_checksum_file<'a>(
+    asset: &GithubAsset,
+    assets: &'a [GithubAsset],
+) -> Option<(&'a GithubAsset, bool)> {
+    let sha256_name = format!("{}.sha256", asset.name);
+    let sha256sum_name = format!("{}.sha256sum", asset.name);
+    if let Some(sidecar) = assets.iter().find(|a| {
+        a.name.eq_ignore_ascii_case(&sha256_name)
+            || a.name.eq_ignore_ascii_case(&sha256sum_name)
+    }) {
+        return Some((sidecar, true));
+    }
+
+    if let Some(manifest) = assets.iter().find(|a| {
+        matches!(
+            a.name.to_ascii_lowercase().as_str(),
+            "sha256sums"
+                | "sha256sums.txt"
+                | "sha256sum.txt"
+                | "checksums.txt"
+                | "checksums.sha256"
+        )
+    }) {
+        return Some((manifest, false));
+    }
+
+    None
 }
 
 fn parse_sha256_text(raw: &str) -> Option<String> {
@@ -282,6 +326,65 @@ fn parse_sha256_text(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_sha256_for_asset(
+    raw: &str,
+    asset_name: &str,
+    is_dedicated_sidecar: bool,
+) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mentions_asset = trimmed.split_whitespace().any(|tok| {
+            let cleaned = tok
+                .trim_matches(|c| matches!(c, '*' | '(' | ')' | ':' | '"' | '\''))
+                .trim_start_matches("./");
+            let leaf = Path::new(cleaned)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(cleaned);
+            leaf.eq_ignore_ascii_case(asset_name)
+        });
+        if mentions_asset {
+            if let Some(hex) = parse_sha256_text(trimmed) {
+                return Some(hex);
+            }
+        }
+    }
+
+    if is_dedicated_sidecar {
+        let non_empty_lines: Vec<&str> = raw
+            .lines()
+            .map(|l| l.trim().trim_start_matches('\u{FEFF}'))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if non_empty_lines.len() == 1 && non_empty_lines[0].split_whitespace().count() == 1 {
+            return parse_sha256_text(non_empty_lines[0]);
+        }
+    }
+
+    None
+}
+
+const STAMPLESS_GEODB_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+fn is_stampless_geodb_older_than(bin_dir: &Path, max_age: Duration) -> bool {
+    let geoip = bin_dir.join("geoip.metadb");
+    let geosite = bin_dir.join("geosite.dat");
+    if !geoip.is_file() || !geosite.is_file() {
+        return false;
+    }
+    let now = std::time::SystemTime::now();
+    [geoip, geosite].iter().any(|path| {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age)
+    })
 }
 
 pub fn check_geodb_installed_label(bin_dir: &Path) -> Option<String> {
@@ -318,6 +421,9 @@ pub async fn check_component_updates(
         Ok(rel) => {
             let latest = normalize_version_str(&rel.tag_name);
             let asset = select_mihomo_windows_asset(&rel.tag_name, &rel.assets);
+            let sha_url = asset
+                .and_then(|a| find_asset_checksum_file(a, &rel.assets))
+                .map(|(s, _)| s.browser_download_url.clone());
             ComponentVersionInfo {
                 id: "mihomo".to_string(),
                 installed_version: installed_mihomo.clone(),
@@ -326,7 +432,7 @@ pub async fn check_component_updates(
                 asset_name: asset.map(|a| a.name.clone()),
                 asset_size_bytes: asset.map(|a| a.size),
                 download_url: asset.map(|a| a.browser_download_url.clone()),
-                sha256_url: None,
+                sha256_url: sha_url,
                 release_url: rel.html_url,
                 error: if asset.is_none() {
                     Some("Не найден Windows x64 архив в последнем релизе mihomo".to_string())
@@ -405,9 +511,10 @@ pub async fn check_component_updates(
                 installed_geodb.is_none() || installed_geodb.as_deref() == Some("Частично");
             let geodb_outdated = match installed_geodb_tag.as_deref() {
                 Some(stamp) => !stamp.eq_ignore_ascii_case(rel.tag_name.trim()),
-                // Already installed locally without a stamp file (e.g. bundled release):
-                // only report an update if missing/partial or stamp differs.
-                None => false,
+                None => {
+                    !geodb_missing_or_partial
+                        && is_stampless_geodb_older_than(&bin_dir, STAMPLESS_GEODB_MAX_AGE)
+                }
             };
             ComponentVersionInfo {
                 id: "geodb".to_string(),
@@ -687,20 +794,19 @@ pub fn replace_file_with_retry(src: &Path, dst: &Path) -> AppResult<()> {
     while std::time::Instant::now() < deadline {
         #[cfg(windows)]
         {
+            use std::os::windows::ffi::OsStrExt;
             use windows::core::PCWSTR;
             use windows::Win32::Storage::FileSystem::{
                 MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
             };
             let src_w: Vec<u16> = src
                 .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
+                .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
             let dst_w: Vec<u16> = dst
                 .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
+                .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
             if unsafe {
@@ -757,6 +863,58 @@ pub fn replace_file_with_retry(src: &Path, dst: &Path) -> AppResult<()> {
     )))
 }
 
+async fn verify_release_asset_sha256(
+    asset: &GithubAsset,
+    release_assets: &[GithubAsset],
+    actual_sha: &str,
+    active_proxy_port: Option<u16>,
+    label: &str,
+) -> AppResult<()> {
+    if let Some(expected_sha) = parse_github_asset_sha256(asset) {
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(AppError::Validation(format!(
+                "Контрольная сумма SHA-256 {label} не совпала. Обновление отменено."
+            )));
+        }
+        info!("Verified {label} SHA-256 via release digest ({actual_sha})");
+        return Ok(());
+    }
+
+    if let Some((sha_asset, is_sidecar)) = find_asset_checksum_file(asset, release_assets) {
+        let sha_txt = fetch_text_small(&sha_asset.browser_download_url, active_proxy_port).await?;
+        let expected_sha =
+            parse_sha256_for_asset(&sha_txt, &asset.name, is_sidecar).ok_or_else(|| {
+                AppError::Validation(format!(
+                    "Не удалось прочитать контрольную сумму SHA-256 для {label} из '{}'",
+                    sha_asset.name
+                ))
+            })?;
+        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(AppError::Validation(format!(
+                "Контрольная сумма SHA-256 {label} не совпала. Обновление отменено."
+            )));
+        }
+        info!(
+            "Verified {label} SHA-256 via '{}' ({actual_sha})",
+            sha_asset.name
+        );
+        return Ok(());
+    }
+
+    if asset
+        .digest
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty())
+    {
+        return Err(AppError::Validation(format!(
+            "Неподдерживаемый или повреждённый формат контрольной суммы GitHub для {label}"
+        )));
+    }
+
+    tracing::warn!("Release for {label} did not publish a SHA-256 digest or checksum asset");
+    Ok(())
+}
+
 /// Downloads latest `MetaCubeX/mihomo` release, verifies `mihomo -v`, and returns
 /// `(staged_exe_path, detected_version)`. Caller stops running mihomo and atomically swaps it in.
 pub async fn download_and_stage_mihomo<F>(
@@ -793,15 +951,17 @@ where
     )
     .await?;
 
-    if let Some(expected_sha) = parse_github_asset_sha256(asset) {
-        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-            let _ = fs::remove_file(&zip_path);
-            return Err(AppError::Validation(
-                "Контрольная сумма SHA-256 архива mihomo не совпала. Обновление отменено."
-                    .to_string(),
-            ));
-        }
-        info!("Verified mihomo release archive SHA-256 ({actual_sha})");
+    if let Err(err) = verify_release_asset_sha256(
+        asset,
+        &rel.assets,
+        &actual_sha,
+        active_proxy_port,
+        "архива mihomo",
+    )
+    .await
+    {
+        let _ = fs::remove_file(&zip_path);
+        return Err(err);
     }
 
     on_progress(ComponentProgressEvent {
@@ -833,7 +993,13 @@ where
     .map_err(|e| AppError::Mihomo(format!("Ошибка проверки mihomo -v: {e}")))?;
 
     match probed {
-        Ok((version, _)) => {
+        Ok((version, meets_min)) => {
+            if !meets_min {
+                let _ = fs::remove_file(&staged_exe);
+                return Err(AppError::Validation(format!(
+                    "Скачанная версия mihomo ({version}) ниже минимально требуемой 1.19.34. Обновление отменено."
+                )));
+            }
             info!("Staged verified mihomo {version} at '{}'", staged_exe.display());
             Ok((staged_exe, version))
         }
@@ -928,13 +1094,18 @@ where
     Ok((installer_path, is_msi, normalize_version_str(&rel.tag_name)))
 }
 
-/// Runs a downloaded ProxiFyre `.msi` (via `msiexec /i ... /passive /norestart`) or
+/// Runs a downloaded ProxiFyre `.msi` (via `<System32>\msiexec.exe /i ... /passive /norestart`) or
 /// `-setup.exe` with Windows UAC elevation and waits cleanly for completion.
 #[cfg(windows)]
 pub fn run_elevated_proxifyre_installer(installer_path: &Path, is_msi: bool) -> AppResult<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -942,34 +1113,51 @@ pub fn run_elevated_proxifyre_installer(installer_path: &Path, is_msi: bool) -> 
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let raw_str = installer_path
-        .to_str()
-        .ok_or_else(|| AppError::Storage("Некорректный путь к установщику ProxiFyre".to_string()))?;
-    let clean_path = raw_str.strip_prefix(r"\\?\").unwrap_or(raw_str);
+    fn path_to_wide_null(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
 
-    let (file_str, params_str) = if is_msi {
-        (
-            "msiexec.exe".to_string(),
-            format!("/i \"{clean_path}\" /passive /norestart"),
-        )
+    if !installer_path.is_absolute() {
+        return Err(AppError::Validation(
+            "Путь к установщику ProxiFyre должен быть абсолютным".to_string(),
+        ));
+    }
+
+    let sys32 = crate::infra::network::system32_dir()?;
+    let (file_w, params_w, has_params) = if is_msi {
+        let raw_str = installer_path.to_str().ok_or_else(|| {
+            AppError::Storage("Некорректный путь к установщику ProxiFyre".to_string())
+        })?;
+        let clean_path = raw_str.strip_prefix(r"\\?\").unwrap_or(raw_str);
+        if clean_path.contains('"') {
+            return Err(AppError::Validation(
+                "Путь к установщику ProxiFyre содержит недопустимые символы".to_string(),
+            ));
+        }
+        let msiexec_path = sys32.join("msiexec.exe");
+        let params = format!("/i \"{clean_path}\" /passive /norestart");
+        (path_to_wide_null(&msiexec_path), to_wide_null(&params), true)
     } else {
-        (clean_path.to_string(), String::new())
+        (path_to_wide_null(installer_path), Vec::new(), false)
     };
 
     let verb_w = to_wide_null("runas");
-    let file_w = to_wide_null(&file_str);
-    let params_w = to_wide_null(&params_str);
+    let dir_w = path_to_wide_null(&sys32);
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: PCWSTR(verb_w.as_ptr()),
         lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: if params_str.is_empty() {
-            PCWSTR::null()
-        } else {
+        lpParameters: if has_params {
             PCWSTR(params_w.as_ptr())
+        } else {
+            PCWSTR::null()
         },
+        lpDirectory: PCWSTR(dir_w.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -994,15 +1182,28 @@ pub fn run_elevated_proxifyre_installer(installer_path: &Path, is_msi: bool) -> 
 
     // Wait up to 5 minutes for MSI / online prerequisite installer to finish.
     let wait_res = unsafe { WaitForSingleObject(sei.hProcess, 300_000) };
+    if wait_res != WAIT_OBJECT_0 {
+        let still_running = if wait_res == WAIT_TIMEOUT {
+            if unsafe { TerminateProcess(sei.hProcess, 1) }.is_ok() {
+                unsafe { WaitForSingleObject(sei.hProcess, 5_000) != WAIT_OBJECT_0 }
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        let _ = unsafe { CloseHandle(sei.hProcess) };
+        return Err(AppError::Interceptor(if still_running {
+            "Превышено время ожидания завершения установщика ProxiFyre (установщик ещё активен; перезапуск службы отменён).".to_string()
+        } else {
+            "Превышено время ожидания завершения установщика ProxiFyre (установка прервана по таймауту).".to_string()
+        }));
+    }
+
     let mut exit_code: u32 = 1;
     let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) }.is_ok();
     let _ = unsafe { CloseHandle(sei.hProcess) };
 
-    if wait_res != WAIT_OBJECT_0 {
-        return Err(AppError::Interceptor(
-            "Превышено время ожидания завершения установщика ProxiFyre".to_string(),
-        ));
-    }
     if !got_code {
         return Err(AppError::Interceptor(
             "Не удалось получить код завершения установщика ProxiFyre".to_string(),
@@ -1057,7 +1258,7 @@ where
     let _ = fs::remove_file(&tmp_geoip);
     let _ = fs::remove_file(&tmp_geosite);
 
-    let (sz1, _) = download_file_with_progress(
+    let (sz1, actual_sha1) = download_file_with_progress(
         &geoip_asset.browser_download_url,
         &tmp_geoip,
         active_proxy_port,
@@ -1070,8 +1271,20 @@ where
         let _ = fs::remove_file(&tmp_geoip);
         return Err(AppError::Validation("Скачанный geoip.metadb слишком мал или повреждён".to_string()));
     }
+    if let Err(err) = verify_release_asset_sha256(
+        geoip_asset,
+        &rel.assets,
+        &actual_sha1,
+        active_proxy_port,
+        "geoip.metadb",
+    )
+    .await
+    {
+        let _ = fs::remove_file(&tmp_geoip);
+        return Err(err);
+    }
 
-    let (sz2, _) = download_file_with_progress(
+    let (sz2, actual_sha2) = download_file_with_progress(
         &geosite_asset.browser_download_url,
         &tmp_geosite,
         active_proxy_port,
@@ -1084,6 +1297,19 @@ where
         let _ = fs::remove_file(&tmp_geoip);
         let _ = fs::remove_file(&tmp_geosite);
         return Err(AppError::Validation("Скачанный geosite.dat слишком мал или повреждён".to_string()));
+    }
+    if let Err(err) = verify_release_asset_sha256(
+        geosite_asset,
+        &rel.assets,
+        &actual_sha2,
+        active_proxy_port,
+        "geosite.dat",
+    )
+    .await
+    {
+        let _ = fs::remove_file(&tmp_geoip);
+        let _ = fs::remove_file(&tmp_geosite);
+        return Err(err);
     }
 
     on_progress(ComponentProgressEvent {
@@ -1228,6 +1454,44 @@ mod tests {
         assert!(replace_file_with_retry(&missing, &dst).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"NEW");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_sidecar_and_manifest_sha256_and_stampless_geodb_age() {
+        let assets = vec![
+            mk_asset("geoip.metadb"),
+            mk_asset("geoip.metadb.sha256sum"),
+            mk_asset("geosite.dat"),
+            mk_asset("checksums.txt"),
+        ];
+        let (sidecar, is_sidecar) = find_asset_checksum_file(&assets[0], &assets).unwrap();
+        assert!(is_sidecar);
+        assert_eq!(sidecar.name, "geoip.metadb.sha256sum");
+
+        let (manifest, is_sidecar_m) = find_asset_checksum_file(&assets[2], &assets).unwrap();
+        assert!(!is_sidecar_m);
+        assert_eq!(manifest.name, "checksums.txt");
+
+        let h1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let h2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let manifest_txt = format!("{h1}  geoip.metadb\n{h2} *geosite.dat\n");
+        assert_eq!(
+            parse_sha256_for_asset(&manifest_txt, "geosite.dat", false).as_deref(),
+            Some(h2)
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&format!("{h1}\n"), "geoip.metadb", true).as_deref(),
+            Some(h1)
+        );
+
+        let dir = std::env::temp_dir().join(format!("lark-geodb-age-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("geoip.metadb"), b"geoip").unwrap();
+        fs::write(dir.join("geosite.dat"), b"geosite").unwrap();
+        assert!(!is_stampless_geodb_older_than(&dir, STAMPLESS_GEODB_MAX_AGE));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(is_stampless_geodb_older_than(&dir, Duration::from_millis(1)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

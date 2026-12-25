@@ -9,6 +9,11 @@ use crate::app::state::AppState;
 static EXITING: AtomicBool = AtomicBool::new(false);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Returns `true` once application shutdown has been initiated.
+pub fn is_exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
+
 /// Initiates a clean, idempotent asynchronous shutdown and exits the application.
 /// Multiple concurrent close/quit triggers are coalesced into a single shutdown sequence.
 pub fn request_app_exit(app: &AppHandle) {
@@ -37,6 +42,9 @@ pub fn request_app_exit(app: &AppHandle) {
 /// thread never blocks or leaves a hidden zombie process.
 pub fn handle_window_event(app: &AppHandle, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
+        if is_exiting() {
+            return;
+        }
         let minimize = app
             .try_state::<AppState>()
             .map(|st| st.orchestrator.try_minimize_to_tray())

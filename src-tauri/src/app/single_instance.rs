@@ -108,21 +108,82 @@ pub fn acquire_or_focus_existing() -> Option<SingleInstanceGuard> {
 
 #[cfg(windows)]
 mod windows_impl {
+    use core::ffi::c_void;
+
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
         WAIT_OBJECT_0, WIN32_ERROR,
     };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-        INFINITE,
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
+        WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
     };
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     use super::SingleInstanceGuard;
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
     const DEFAULT_MUTEX_NAME: &str = "Local\\LarkDesktopClientSingleInstanceV1";
     const ASFW_ANY: u32 = u32::MAX;
+    const SDDL_REVISION_1: u32 = 1;
+
+    pub(super) struct LocalAllocGuard(*mut c_void);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Memory was allocated by Win32 SDDL/SID conversion APIs via `LocalAlloc`.
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedEventHandle(usize);
+
+    impl Drop for OwnedEventHandle {
+        fn drop(&mut self) {
+            let h = HANDLE(self.0 as *mut c_void);
+            if !h.is_invalid() && !h.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -139,10 +200,108 @@ mod windows_impl {
         (DEFAULT_MUTEX_NAME.to_string(), false)
     }
 
-    fn create_show_event(event_name: &str) -> Option<usize> {
+    fn current_user_sid_string() -> Option<String> {
+        let mut token = HANDLE::default();
+        // SAFETY: Querying our own process token with `TOKEN_QUERY`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 || needed > 64 * 1024 {
+            return None;
+        }
+
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut aligned = vec![0u64; words];
+        let cap = (words * std::mem::size_of::<u64>()) as u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(aligned.as_mut_ptr() as *mut c_void),
+                cap,
+                &mut needed,
+            )
+        }
+        .ok()?;
+
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        // SAFETY: `aligned` is 8-byte aligned and populated by `GetTokenInformation(TokenUser)`.
+        let sid_ptr = unsafe { (*(aligned.as_ptr() as *const TOKEN_USER)).User.Sid.0 };
+        if sid_ptr.is_null() {
+            return None;
+        }
+
+        let mut str_sid_ptr: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid_ptr` points into live `aligned`; `str_sid_ptr` is freed via `LocalFree`.
+        let ok = unsafe { ConvertSidToStringSidW(sid_ptr, &mut str_sid_ptr) };
+        if ok == 0 || str_sid_ptr.is_null() {
+            return None;
+        }
+        let _sid_mem = LocalAllocGuard(str_sid_ptr as *mut c_void);
+
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while len < 256 && *str_sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(str_sid_ptr, len);
+            let sid = String::from_utf16_lossy(slice);
+            if sid.starts_with("S-1-")
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                Some(sid)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub(super) fn build_show_event_security_descriptor() -> Option<LocalAllocGuard> {
+        let user_sid = current_user_sid_string()?;
+        // Grant SY and BA full access, grant current user's SID `SYNCHRONIZE | EVENT_MODIFY_STATE`
+        // (`0x00100002`), and set Medium Mandatory Label (`S:(ML;;NW;;;ME)`) so a non-elevated
+        // second launch can signal an elevated primary instance minimized to tray.
+        let sddl =
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{user_sid})S:(ML;;NW;;;ME)");
+        let sddl_wide = to_wide_null(&sddl);
+        let mut sd_ptr: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_ptr.is_null() {
+            return None;
+        }
+        Some(LocalAllocGuard(sd_ptr))
+    }
+
+    pub(super) fn create_show_event(event_name: &str) -> Option<usize> {
         let wide = to_wide_null(event_name);
+        let sd_guard = build_show_event_security_descriptor();
         // Auto-reset event (`manual_reset = false`, `initial_state = false`).
-        let ev = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        let ev = if let Some(ref sd) = sd_guard {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            unsafe { CreateEventW(Some(&sa), false, false, PCWSTR(wide.as_ptr())) }
+                .or_else(|_| unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) })
+                .ok()?
+        } else {
+            unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?
+        };
         if ev.is_invalid() || ev.0.is_null() {
             return None;
         }
@@ -213,7 +372,7 @@ mod windows_impl {
         })
     }
 
-    fn signal_existing_instance(event_name: &str) {
+    pub(super) fn signal_existing_instance(event_name: &str) {
         // Grant the existing process foreground-window focus permission before signaling it.
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -234,14 +393,18 @@ mod windows_impl {
         event_name: String,
         app_handle: tauri::AppHandle,
     ) {
+        // Wrap precreated handle in RAII `OwnedEventHandle` before spawning so even if
+        // `Builder::spawn` fails (`Err`), dropping the closure closes the Win32 event handle.
+        let precreated_guard = precreated_event.map(OwnedEventHandle);
         let _ = std::thread::Builder::new()
             .name("lark-single-instance".to_string())
             .spawn(move || {
-                let raw = precreated_event.or_else(|| create_show_event(&event_name));
-                let Some(raw) = raw else {
+                let Some(ev_guard) = precreated_guard
+                    .or_else(|| create_show_event(&event_name).map(OwnedEventHandle))
+                else {
                     return;
                 };
-                let ev = HANDLE(raw as *mut core::ffi::c_void);
+                let ev = HANDLE(ev_guard.0 as *mut c_void);
                 if ev.is_invalid() || ev.0.is_null() {
                     return;
                 }
@@ -256,10 +419,35 @@ mod windows_impl {
                         crate::app::tray::show_main_window(&handle_for_main);
                     });
                 }
-
-                unsafe {
-                    let _ = CloseHandle(ev);
-                }
             });
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows_impl::{
+        build_show_event_security_descriptor, create_show_event, signal_existing_instance,
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    #[test]
+    fn creates_show_event_with_medium_il_sddl_and_signals_it() {
+        assert!(
+            build_show_event_security_descriptor().is_some(),
+            "SDDL security descriptor for single-instance show event must build cleanly"
+        );
+        let name = format!(
+            "Local\\LarkSingleInstanceTestEvent_{}",
+            std::process::id()
+        );
+        let raw = create_show_event(&name).expect("create show event");
+        let h = HANDLE(raw as *mut core::ffi::c_void);
+        signal_existing_instance(&name);
+        let wait = unsafe { WaitForSingleObject(h, 500) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        assert_eq!(wait, WAIT_OBJECT_0);
     }
 }
