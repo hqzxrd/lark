@@ -29,6 +29,14 @@ const EXCLUDED_SYSTEM_BINARIES: &[&str] = &[
 const ICON_CACHE_MAX_ENTRIES: usize = 1024;
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
+fn evict_half_entries<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let remove_count = (map.len() / 2).max(1);
+    let keys: Vec<K> = map.keys().take(remove_count).cloned().collect();
+    for k in keys {
+        map.remove(&k);
+    }
+}
+
 fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -36,7 +44,7 @@ fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
 fn cache_insert_icon(cache_key: String, value: Option<String>) {
     if let Ok(mut guard) = icon_cache().lock() {
         if guard.len() >= ICON_CACHE_MAX_ENTRIES && !guard.contains_key(&cache_key) {
-            guard.clear();
+            evict_half_entries(&mut guard);
         }
         guard.insert(cache_key, value);
     }
@@ -286,8 +294,8 @@ mod windows_impl {
     };
 
     use super::{
-        cache_insert_icon, file_name_stem, icon_cache, is_excluded_system_binary,
-        normalize_target_for_path, parse_msix_family_from_path,
+        cache_insert_icon, evict_half_entries, file_name_stem, icon_cache,
+        is_excluded_system_binary, normalize_target_for_path, parse_msix_family_from_path,
     };
     use crate::core::error::{AppError, AppResult};
     use crate::core::models::RunningProcessInfo;
@@ -308,9 +316,8 @@ mod windows_impl {
 
     impl Drop for OwnedBitmap {
         fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: `self.0` was returned by `IShellItemImageFactory::GetImage` and must be
-                // released with `DeleteObject`.
+            if !self.0.is_invalid() && !self.0 .0.is_null() {
+                // SAFETY: `self.0` is an owned GDI bitmap handle and must be released with `DeleteObject`.
                 let _ = unsafe { DeleteObject(HGDIOBJ(self.0 .0)) };
             }
         }
@@ -384,31 +391,37 @@ mod windows_impl {
 
                             if !is_excluded_system_binary(&path_file_name) {
                                 let has_sockets = active_socket_pids.contains(&pid);
-                                let elevated = is_process_elevated_or_protected(proc_handle.0);
-                                let pfn = query_package_family_name(proc_handle.0)
-                                    .or_else(|| parse_msix_family_from_path(&full_path));
-
                                 let key = full_path.to_ascii_lowercase();
-                                dedup
-                                    .entry(key)
-                                    .and_modify(|existing| {
-                                        if has_sockets && !existing.has_active_sockets {
-                                            existing.pid = pid;
-                                        }
-                                        existing.has_active_sockets |= has_sockets;
-                                        existing.is_elevated_or_protected |= elevated;
-                                        if existing.package_family_name.is_none() {
-                                            existing.package_family_name = pfn.clone();
-                                        }
-                                    })
-                                    .or_insert(DedupProcessEntry {
-                                        pid,
-                                        name: path_file_name,
-                                        executable_path: full_path,
-                                        package_family_name: pfn,
-                                        has_active_sockets: has_sockets,
-                                        is_elevated_or_protected: elevated,
-                                    });
+
+                                if let Some(existing) = dedup.get_mut(&key) {
+                                    if has_sockets && !existing.has_active_sockets {
+                                        existing.pid = pid;
+                                    }
+                                    existing.has_active_sockets |= has_sockets;
+                                    if !existing.is_elevated_or_protected {
+                                        existing.is_elevated_or_protected =
+                                            is_process_elevated_or_protected(proc_handle.0);
+                                    }
+                                    if existing.package_family_name.is_none() {
+                                        existing.package_family_name =
+                                            query_package_family_name(proc_handle.0);
+                                    }
+                                } else {
+                                    let elevated = is_process_elevated_or_protected(proc_handle.0);
+                                    let pfn = query_package_family_name(proc_handle.0)
+                                        .or_else(|| parse_msix_family_from_path(&full_path));
+                                    dedup.insert(
+                                        key,
+                                        DedupProcessEntry {
+                                            pid,
+                                            name: path_file_name,
+                                            executable_path: full_path,
+                                            package_family_name: pfn,
+                                            has_active_sockets: has_sockets,
+                                            is_elevated_or_protected: elevated,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -698,7 +711,10 @@ mod windows_impl {
                         continue;
                     }
                     let remote = Ipv6Addr::from(row.ucRemoteAddr);
-                    if !remote.is_loopback() && !remote.is_unspecified() {
+                    let is_mapped_local = remote
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified());
+                    if !remote.is_loopback() && !remote.is_unspecified() && !is_mapped_local {
                         out.insert(row.dwOwningPid);
                     }
                 }
@@ -738,7 +754,7 @@ mod windows_impl {
                 let rows_ptr = std::ptr::addr_of!((*table_ptr).table) as *const MIB_UDPROW_OWNER_PID;
                 let rows = std::slice::from_raw_parts(rows_ptr, count);
                 for row in rows {
-                    if row.dwLocalPort == 0 {
+                    if (row.dwLocalPort & 0xFFFF) == 0 {
                         continue;
                     }
                     let local = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
@@ -783,11 +799,14 @@ mod windows_impl {
                     std::ptr::addr_of!((*table_ptr).table) as *const MIB_UDP6ROW_OWNER_PID;
                 let rows = std::slice::from_raw_parts(rows_ptr, count);
                 for row in rows {
-                    if row.dwLocalPort == 0 {
+                    if (row.dwLocalPort & 0xFFFF) == 0 {
                         continue;
                     }
                     let local = Ipv6Addr::from(row.ucLocalAddr);
-                    if !local.is_loopback() {
+                    let is_mapped_local = local
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified());
+                    if !local.is_loopback() && !is_mapped_local {
                         out.insert(row.dwOwningPid);
                     }
                 }
@@ -830,13 +849,65 @@ mod windows_impl {
         None
     }
 
-    /// Reads `FileDescription` -> `ProductName` from Win32 version resources, falling back to
-    /// the executable filename stem.
+    const FRIENDLY_NAME_CACHE_MAX_ENTRIES: usize = 1024;
+
+    #[derive(Clone, Hash, PartialEq, Eq)]
+    struct FriendlyNameCacheKey {
+        lower_path: String,
+        file_len: u64,
+        modified_nanos: u128,
+    }
+
+    fn friendly_name_cache(
+    ) -> &'static std::sync::Mutex<HashMap<FriendlyNameCacheKey, Option<String>>> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<FriendlyNameCacheKey, Option<String>>>,
+        > = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    /// Reads `FileDescription` -> `ProductName` from Win32 version resources (backed by a
+    /// bounded cache keyed by lowercase path + file size + mtime), falling back to the filename stem.
     fn extract_friendly_name(path: &str, fallback_name: &str) -> String {
-        if let Some(name) = query_version_resource_name(path) {
+        if let Some(name) = query_version_resource_name_cached(path) {
             return name;
         }
         file_name_stem(path, fallback_name)
+    }
+
+    fn query_version_resource_name_cached(path: &str) -> Option<String> {
+        let (file_len, modified_nanos) = match std::fs::metadata(path) {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (meta.len(), nanos)
+            }
+            Err(_) => (0, 0),
+        };
+        let key = FriendlyNameCacheKey {
+            lower_path: path.trim().to_ascii_lowercase(),
+            file_len,
+            modified_nanos,
+        };
+
+        if let Ok(guard) = friendly_name_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+
+        let resolved = query_version_resource_name(path);
+        if let Ok(mut guard) = friendly_name_cache().lock() {
+            if guard.len() >= FRIENDLY_NAME_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+                evict_half_entries(&mut guard);
+            }
+            guard.insert(key, resolved.clone());
+        }
+        resolved
     }
 
     fn slice_within_block<'a>(
@@ -1053,26 +1124,136 @@ mod windows_impl {
         None
     }
 
+    #[cfg_attr(target_arch = "x86", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct RawShFileInfoW {
+        h_icon: *mut c_void,
+        i_icon: i32,
+        dw_attributes: u32,
+        sz_display_name: [u16; 260],
+        sz_type_name: [u16; 80],
+    }
+
+    #[repr(C)]
+    struct RawIconInfo {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFileInfoW(
+            psz_path: *const u16,
+            dw_file_attributes: u32,
+            psfi: *mut RawShFileInfoW,
+            cb_file_info: u32,
+            u_flags: u32,
+        ) -> usize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetIconInfo(h_icon: *mut c_void, piconinfo: *mut RawIconInfo) -> i32;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
+    }
+
+    struct OwnedIcon(*mut c_void);
+
+    impl Drop for OwnedIcon {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `SHGetFileInfoW(SHGFI_ICON)` and must be freed via `DestroyIcon`.
+                let _ = unsafe { DestroyIcon(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
     fn extract_icon_on_sta_thread(path: &str) -> Option<String> {
-        const MAX_ICON_DIMENSION: i32 = 4096;
         let wide_path = to_wide_null(path);
 
         // SAFETY: COM STA is active on this thread and `wide_path` is NUL-terminated UTF-16.
-        let factory: IShellItemImageFactory = unsafe {
+        let factory_res: windows::core::Result<IShellItemImageFactory> = unsafe {
             SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None::<&IBindCtx>)
+        };
+        if let Ok(factory) = factory_res {
+            let target_size = SIZE { cx: 32, cy: 32 };
+            let flags_primary = SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0);
+            if let Ok(hbitmap_raw) = unsafe { factory.GetImage(target_size, flags_primary) }
+                .or_else(|_| unsafe { factory.GetImage(target_size, SIIGBF_RESIZETOFIT) })
+            {
+                if let Some(png) = hbitmap_to_png_data_url(hbitmap_raw) {
+                    return Some(png);
+                }
+            }
         }
-        .ok()?;
 
-        let target_size = SIZE { cx: 32, cy: 32 };
-        let flags_primary = SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0);
+        // Fallback for restricted paths (such as `C:\Program Files\WindowsApps\...` returning
+        // `E_ACCESSDENIED` to `SHCreateItemFromParsingName`): try `SHGetFileInfoW` directly,
+        // then with `SHGFI_USEFILEATTRIBUTES` so an icon is always resolved and `HICON` destroyed.
+        extract_icon_via_shgetfileinfo(&wide_path)
+    }
 
-        // SAFETY: `factory` is a valid COM `IShellItemImageFactory` interface pointer.
-        // Try `SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK` first, falling back to `SIIGBF_RESIZETOFIT`
-        // for MSIX/WindowsApps executables whose shell item resolves via package icon fallback.
-        let hbitmap_raw = unsafe { factory.GetImage(target_size, flags_primary) }
-            .or_else(|_| unsafe { factory.GetImage(target_size, SIIGBF_RESIZETOFIT) })
-            .ok()?;
-        if hbitmap_raw.is_invalid() {
+    fn extract_icon_via_shgetfileinfo(wide_path: &[u16]) -> Option<String> {
+        const SHGFI_ICON: u32 = 0x0000_0100;
+        const SHGFI_LARGEICON: u32 = 0x0000_0000;
+        const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+
+        for (attrs, flags) in [
+            (0u32, SHGFI_ICON | SHGFI_LARGEICON),
+            (
+                FILE_ATTRIBUTE_NORMAL,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            ),
+        ] {
+            let mut shfi = RawShFileInfoW {
+                h_icon: std::ptr::null_mut(),
+                i_icon: 0,
+                dw_attributes: 0,
+                sz_display_name: [0; 260],
+                sz_type_name: [0; 80],
+            };
+            // SAFETY: `wide_path` is NUL-terminated UTF-16 and `shfi` matches `SHFILEINFOW`.
+            let rc = unsafe {
+                SHGetFileInfoW(
+                    wide_path.as_ptr(),
+                    attrs,
+                    &mut shfi,
+                    std::mem::size_of::<RawShFileInfoW>() as u32,
+                    flags,
+                )
+            };
+            if rc != 0 && !shfi.h_icon.is_null() {
+                let icon_guard = OwnedIcon(shfi.h_icon);
+                let mut icon_info = RawIconInfo {
+                    f_icon: 0,
+                    x_hotspot: 0,
+                    y_hotspot: 0,
+                    hbm_mask: std::ptr::null_mut(),
+                    hbm_color: std::ptr::null_mut(),
+                };
+                // SAFETY: `icon_guard.0` is a valid `HICON`; `GetIconInfo` allocates fresh bitmaps
+                // for `hbm_mask` and `hbm_color` which are immediately wrapped in `OwnedBitmap`.
+                if unsafe { GetIconInfo(icon_guard.0, &mut icon_info) } != 0 {
+                    let _mask_guard = OwnedBitmap(HBITMAP(icon_info.hbm_mask));
+                    if !icon_info.hbm_color.is_null() {
+                        if let Some(png) = hbitmap_to_png_data_url(HBITMAP(icon_info.hbm_color)) {
+                            return Some(png);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn hbitmap_to_png_data_url(hbitmap_raw: HBITMAP) -> Option<String> {
+        const MAX_ICON_DIMENSION: i32 = 4096;
+        if hbitmap_raw.is_invalid() || hbitmap_raw.0.is_null() {
             return None;
         }
         let hbitmap = OwnedBitmap(hbitmap_raw);

@@ -1,12 +1,13 @@
 import { memo, useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, X } from "@phosphor-icons/react";
 import type { EnrichedConnection } from "@/shared/api/types";
-import { formatBytes, getInitials } from "@/shared/lib/format";
+import { formatBytes, formatHostPort, getInitials } from "@/shared/lib/format";
 import { Badge, type BadgeTone } from "@/shared/ui/Badge";
 import { Tooltip } from "@/shared/ui/Tooltip";
 
 interface ConnectionRowProps {
   connection: EnrichedConnection;
+  appIcon?: string | null;
   onClose: (id: string) => void;
 }
 
@@ -30,19 +31,16 @@ function resolveRoute(conn: EnrichedConnection): {
   return { label: conn.rule || "—", tone: "neutral" };
 }
 
-function formatHostPort(host: string, port: string): string {
-  if (!port) return host || "—";
-  if (!host) return `:${port}`;
-  return host.includes(":") && !host.startsWith("[")
-    ? `[${host}]:${port}`
-    : `${host}:${port}`;
-}
-
 function areConnectionPropsEqual(
   prev: ConnectionRowProps,
   next: ConnectionRowProps
 ): boolean {
   if (prev.onClose !== next.onClose) return false;
+  const prevIcon =
+    prev.appIcon !== undefined ? prev.appIcon : prev.connection.appIcon;
+  const nextIcon =
+    next.appIcon !== undefined ? next.appIcon : next.connection.appIcon;
+  if (prevIcon !== nextIcon) return false;
   const a = prev.connection;
   const b = next.connection;
   if (a === b) return true;
@@ -57,7 +55,6 @@ function areConnectionPropsEqual(
     a.network !== b.network ||
     a.rule !== b.rule ||
     a.appName !== b.appName ||
-    a.appIcon !== b.appIcon ||
     a.sourceProcess !== b.sourceProcess ||
     a.inboundName !== b.inboundName
   ) {
@@ -74,12 +71,14 @@ function areConnectionPropsEqual(
 
 export const ConnectionRow = memo(function ConnectionRow({
   connection,
+  appIcon,
   onClose,
 }: ConnectionRowProps) {
+  const resolvedIcon = appIcon !== undefined ? appIcon : connection.appIcon;
   const [iconFailed, setIconFailed] = useState(false);
   useEffect(() => {
     setIconFailed(false);
-  }, [connection.appIcon]);
+  }, [resolvedIcon]);
 
   const chains = connection.chains ?? [];
   const destHost =
@@ -102,9 +101,9 @@ export const ConnectionRow = memo(function ConnectionRow({
           }
         >
           <div className="flex min-w-0 items-center gap-2">
-            {connection.appIcon && !iconFailed ? (
+            {resolvedIcon && !iconFailed ? (
               <img
-                src={connection.appIcon}
+                src={resolvedIcon}
                 alt=""
                 onError={() => setIconFailed(true)}
                 className="h-5 w-5 shrink-0 rounded object-contain"

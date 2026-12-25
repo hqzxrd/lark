@@ -1,13 +1,13 @@
 {
   "name": "lark",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r=Bun.spawnSync([process.execPath,'x','vite'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "dev:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','vite'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "build": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r1=Bun.spawnSync([process.execPath,'x','tsc','--noEmit'],{env,stdio:['inherit','inherit','inherit']}); if(r1.exitCode!==0) process.exit(r1.exitCode ?? 1); const r2=Bun.spawnSync([process.execPath,'x','vite','build'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r2.exitCode ?? 1);\"",
-    "build:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r1=Bun.spawnSync([process.execPath,'x','tsc','--noEmit'],{env,stdio:['inherit','inherit','inherit']}); if(r1.exitCode!==0) process.exit(r1.exitCode ?? 1); const r2=Bun.spawnSync([process.execPath,'x','vite','build'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r2.exitCode ?? 1);\"",
+    "build:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r1=Bun.spawnSync([process.execPath,'x','tsc','--noEmit'],{env,stdio:['inherit','inherit','inherit']}); if(r1.exitCode!==0) process.exit(r1.exitCode ?? 1); const r2=Bun.spawnSync([process.execPath,'x','tsc','--noEmit','-p','src/modules/local/tsconfig.json'],{env,stdio:['inherit','inherit','inherit']}); if(r2.exitCode!==0) process.exit(r2.exitCode ?? 1); const r3=Bun.spawnSync([process.execPath,'x','vite','build'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r3.exitCode ?? 1);\"",
     "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1",
     "dist:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -LocalModules",
     "typecheck": "tsc --noEmit",
@@ -16,7 +16,7 @@
     "tauri:dev:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','tauri','dev','--config',JSON.stringify({build:{beforeDevCommand:'bun run dev:local'}}),'--','--features','local-modules'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "tauri:build": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'0'}; const r=Bun.spawnSync([process.execPath,'x','tauri','build'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
     "tauri:build:local": "bun -e \"const env={...process.env,LARK_LOCAL_MODULES:'1'}; const r=Bun.spawnSync([process.execPath,'x','tauri','build','--config',JSON.stringify({build:{beforeBuildCommand:'bun run build:local'}}),'--','--features','local-modules'],{env,stdio:['inherit','inherit','inherit']}); process.exit(r.exitCode ?? 1);\"",
-    "test:e2e": "bun tests/e2e/run-e2e.ts --binary src-tauri/target/release/lark.exe --service-binary src-tauri/target/release/lark-service.exe",
+    "test:e2e": "bun tests/e2e/run-e2e.ts --binary src-tauri/target/e2e-harness/release/lark.exe --service-binary src-tauri/target/e2e-harness/release/lark-service.exe",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1",
     "verify:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1 -WithSandbox"
   },

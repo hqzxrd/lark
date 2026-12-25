@@ -36,14 +36,67 @@ function validateAndNormalizeRuleValue(
   switch (matchType) {
     case "domain":
     case "domainSuffix": {
-      if (matchType === "domainSuffix") {
+      if (matchType === "domain") {
+        if (
+          cleaned.includes("*") ||
+          cleaned.includes("+") ||
+          cleaned.startsWith(".")
+        ) {
+          return {
+            value: null,
+            error:
+              "Точный домен не должен содержать подстановки (*, +) или ведущую точку",
+          };
+        }
+      } else {
         cleaned = cleaned.replace(/^(\*\.|\+\.|\.)+/, "");
       }
-      cleaned = cleaned.replace(/\.+$/, "").toLowerCase();
-      if (!cleaned || cleaned.includes("..") || cleaned.includes("/") || cleaned.includes(":")) {
+      cleaned = cleaned.replace(/\.+$/, "");
+      if (
+        !cleaned ||
+        cleaned.includes("..") ||
+        cleaned.includes("*") ||
+        cleaned.includes("+") ||
+        cleaned.includes("%") ||
+        cleaned.startsWith("[") ||
+        cleaned.includes("/") ||
+        cleaned.includes("\\") ||
+        cleaned.includes(":")
+      ) {
         return { value: null, error: "Некорректное доменное имя" };
       }
-      return { value: cleaned, error: null };
+
+      let ascii = "";
+      try {
+        const url = new URL(`http://${cleaned}`);
+        if (
+          url.pathname !== "/" ||
+          Boolean(url.search) ||
+          Boolean(url.hash) ||
+          Boolean(url.username) ||
+          Boolean(url.password) ||
+          Boolean(url.port)
+        ) {
+          return { value: null, error: "Некорректное доменное имя" };
+        }
+        ascii = url.hostname.toLowerCase();
+      } catch {
+        return { value: null, error: "Некорректное доменное имя" };
+      }
+
+      const asciiDnsRegex =
+        /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+      const labels = ascii.split(".");
+      const lastLabel = labels[labels.length - 1] ?? "";
+      if (
+        !ascii ||
+        ascii.length > 253 ||
+        !asciiDnsRegex.test(ascii) ||
+        /^\d+$/.test(lastLabel)
+      ) {
+        return { value: null, error: "Некорректное доменное имя" };
+      }
+      return { value: ascii, error: null };
     }
     case "domainKeyword": {
       return { value: cleaned.toLowerCase(), error: null };
@@ -56,7 +109,12 @@ function validateAndNormalizeRuleValue(
       const octets = ipPart.split(".");
       if (
         octets.length !== 4 ||
-        octets.some((o) => !/^\d{1,3}$/.test(o) || Number(o) > 255)
+        octets.some(
+          (o) =>
+            !/^\d{1,3}$/.test(o) ||
+            (o.length > 1 && o.startsWith("0")) ||
+            Number(o) > 255
+        )
       ) {
         return { value: null, error: "Некорректный IPv4-адрес (пример: 10.0.0.0/8)" };
       }
@@ -69,12 +127,44 @@ function validateAndNormalizeRuleValue(
       return { value: `${ipPart}/32`, error: null };
     }
     case "ipCidr6": {
-      const [ipPart, prefixPart, extra] = cleaned.split("/");
+      const [rawIpPart, prefixPart, extra] = cleaned.split("/");
+      if (extra !== undefined || !rawIpPart) {
+        return { value: null, error: "Некорректный IPv6 CIDR (пример: fd00::/8)" };
+      }
       if (
-        extra !== undefined ||
-        !ipPart.includes(":") ||
-        !/^[0-9a-fA-F:]+$/.test(ipPart)
+        (rawIpPart.startsWith("[") || rawIpPart.endsWith("]")) &&
+        !(rawIpPart.startsWith("[") && rawIpPart.endsWith("]"))
       ) {
+        return { value: null, error: "Некорректный IPv6 CIDR (пример: fd00::/8)" };
+      }
+      const ipPart =
+        rawIpPart.startsWith("[") && rawIpPart.endsWith("]")
+          ? rawIpPart.slice(1, -1)
+          : rawIpPart;
+      if (
+        !ipPart ||
+        !ipPart.includes(":") ||
+        ipPart.includes("[") ||
+        ipPart.includes("]") ||
+        ipPart.includes("%")
+      ) {
+        return { value: null, error: "Некорректный IPv6 CIDR (пример: fd00::/8)" };
+      }
+      try {
+        const url = new URL(`http://[${ipPart}]/`);
+        if (
+          !url.hostname.startsWith("[") ||
+          !url.hostname.endsWith("]") ||
+          url.pathname !== "/" ||
+          Boolean(url.search) ||
+          Boolean(url.hash) ||
+          Boolean(url.port) ||
+          Boolean(url.username) ||
+          Boolean(url.password)
+        ) {
+          return { value: null, error: "Некорректный IPv6 CIDR (пример: fd00::/8)" };
+        }
+      } catch {
         return { value: null, error: "Некорректный IPv6 CIDR (пример: fd00::/8)" };
       }
       if (prefixPart !== undefined) {

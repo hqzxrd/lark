@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,6 +26,12 @@ pub const MIN_MIHOMO_VERSION: (u32, u32, u32) = (1, 19, 34);
 
 /// Maximum number of log lines retained in the in-memory ring buffer.
 pub const MAX_LOG_RING_LINES: usize = 500;
+
+/// Maximum bytes read per single log chunk/line to prevent unbounded RAM growth on newline-free output.
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+
+/// Maximum size in bytes of `runtime/mihomo.log` before rotating to `mihomo.log.1`.
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct MihomoRuntimeInfo {
@@ -260,16 +266,39 @@ fn parse_semver_prefix(token: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// Picks an ephemeral unused TCP port on `127.0.0.1`.
+/// Picks an ephemeral unused port on `127.0.0.1` verified free on both TCP and UDP.
 pub fn pick_free_local_port() -> AppResult<u16> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
-        AppError::Mihomo(format!("Failed to bind ephemeral loopback port: {err}"))
-    })?;
-    let port = listener
-        .local_addr()
-        .map_err(|err| AppError::Mihomo(format!("Failed to inspect ephemeral port: {err}")))?
-        .port();
-    Ok(port)
+    let mut rejected_tcp = Vec::new();
+    let mut last_udp_err = None;
+
+    for _ in 0..16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|err| {
+            AppError::Mihomo(format!("Failed to bind ephemeral loopback port: {err}"))
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| AppError::Mihomo(format!("Failed to inspect ephemeral port: {err}")))?
+            .port();
+
+        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(udp) => {
+                drop(udp);
+                drop(listener);
+                return Ok(port);
+            }
+            Err(err) => {
+                last_udp_err = Some((port, err));
+                rejected_tcp.push(listener);
+            }
+        }
+    }
+
+    let detail = last_udp_err
+        .map(|(p, e)| format!(" (last port {p} UDP bind failed: {e})"))
+        .unwrap_or_default();
+    Err(AppError::Mihomo(format!(
+        "Failed to allocate a loopback port free on both TCP and UDP after 16 attempts{detail}"
+    )))
 }
 
 /// Generates a cryptographically secure 32-byte random Bearer token encoded as 64 hex chars.
@@ -414,7 +443,11 @@ impl MihomoProcess {
                     log_file.display()
                 ))
             })?;
-        let log_writer = Arc::new(Mutex::new(BufWriter::new(file)));
+        let log_writer = Arc::new(Mutex::new(RotatingLogWriter::new(
+            log_file.to_path_buf(),
+            file,
+            MAX_LOG_FILE_BYTES,
+        )));
         let log_ring = Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOG_RING_LINES)));
 
         #[cfg(windows)]
@@ -559,53 +592,168 @@ impl Drop for MihomoProcess {
     }
 }
 
+struct RotatingLogWriter {
+    path: PathBuf,
+    rotated_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    written_bytes: u64,
+    max_bytes: u64,
+    dirty: bool,
+}
+
+impl RotatingLogWriter {
+    fn new(path: PathBuf, file: File, max_bytes: u64) -> Self {
+        let mut rotated_os = path.as_os_str().to_os_string();
+        rotated_os.push(".1");
+        Self {
+            path,
+            rotated_path: PathBuf::from(rotated_os),
+            writer: Some(BufWriter::new(file)),
+            written_bytes: 0,
+            max_bytes,
+            dirty: false,
+        }
+    }
+
+    fn write_line(&mut self, line: &str, flush_now: bool) {
+        let line_bytes = (line.len() + 1) as u64;
+        if self.written_bytes > 0 && self.written_bytes.saturating_add(line_bytes) > self.max_bytes
+        {
+            self.rotate();
+        }
+        if let Some(ref mut w) = self.writer {
+            if writeln!(w, "{line}").is_ok() {
+                self.written_bytes = self.written_bytes.saturating_add(line_bytes);
+                self.dirty = true;
+            }
+            if flush_now && self.dirty {
+                let _ = w.flush();
+                self.dirty = false;
+            }
+        }
+    }
+
+    fn flush_if_dirty(&mut self) {
+        if self.dirty {
+            if let Some(ref mut w) = self.writer {
+                let _ = w.flush();
+            }
+            self.dirty = false;
+        }
+    }
+
+    fn rotate(&mut self) {
+        // Close the open Windows file handle before renaming `mihomo.log` -> `mihomo.log.1`.
+        if let Some(mut w) = self.writer.take() {
+            let _ = w.flush();
+        }
+        self.dirty = false;
+        self.written_bytes = 0;
+
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.rotated_path);
+            let _ = fs::rename(&self.path, &self.rotated_path);
+        }
+
+        match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.writer = Some(BufWriter::new(file));
+            }
+            Err(err) => {
+                warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "Failed to reopen rotated mihomo log file"
+                );
+            }
+        }
+    }
+}
+
 fn spawn_log_pump<R: std::io::Read + Send + 'static>(
     thread_name: &'static str,
     reader: R,
     prefix: Option<&'static str>,
     log_ring: Arc<RwLock<VecDeque<String>>>,
-    log_writer: Arc<Mutex<BufWriter<File>>>,
-) {
+    log_writer: Arc<Mutex<RotatingLogWriter>>,
+) -> Option<thread::JoinHandle<()>> {
     let builder = thread::Builder::new().name(thread_name.to_string());
-    let _ = builder.spawn(move || {
-        let mut buf_reader = BufReader::new(reader);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match buf_reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let formatted = match prefix {
-                        Some(pfx) if !trimmed.starts_with("time=") => format!("{pfx}{trimmed}"),
-                        _ => trimmed.to_string(),
-                    };
+    builder
+        .spawn(move || {
+            let mut buf_reader = BufReader::new(reader);
+            let mut byte_buf = Vec::with_capacity(512);
 
-                    {
-                        let mut ring = log_ring
-                            .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if ring.len() >= MAX_LOG_RING_LINES {
-                            ring.pop_front();
+            loop {
+                byte_buf.clear();
+                let read_res = (&mut buf_reader)
+                    .take(MAX_LOG_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut byte_buf);
+
+                match read_res {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let flush_now = buf_reader.buffer().is_empty();
+                        let mut slice = byte_buf.as_slice();
+                        while slice.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+                            slice = &slice[..slice.len() - 1];
                         }
-                        ring.push_back(formatted.clone());
-                    }
 
-                    {
-                        let mut writer = log_writer
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let _ = writeln!(writer, "{formatted}");
-                        let _ = writer.flush();
+                        if slice.is_empty() {
+                            if flush_now {
+                                let mut writer = log_writer
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                writer.flush_if_dirty();
+                            }
+                            continue;
+                        }
+
+                        let decoded = String::from_utf8_lossy(slice);
+                        let trimmed = decoded.as_ref();
+                        let formatted = match prefix {
+                            Some(pfx) if !trimmed.starts_with("time=") => {
+                                format!("{pfx}{trimmed}")
+                            }
+                            _ => trimmed.to_string(),
+                        };
+
+                        {
+                            let mut ring = log_ring
+                                .write()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if ring.len() >= MAX_LOG_RING_LINES {
+                                ring.pop_front();
+                            }
+                            ring.push_back(formatted.clone());
+                        }
+
+                        {
+                            let mut writer = log_writer
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            writer.write_line(&formatted, flush_now);
+                        }
+
+                        if byte_buf.capacity() > MAX_LOG_LINE_BYTES * 2 {
+                            byte_buf.shrink_to(MAX_LOG_LINE_BYTES);
+                        }
                     }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    });
+
+            let mut writer = log_writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            writer.flush_if_dirty();
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -642,5 +790,107 @@ mod tests {
 
         let port = pick_free_local_port().expect("ephemeral port");
         assert!(port > 0);
+        // Both TCP and UDP should be bindable immediately after `pick_free_local_port`.
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("tcp free");
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("udp free");
+        drop((tcp, udp));
+    }
+
+    #[test]
+    fn log_pump_survives_non_utf8_caps_long_chunks_and_rotates() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lark-mihomo-log-test-{}-{}",
+            std::process::id(),
+            generate_random_secret()[..12].to_string()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let log_path = tmp_dir.join("mihomo.log");
+        let rotated_path = tmp_dir.join("mihomo.log.1");
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open log");
+        // Small 200-byte rotation threshold to exercise rotation deterministically.
+        let writer = Arc::new(Mutex::new(RotatingLogWriter::new(
+            log_path.clone(),
+            file,
+            200,
+        )));
+        let ring = Arc::new(RwLock::new(VecDeque::with_capacity(MAX_LOG_RING_LINES)));
+
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(b"first-valid-line\n");
+        payload.extend_from_slice(&[b'b', b'a', b'd', b':', 0xFF, 0xFE, b'!', b'\n']);
+        payload.extend_from_slice(&vec![b'X'; MAX_LOG_LINE_BYTES + 128]);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"after-non-utf8-and-rotation\n");
+
+        let handle = spawn_log_pump(
+            "mihomo-test-pump",
+            std::io::Cursor::new(payload),
+            Some("[stderr] "),
+            Arc::clone(&ring),
+            Arc::clone(&writer),
+        )
+        .expect("spawn pump");
+        handle.join().expect("join pump");
+
+        let lines: Vec<String> = ring.read().unwrap().iter().cloned().collect();
+        // 1: first-valid-line, 2: bad:!, 3: 16KB chunk of X, 4: 128B chunk of X, 5: after-non-utf8-and-rotation
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "[stderr] first-valid-line");
+        assert!(lines[1].starts_with("[stderr] bad:"));
+        assert_eq!(lines[4], "[stderr] after-non-utf8-and-rotation");
+
+        assert!(rotated_path.is_file(), "expected rotated mihomo.log.1");
+        let current_contents = fs::read_to_string(&log_path).expect("read current log");
+        assert!(current_contents.contains("after-non-utf8-and-rotation"));
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rotate_resets_counter_and_preserves_rotated_log_when_active_file_missing() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lark-mihomo-rotate-guard-{}-{}",
+            std::process::id(),
+            &generate_random_secret()[..12]
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let log_path = tmp_dir.join("mihomo.log");
+        let rotated_path = tmp_dir.join("mihomo.log.1");
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open log");
+        let mut writer = RotatingLogWriter::new(log_path.clone(), file, 16);
+
+        // Simulate a prior rotation whose active log file was moved to `.1` and failed to reopen.
+        writer.writer = None;
+        writer.written_bytes = 64;
+        fs::remove_file(&log_path).expect("remove active log");
+        fs::write(&rotated_path, b"precious-previous-log\n").expect("write rotated log");
+
+        // Simulate a transient reopen error (parent directory unavailable) while `.1` already exists:
+        // `rotate()` must reset `written_bytes` to 0 and leave `mihomo.log.1` intact across subsequent writes.
+        writer.path = tmp_dir.join("missing-subdir").join("mihomo.log");
+        writer.rotate();
+        assert!(writer.writer.is_none());
+        assert_eq!(writer.written_bytes, 0);
+        writer.write_line("line-while-reopen-failed", true);
+        assert_eq!(
+            fs::read_to_string(&rotated_path).expect("rotated log preserved"),
+            "precious-previous-log\n"
+        );
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

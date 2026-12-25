@@ -8,8 +8,9 @@ import {
 import type { Profile } from "@/shared/api/types";
 import {
   cn,
+  formatHostPort,
   formatLatency,
-  formatProtocol,
+  formatProfileProtocol,
   getLatencyTone,
 } from "@/shared/lib/format";
 import { Badge } from "@/shared/ui/Badge";
@@ -94,7 +95,7 @@ export function ProfileCard({
               {profile.name}
             </span>
             <Badge tone="neutral" mono>
-              {formatProtocol(profile.protocol)}
+              {formatProfileProtocol(profile)}
             </Badge>
             {profile.supportsIpv6 && (
               <Tooltip content="Сервер поддерживает IPv6">
@@ -106,7 +107,7 @@ export function ProfileCard({
           </div>
           <div className="mt-0.5 flex items-center gap-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
             <span className="truncate">
-              {profile.server}:{profile.port}
+              {formatHostPort(profile.server, profile.port)}
             </span>
             {profile.sourceFormat && (
               <span className="shrink-0 whitespace-nowrap text-[10.5px] uppercase text-[var(--text-muted)]">

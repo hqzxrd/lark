@@ -68,7 +68,7 @@ pub fn run() {
     #[cfg(feature = "local-modules")]
     let builder = local_modules.attach_plugins(builder);
 
-    let result = builder
+    let build_result = builder
         .invoke_handler(tauri::generate_handler![
             commands::vpn::get_status,
             commands::vpn::connect_vpn,
@@ -118,11 +118,14 @@ pub fn run() {
             let orch = orchestrator.clone();
             tauri::async_runtime::spawn(async move {
                 orch.set_event_sink(sink).await;
+                let seq_before = tray::current_status_seq();
                 let initial = orch.get_status().await;
-                let handle_for_main = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    tray::refresh_tray(&handle_for_main, &initial);
-                });
+                if tray::current_status_seq() == seq_before {
+                    let handle_for_main = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        tray::refresh_tray_initial(&handle_for_main, &initial, seq_before);
+                    });
+                }
             });
 
             #[cfg(feature = "local-modules")]
@@ -136,9 +139,21 @@ pub fn run() {
         .on_window_event(|window, event| {
             handle_window_event(window.app_handle(), event);
         })
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = result {
-        error!("Lark application terminated with error: {err}");
+    match build_result {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                    if !app::lifecycle::is_ready_to_exit() {
+                        api.prevent_exit();
+                        app::lifecycle::request_app_exit(app_handle);
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            error!("Lark application terminated with error: {err}");
+        }
     }
 }

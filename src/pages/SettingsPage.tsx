@@ -73,7 +73,9 @@ export function SettingsPage() {
     notify,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<SettingsTabId>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(() =>
+    updatingComponent ? "components" : "general"
+  );
   const [standardPortInput, setStandardPortInput] = useState(
     String(settings.standardPort)
   );
@@ -203,7 +205,7 @@ export function SettingsPage() {
       const dir = await pickFolder("Выбрать папку ProxiFyre");
       if (!dir) return;
       await updateSettings({ proxifyreDir: dir });
-      await refreshServiceStatus();
+      await Promise.all([refreshServiceStatus(), refreshStatus()]);
     } catch (err) {
       notify(formatError(err), "error");
     } finally {
@@ -216,7 +218,7 @@ export function SettingsPage() {
     setPickingPath("proxifyre");
     try {
       await updateSettings({ proxifyreDir: null });
-      await refreshServiceStatus();
+      await Promise.all([refreshServiceStatus(), refreshStatus()]);
     } catch (err) {
       notify(formatError(err), "error");
     } finally {
@@ -293,7 +295,9 @@ export function SettingsPage() {
 
   const svcInstalled = serviceStatus?.installed ?? false;
   const rawProxifyreVersion =
-    serviceStatus?.proxifyreVersion || status.proxifyreVersion;
+    serviceStatus?.proxifyreInstalled === false
+      ? null
+      : serviceStatus?.proxifyreVersion || status.proxifyreVersion;
   const proxifyreVersionLabel = formatVersionBadge(rawProxifyreVersion);
   const mihomoVersionLabel = formatVersionBadge(status.mihomoVersion);
 
@@ -700,16 +704,32 @@ export function SettingsPage() {
                       <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                         Geo-базы (RU / Private)
                       </span>
-                      {geodbInfo?.installedVersion && (
-                        <Badge tone="neutral">
-                          {geodbInfo.installedVersion}
-                        </Badge>
-                      )}
-                      {geodbInfo?.latestVersion && (
-                        <Badge tone="accent" mono>
-                          {geodbInfo.latestVersion}
-                        </Badge>
-                      )}
+                      {geodbInfo &&
+                        (geodbInfo.installedVersion ? (
+                          <Badge tone="neutral" mono>
+                            {geodbInfo.installedVersion}
+                          </Badge>
+                        ) : (
+                          <Badge tone="warn">Не найдены</Badge>
+                        ))}
+                      {geodbInfo &&
+                        !geodbInfo.error &&
+                        (geodbInfo.updateAvailable ? (
+                          <Badge
+                            tone="ok"
+                            mono={Boolean(geodbInfo.latestVersion)}
+                          >
+                            {geodbInfo.latestVersion
+                              ? `→ ${geodbInfo.latestVersion}`
+                              : "Доступно обновление"}
+                          </Badge>
+                        ) : geodbInfo.latestVersion ||
+                          geodbInfo.installedVersion ? (
+                          <Badge tone="ok">
+                            <Check className="h-2.5 w-2.5" />
+                            Актуально
+                          </Badge>
+                        ) : null)}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
                       geoip.metadb + geosite.dat для обхода RU-доменов и локальных сетей
@@ -723,14 +743,21 @@ export function SettingsPage() {
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     <Button
-                      variant="secondary"
+                      variant={
+                        (geodbInfo && !geodbInfo.installedVersion) ||
+                        geodbInfo?.updateAvailable
+                          ? "primary"
+                          : "secondary"
+                      }
                       size="xs"
                       loading={updatingComponent === "geodb"}
                       disabled={updatingComponent !== null || serviceBusy}
                       onClick={() => void handleUpdateComponent("geodb")}
                     >
                       <DownloadSimple weight="bold" className="h-3 w-3" />
-                      Обновить
+                      {geodbInfo && !geodbInfo.installedVersion
+                        ? "Скачать"
+                        : "Обновить"}
                     </Button>
                   </div>
                 </div>

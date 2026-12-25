@@ -33,6 +33,99 @@ pub fn set_autostart(enabled: bool) -> AppResult<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+/// Extracts the executable path portion from a Windows `Run` registry command line,
+/// stripping surrounding quotes and any trailing CLI arguments.
+fn extract_command_exe_path(cmd_line: &str) -> &str {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => rest[..end].trim(),
+            None => rest.trim(),
+        };
+    }
+
+    // Unquoted command line: split right after `.exe` when followed by end-of-string or whitespace
+    // so unquoted paths containing spaces (e.g. `C:\My Tools\Lark\lark.exe --minimized`) parse intact.
+    let lower = trimmed.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower[search_from..].find(".exe") {
+        let end_idx = search_from + rel_idx + 4;
+        if end_idx == trimmed.len()
+            || trimmed[end_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace())
+        {
+            return trimmed[..end_idx].trim();
+        }
+        search_from = end_idx;
+    }
+
+    trimmed.split_whitespace().next().unwrap_or("")
+}
+
+#[cfg(any(windows, test))]
+/// Normalizes a Windows executable path for case-insensitive comparison
+/// (stripping extended-length `\\?\` / `\\?\UNC\` prefixes and normalizing separators).
+fn normalize_windows_exe_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').replace('/', "\\");
+    let lower_prefix = s.to_ascii_lowercase();
+    if lower_prefix.starts_with(r"\\?\unc\") {
+        s = format!(r"\\{}", &s[8..]);
+    } else if lower_prefix.starts_with(r"\\?\") || lower_prefix.starts_with(r"\??\") {
+        s = s[4..].to_string();
+    }
+
+    let is_unc = s.starts_with(r"\\");
+    let body = if is_unc { &s[2..] } else { s.as_str() };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in body.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.len() > 1 {
+                parts.pop();
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+
+    let joined = parts.join("\\");
+    let rebuilt = if is_unc {
+        format!(r"\\{joined}")
+    } else {
+        joined
+    };
+    rebuilt.to_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn autostart_value_matches_exe(reg_value: &str, current_exe: &std::path::Path) -> bool {
+    let reg_exe = extract_command_exe_path(reg_value);
+    if reg_exe.is_empty() {
+        return false;
+    }
+    let norm_reg = normalize_windows_exe_path(reg_exe);
+    let norm_cur = normalize_windows_exe_path(&current_exe.to_string_lossy());
+    if !norm_reg.is_empty() && norm_reg == norm_cur {
+        return true;
+    }
+    if let (Ok(canon_reg), Ok(canon_cur)) = (
+        std::fs::canonicalize(reg_exe),
+        std::fs::canonicalize(current_exe),
+    ) {
+        return normalize_windows_exe_path(&canon_reg.to_string_lossy())
+            == normalize_windows_exe_path(&canon_cur.to_string_lossy());
+    }
+    false
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::os::windows::ffi::OsStrExt;
@@ -117,7 +210,48 @@ mod windows_impl {
         }
 
         let is_string_type = value_type == REG_SZ || value_type == REG_EXPAND_SZ;
-        Ok(is_string_type && data_len > 2)
+        if !is_string_type || data_len <= 2 || data_len > 64 * 1024 {
+            return Ok(false);
+        }
+
+        let mut buf = vec![0u8; (data_len as usize) + 16];
+        let mut buf_len = buf.len() as u32;
+        // SAFETY: `buf` is sized from the probed `data_len` plus slack bytes.
+        let read_err = unsafe {
+            RegQueryValueExW(
+                key_guard.0,
+                PCWSTR(value_wide.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut buf_len),
+            )
+        };
+        if read_err == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if read_err != ERROR_SUCCESS {
+            return Err(AppError::Storage(format!(
+                "Failed to read autostart registry value '{}' (Win32 error {})",
+                VALUE_NAME, read_err.0
+            )));
+        }
+
+        let valid_bytes = &buf[..(buf_len as usize).min(buf.len())];
+        let units: Vec<u16> = valid_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let reg_str = String::from_utf16_lossy(&units);
+
+        let current_exe = std::env::current_exe().map_err(|err| {
+            AppError::Storage(format!(
+                "Failed to determine current executable path for autostart check: {err}"
+            ))
+        })?;
+
+        Ok(super::autostart_value_matches_exe(&reg_str, &current_exe))
     }
 
     pub fn set_autostart(enabled: bool) -> AppResult<()> {
@@ -219,5 +353,31 @@ mod windows_impl {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn extracts_and_normalizes_autostart_command_paths() {
+        assert_eq!(
+            extract_command_exe_path(r#""C:\Tools\Lark\lark.exe" --minimized"#),
+            r"C:\Tools\Lark\lark.exe"
+        );
+        assert_eq!(
+            extract_command_exe_path(r"C:\My Tools\Lark\lark.exe --minimized"),
+            r"C:\My Tools\Lark\lark.exe"
+        );
+        assert!(autostart_value_matches_exe(
+            r#""c:\tools\lark\lark.exe" --autostart"#,
+            Path::new(r"\\?\C:\Tools\Lark\lark.exe")
+        ));
+        assert!(!autostart_value_matches_exe(
+            r#""C:\OldFolder\Lark\lark.exe""#,
+            Path::new(r"C:\NewFolder\Lark\lark.exe")
+        ));
     }
 }

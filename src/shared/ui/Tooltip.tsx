@@ -163,7 +163,9 @@ export function Tooltip({
     left = Math.min(Math.max(left, VIEWPORT_MARGIN), maxLeft);
     top = Math.min(Math.max(top, VIEWPORT_MARGIN), maxTop);
 
-    setPos({ top, left });
+    setPos((prev) =>
+      prev && prev.top === top && prev.left === left ? prev : { top, left }
+    );
   }, [open, side, content]);
 
   return (
@@ -173,7 +175,14 @@ export function Tooltip({
         onMouseEnter={show}
         onMouseLeave={hide}
         onPointerDown={hide}
-        onFocus={show}
+        onFocus={(e) => {
+          if (
+            e.target instanceof HTMLElement &&
+            e.target.matches(":focus-visible")
+          ) {
+            show();
+          }
+        }}
         onBlur={hide}
         className={cn(
           className?.includes("w-full") ? "flex max-w-full items-center" : "inline-flex max-w-full items-center",

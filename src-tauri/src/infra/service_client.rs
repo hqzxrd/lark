@@ -45,7 +45,7 @@ const PIPE_WAIT_TIMEOUT_MS: u32 = 2_000;
 const PIPE_IO_TIMEOUT_MS: u32 = 45_000;
 const PIPE_MAX_CONNECT_ATTEMPTS: usize = 8;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const ELEVATED_WAIT_TIMEOUT_MS: u32 = 45_000;
+const ELEVATED_WAIT_TIMEOUT_MS: u32 = 75_000;
 
 /// Serializes in-process Named Pipe transactions so concurrent startup/UI calls
 /// (`get_status`, `get_service_status`, `connect`) never collide on the 1-instance pipe.
@@ -361,17 +361,36 @@ fn locate_service_binaries() -> AppResult<(PathBuf, PathBuf, Option<PathBuf>)> {
 }
 
 fn locate_service_binary() -> AppResult<(PathBuf, PathBuf)> {
-    let (current_exe, target, staged) = locate_service_binaries()?;
-    if target.exists() {
-        Ok((current_exe, target))
-    } else if let Some(s) = staged {
-        Ok((current_exe, s))
-    } else {
-        Err(AppError::NotFound(format!(
-            "Privileged helper binary not found next to application: {}",
-            target.display()
-        )))
+    match locate_service_binaries() {
+        Ok((current_exe, target, staged)) => {
+            if target.exists() {
+                return Ok((current_exe, target));
+            }
+            if let Some(s) = staged {
+                return Ok((current_exe, s));
+            }
+        }
+        Err(orig_err) => {
+            if let Ok(current_exe) = std::env::current_exe() {
+                let pd = std::env::var("ProgramData")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| r"C:\ProgramData".to_string());
+                let protected = PathBuf::from(pd.trim())
+                    .join("Lark")
+                    .join("Helper")
+                    .join("lark-service.exe");
+                if protected.exists() {
+                    return Ok((current_exe, protected));
+                }
+            }
+            return Err(orig_err);
+        }
     }
+
+    Err(AppError::NotFound(
+        "Privileged helper binary not found".to_string(),
+    ))
 }
 
 fn run_elevated_service_cli(service_exe: &Path, args: &str) -> AppResult<()> {
@@ -404,7 +423,7 @@ fn run_elevated_service_cli(service_exe: &Path, args: &str) -> AppResult<()> {
     };
 
     if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
-        let last = unsafe { GetLastError() };
+        let last = WIN32_ERROR::from_error(&e).unwrap_or_else(|| unsafe { GetLastError() });
         if last == ERROR_CANCELLED {
             return Err(AppError::Service(
                 "UAC elevation prompt was cancelled by user".to_string(),

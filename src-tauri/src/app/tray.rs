@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tauri::image::Image;
@@ -52,6 +53,16 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+static STATUS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn next_status_seq() -> u64 {
+    STATUS_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn current_status_seq() -> u64 {
+    STATUS_SEQ.load(Ordering::SeqCst)
+}
+
 #[derive(PartialEq, Eq)]
 struct TrayRenderKey {
     state: ConnectionState,
@@ -61,12 +72,38 @@ struct TrayRenderKey {
     profiles: Vec<(String, String)>,
 }
 
-fn last_tray_key() -> &'static Mutex<Option<TrayRenderKey>> {
-    static LAST_KEY: OnceLock<Mutex<Option<TrayRenderKey>>> = OnceLock::new();
-    LAST_KEY.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct TraySyncState {
+    last_key: Option<TrayRenderKey>,
+    last_seq: u64,
+}
+
+fn tray_sync_state() -> &'static Mutex<TraySyncState> {
+    static STATE: OnceLock<Mutex<TraySyncState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(TraySyncState::default()))
 }
 
 pub fn refresh_tray(app: &AppHandle, status: &RuntimeStatus) {
+    refresh_tray_internal(app, status, None, false);
+}
+
+pub fn refresh_tray_sequenced(app: &AppHandle, status: &RuntimeStatus, seq: u64) {
+    refresh_tray_internal(app, status, Some(seq), false);
+}
+
+pub fn refresh_tray_initial(app: &AppHandle, status: &RuntimeStatus, expected_seq: u64) {
+    if current_status_seq() != expected_seq {
+        return;
+    }
+    refresh_tray_internal(app, status, Some(expected_seq), true);
+}
+
+fn refresh_tray_internal(
+    app: &AppHandle,
+    status: &RuntimeStatus,
+    seq: Option<u64>,
+    require_unmodified: bool,
+) {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
@@ -89,13 +126,22 @@ pub fn refresh_tray(app: &AppHandle, status: &RuntimeStatus) {
         profiles: profiles.clone(),
     };
     {
-        let mut guard = last_tray_key()
+        let mut guard = tray_sync_state()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref() == Some(&key) {
+        if let Some(s) = seq {
+            if require_unmodified && (current_status_seq() != s || guard.last_seq > s) {
+                return;
+            }
+            if s < guard.last_seq {
+                return;
+            }
+            guard.last_seq = s;
+        }
+        if guard.last_key.as_ref() == Some(&key) {
             return;
         }
-        *guard = Some(key);
+        guard.last_key = Some(key);
     }
 
     let icon_bytes = match status.state {
@@ -200,12 +246,21 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         MENU_SHOW => show_main_window(app),
         MENU_TOGGLE_VPN => {
+            if lifecycle::is_exiting() {
+                return;
+            }
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
+                if lifecycle::is_exiting() {
+                    return;
+                }
                 let Some(state) = app_handle.try_state::<AppState>() else {
                     return;
                 };
                 let current_state = state.orchestrator.connection_state().await;
+                if lifecycle::is_exiting() {
+                    return;
+                }
                 let res = match current_state {
                     ConnectionState::Connected
                     | ConnectionState::Connecting
@@ -222,9 +277,15 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         }
         other => {
             if let Some(profile_id) = other.strip_prefix(MENU_PROFILE_PREFIX) {
+                if lifecycle::is_exiting() {
+                    return;
+                }
                 let profile_id = profile_id.to_string();
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    if lifecycle::is_exiting() {
+                        return;
+                    }
                     if let Some(state) = app_handle.try_state::<AppState>() {
                         if let Err(err) = state.orchestrator.switch_profile(&profile_id).await {
                             warn!("Tray server switch failed: {err}");

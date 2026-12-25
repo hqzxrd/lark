@@ -19,7 +19,7 @@ import {
   formatBytes,
   formatError,
   formatLatency,
-  formatProtocol,
+  formatProfileProtocol,
   formatSpeed,
   getAppTargetKey,
   getInitials,
@@ -97,9 +97,11 @@ function ruleMatchesProcess(rule: AppRule, proc: RunningProcessInfo): boolean {
     }
     case "msixPackageFamily": {
       const procPfn = (proc.packageFamilyName ?? "").trim().toLowerCase();
-      const msixTarget = target as {
+      const msixTarget = target as unknown as {
         packageFamilyName?: string;
         package_family_name?: string;
+        extraDataPrefixes?: string[];
+        extra_data_prefixes?: string[];
       };
       const rulePfn = (
         msixTarget.packageFamilyName ??
@@ -108,7 +110,23 @@ function ruleMatchesProcess(rule: AppRule, proc: RunningProcessInfo): boolean {
       )
         .trim()
         .toLowerCase();
-      return Boolean(procPfn && rulePfn) && procPfn === rulePfn;
+      if (procPfn && rulePfn && procPfn === rulePfn) {
+        return true;
+      }
+      const prefixes =
+        msixTarget.extraDataPrefixes ?? msixTarget.extra_data_prefixes;
+      if (procPath && Array.isArray(prefixes)) {
+        for (const rawPrefix of prefixes) {
+          const prefix = normalizePath(rawPrefix);
+          if (
+            prefix &&
+            (procPath === prefix || procPath.startsWith(`${prefix}\\`))
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
     default:
       return false;
@@ -127,10 +145,12 @@ export function DashboardPage() {
     applyingChanges,
     switchingProfileId,
     busyAppKeys,
+    restartHintKeys,
     toggleVpn,
     switchProfile,
     updateSettings,
     saveAppRuleOptimistic,
+    reportRunningProcesses,
     refreshStatus,
     setPage,
     notify,
@@ -151,9 +171,13 @@ export function DashboardPage() {
   const serverMenuRef = useRef<HTMLDivElement | null>(null);
   const serverFlashTimerRef = useRef<number | null>(null);
   const prevActiveAppsRef = useRef<number | null>(null);
+  const procScanSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (serverFlashTimerRef.current !== null) {
         window.clearTimeout(serverFlashTimerRef.current);
       }
@@ -162,24 +186,43 @@ export function DashboardPage() {
 
   const hasSavedApps = appRules.length > 0;
 
-  // Silent background running-process scan only when there are saved rules to enrich
-  useEffect(() => {
+  const refreshRunningProcs = useCallback(() => {
     if (!hasSavedApps) return;
-    let active = true;
+    const seq = ++procScanSeqRef.current;
     void larkApi
       .listRunningApps()
       .then((list) => {
-        if (active && Array.isArray(list)) {
+        if (!mountedRef.current || seq !== procScanSeqRef.current) return;
+        if (Array.isArray(list)) {
           setRunningProcs(list);
+          reportRunningProcesses(list);
         }
       })
       .catch(() => {
         // Non-critical enrichment
       });
-    return () => {
-      active = false;
+  }, [hasSavedApps, reportRunningProcesses]);
+
+  // Silent background running-process scan on mount, VPN state transitions, and window focus
+  useEffect(() => {
+    refreshRunningProcs();
+  }, [refreshRunningProcs, status.state]);
+
+  useEffect(() => {
+    if (!hasSavedApps) return;
+    const onFocus = () => refreshRunningProcs();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshRunningProcs();
+      }
     };
-  }, [hasSavedApps]);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hasSavedApps, refreshRunningProcs]);
 
   useEffect(() => {
     if (!serverMenuOpen) return;
@@ -536,7 +579,7 @@ export function DashboardPage() {
               </div>
               <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
                 {activeProfile
-                  ? formatProtocol(activeProfile.protocol)
+                  ? formatProfileProtocol(activeProfile)
                   : "Импортировать профиль"}
               </div>
             </button>
@@ -770,12 +813,17 @@ export function DashboardPage() {
             {homeApps.map(({ rule, isRunning, hasOpenSockets, iconDataUrl }) => {
               const busyKey = getAppTargetKey(rule.target) || `rule:${rule.id}`;
               const busy = busyAppKeys.has(busyKey);
-              const showSockets = isRunning && hasOpenSockets && rule.enabled;
+              const showSockets =
+                (isConnected || isDegraded) &&
+                restartHintKeys.has(busyKey) &&
+                isRunning &&
+                hasOpenSockets &&
+                rule.enabled;
               const iconOk = Boolean(iconDataUrl) && !failedIcons.has(rule.id);
 
               return (
                 <div
-                  key={busyKey}
+                  key={rule.id}
                   className={cn(
                     "flex items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px] transition-colors hover:bg-[var(--surface-hover)] first:rounded-t-xl last:rounded-b-xl",
                     !isRunning && "opacity-75"

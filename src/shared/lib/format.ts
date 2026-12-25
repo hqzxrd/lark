@@ -37,9 +37,18 @@ export function getLatencyTone(
   return "danger";
 }
 
-export function formatProtocol(protocol: string | null | undefined): string {
+export function formatProtocol(
+  protocol: string | null | undefined,
+  extraFields?: Record<string, unknown> | null
+): string {
   if (!protocol) return "—";
   const norm = protocol.trim().toLowerCase();
+  if (
+    (norm === "wireguard" || norm === "wg") &&
+    Boolean(extraFields?.["amnezia-wg-option"])
+  ) {
+    return "AWG";
+  }
   const map: Record<string, string> = {
     amneziawg: "AWG",
     awg: "AWG",
@@ -57,6 +66,34 @@ export function formatProtocol(protocol: string | null | undefined): string {
     http: "HTTP",
   };
   return map[norm] ?? norm.toUpperCase();
+}
+
+export function formatProfileProtocol(
+  profile:
+    | {
+        protocol?: string | null;
+        extraFields?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined
+): string {
+  if (!profile) return "—";
+  return formatProtocol(profile.protocol, profile.extraFields);
+}
+
+export function formatHostPort(
+  host: string | null | undefined,
+  port: number | string | null | undefined
+): string {
+  const cleanHost = (host ?? "").trim();
+  const cleanPort =
+    port === null || port === undefined ? "" : String(port).trim();
+  if (!cleanPort) return cleanHost || "—";
+  if (!cleanHost) return `:${cleanPort}`;
+  const isRawIpv6 =
+    cleanHost.includes(":") &&
+    !(cleanHost.startsWith("[") && cleanHost.endsWith("]"));
+  return isRawIpv6 ? `[${cleanHost}]:${cleanPort}` : `${cleanHost}:${cleanPort}`;
 }
 
 export function formatTargetSummary(target: AppTarget): string {

@@ -1578,21 +1578,25 @@ Run-Check "20. Fresh portable boot (clean WebView2, no Error dialog) & productio
     }
 
     $svcMoved = Join-Path $movedDir "lark-service.exe"
+    $appMoved = Join-Path $movedDir "lark.exe"
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $svcMoved --install --caller-sid "S-1-5-21-1)(A;;GA;;;WD" 2>&1 | Out-Null
+        & $svcMoved --install --caller-sid "S-1-5-21-1)(A;;GA;;;WD" --caller-exe $appMoved 2>&1 | Out-Null
         $rc1 = $LASTEXITCODE
         & $svcMoved --test-pipe "\\.\pipe\lark-test-evil" --test-state "C:\evil.json" 2>&1 | Out-Null
         $rc2 = $LASTEXITCODE
-        & $svcMoved --install --replace-target "C:\Windows\System32\lark-service.exe" 2>&1 | Out-Null
+        & $svcMoved --install --caller-sid $sid --caller-exe $appMoved --replace-target "C:\Windows\System32\lark-service.exe" 2>&1 | Out-Null
         $rc3 = $LASTEXITCODE
+        & $svcMoved --install 2>&1 | Out-Null
+        $rc4 = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevPref
     }
     if ($rc1 -eq 0) { throw "SDDL injection SID was accepted!" }
     if ($rc2 -eq 0) { throw "Production lark-service.exe accepted --test-pipe!" }
     if ($rc3 -eq 0) { throw "Cross-directory --replace-target was accepted!" }
+    if ($rc4 -eq 0) { throw "Install without --caller-sid/--caller-exe was accepted!" }
 
     $svc = Get-Service -Name "LarkHelperService" -ErrorAction SilentlyContinue
     if ($null -ne $svc) { throw "Rejected CLI args unexpectedly installed LarkHelperService!" }

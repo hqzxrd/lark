@@ -24,12 +24,13 @@ import type {
   EnrichedConnection,
   NetworkRule,
   Profile,
+  RunningProcessInfo,
   RuntimeStatus,
   ServiceStatus,
   ThemeMode,
   TrafficSample,
 } from "@/shared/api/types";
-import { cn, formatError } from "@/shared/lib/format";
+import { cn, formatError, getAppTargetKey } from "@/shared/lib/format";
 
 export type PageId =
   | "dashboard"
@@ -118,6 +119,172 @@ function ensureArray<T>(raw: T[] | null | undefined): T[] {
   return Array.isArray(raw) ? raw : [];
 }
 
+function isDocumentHidden(): boolean {
+  return (
+    typeof document !== "undefined" && document.visibilityState === "hidden"
+  );
+}
+
+function isSameServiceStatus(
+  a: ServiceStatus | null,
+  b: ServiceStatus | null
+): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a) as Array<keyof ServiceStatus>;
+  const keysB = Object.keys(b) as Array<keyof ServiceStatus>;
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    const valA = a[key];
+    const valB = b[key];
+    if (Array.isArray(valA) && Array.isArray(valB)) {
+      if (valA.length !== valB.length) return false;
+      for (let i = 0; i < valA.length; i += 1) {
+        if (!Object.is(valA[i], valB[i])) return false;
+      }
+      continue;
+    }
+    if (!Object.is(valA, valB)) return false;
+  }
+  return true;
+}
+
+function mergeProfilesWithLiveLatencies(
+  incoming: Profile[],
+  prev: Profile[],
+  latencyUpdatedAt: Map<string, number>,
+  requestStartedAt: number
+): Profile[] {
+  const incomingIds = new Set(incoming.map((p) => p.id));
+  for (const id of Array.from(latencyUpdatedAt.keys())) {
+    if (!incomingIds.has(id)) {
+      latencyUpdatedAt.delete(id);
+    }
+  }
+  if (prev.length === 0) return incoming;
+  const byId = new Map(prev.map((p) => [p.id, p]));
+  return incoming.map((p) => {
+    const existing = byId.get(p.id);
+    if (!existing) return p;
+    if (
+      existing.server !== p.server ||
+      existing.port !== p.port ||
+      existing.protocol !== p.protocol
+    ) {
+      latencyUpdatedAt.delete(p.id);
+      return p;
+    }
+    return (latencyUpdatedAt.get(p.id) ?? 0) >= requestStartedAt
+      ? { ...p, latencyMs: existing.latencyMs }
+      : p;
+  });
+}
+
+function normalizeWinPath(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.trim().toLowerCase().replace(/\//g, "\\").replace(/\\+$/, "");
+}
+
+function getRuleBusyKey(rule: AppRule): string {
+  return getAppTargetKey(rule.target) || `rule:${rule.id}`;
+}
+
+function ruleMatchesRunningProc(
+  rule: AppRule,
+  proc: RunningProcessInfo
+): boolean {
+  if (!rule?.target || !proc) return false;
+  const procKey = getAppTargetKey(proc.suggestedTarget);
+  const ruleKey = getAppTargetKey(rule.target);
+  if (procKey && ruleKey && procKey === ruleKey) {
+    return true;
+  }
+  const procPath = normalizeWinPath(proc.executablePath);
+  const { target } = rule;
+  switch (target.kind) {
+    case "exactPath": {
+      const exact = normalizeWinPath(target.path);
+      return Boolean(procPath && exact) && procPath === exact;
+    }
+    case "pathPrefix": {
+      const prefix = normalizeWinPath(target.prefix);
+      return (
+        Boolean(procPath && prefix) &&
+        (procPath === prefix || procPath.startsWith(`${prefix}\\`))
+      );
+    }
+    case "wildcardPattern": {
+      const pattern = normalizeWinPath(target.pattern);
+      if (!pattern || !procPath) return false;
+      const escaped = pattern
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*/g, ".*")
+        .replace(/\?/g, ".");
+      try {
+        return new RegExp(`^${escaped}$`, "i").test(procPath);
+      } catch {
+        return false;
+      }
+    }
+    case "msixPackageFamily": {
+      const msix = target as unknown as {
+        packageFamilyName?: string;
+        package_family_name?: string;
+        extraDataPrefixes?: string[];
+        extra_data_prefixes?: string[];
+      };
+      const rulePfn = (msix.packageFamilyName ?? msix.package_family_name ?? "")
+        .trim()
+        .toLowerCase();
+      const procPfn = (proc.packageFamilyName ?? "").trim().toLowerCase();
+      if (procPfn && rulePfn && procPfn === rulePfn) {
+        return true;
+      }
+      const prefixes = msix.extraDataPrefixes ?? msix.extra_data_prefixes;
+      if (procPath && Array.isArray(prefixes)) {
+        for (const rawPrefix of prefixes) {
+          const prefix = normalizeWinPath(rawPrefix);
+          if (
+            prefix &&
+            (procPath === prefix || procPath.startsWith(`${prefix}\\`))
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+function collectActivePidsForRule(
+  rule: AppRule,
+  procs: RunningProcessInfo[]
+): Set<number> {
+  const pids = new Set<number>();
+  for (const p of procs) {
+    if (
+      p &&
+      typeof p === "object" &&
+      p.hasActiveSockets &&
+      ruleMatchesRunningProc(rule, p)
+    ) {
+      pids.add(p.pid);
+    }
+  }
+  return pids;
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
 interface AppContextValue {
   page: PageId;
   setPage: (page: PageId) => void;
@@ -133,6 +300,7 @@ interface AppContextValue {
   applyingChanges: boolean;
   switchingProfileId: string | null;
   busyAppKeys: Set<string>;
+  restartHintKeys: Set<string>;
   updatingComponent: ManagedComponentId | null;
   componentProgress: ComponentProgressEvent | null;
   serviceAction: ServiceActionKind;
@@ -141,11 +309,13 @@ interface AppContextValue {
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   saveAppRuleOptimistic: (busyKey: string, rule: AppRule) => Promise<void>;
   deleteAppRuleOptimistic: (busyKey: string, ruleId: string) => Promise<void>;
+  reportRunningProcesses: (procs: RunningProcessInfo[]) => void;
   runComponentUpdate: (component: ManagedComponentId) => Promise<boolean>;
   runServiceAction: (install: boolean) => Promise<void>;
   setAppRulesOptimistic: (updater: (prev: AppRule[]) => AppRule[]) => void;
   setNetworkRulesOptimistic: (updater: (prev: NetworkRule[]) => NetworkRule[]) => void;
   refreshStatus: () => Promise<void>;
+  refreshSettings: () => Promise<void>;
   refreshProfiles: () => Promise<void>;
   refreshAppRules: () => Promise<void>;
   refreshNetworkRules: () => Promise<void>;
@@ -191,6 +361,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     null
   );
   const [busyAppKeys, setBusyAppKeys] = useState<Set<string>>(() => new Set());
+  const [restartHintKeys, setRestartHintKeys] = useState<Set<string>>(
+    () => new Set()
+  );
   const [updatingComponent, setUpdatingComponent] =
     useState<ManagedComponentId | null>(null);
   const [componentProgress, setComponentProgress] =
@@ -211,11 +384,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const togglingVpnRef = useRef(false);
   const switchingProfileRef = useRef(false);
   const busyAppKeysRef = useRef<Set<string>>(new Set());
+  const restartBaselinePidsRef = useRef<Map<string, Set<number>>>(new Map());
+  const latestRunningProcsRef = useRef<RunningProcessInfo[] | null>(null);
   const updatingComponentRef = useRef(false);
   const serviceActionRef = useRef(false);
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const statusEpochRef = useRef(0);
+  const connectionsEpochRef = useRef(0);
+  const refreshStatusSeqRef = useRef(0);
+  const committedRefreshSeqRef = useRef(0);
   const liveStatusSeenRef = useRef(false);
   const liveConnectionsSeenRef = useRef(false);
+  const latestTrafficRef = useRef<TrafficSample>(DEFAULT_TRAFFIC);
+  const hasPendingTrafficRef = useRef(false);
+  const pendingConnectionsRef = useRef<EnrichedConnection[] | null>(null);
   const dirtyProfilesRef = useRef(false);
   const dirtyAppRulesRef = useRef(false);
   const dirtyNetworkRulesRef = useRef(false);
@@ -223,24 +405,152 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const latencyUpdatedAtRef = useRef<Map<string, number>>(new Map());
   const lastServersSweepRef = useRef(0);
 
-  const commitStatus = useCallback((raw: RuntimeStatus) => {
-    const normalized = normalizeStatus(raw);
-    statusRef.current = normalized;
-    setStatus(normalized);
-    setSettings((prev) => {
-      if (prev.activeProfileId === normalized.activeProfileId) return prev;
-      const synced = { ...prev, activeProfileId: normalized.activeProfileId };
-      settingsRef.current = synced;
-      return synced;
-    });
-    if (normalized.state === "disconnected" || normalized.state === "error") {
-      setTraffic((prev) =>
-        prev.upBytesPerSec === 0 && prev.downBytesPerSec === 0
-          ? prev
-          : { ...prev, upBytesPerSec: 0, downBytesPerSec: 0 }
-      );
-    }
+  const syncRestartHintKeysState = useCallback(() => {
+    const next = new Set(restartBaselinePidsRef.current.keys());
+    setRestartHintKeys((prev) => (setsEqual(prev, next) ? prev : next));
   }, []);
+
+  const reportRunningProcesses = useCallback(
+    (procs: RunningProcessInfo[]) => {
+      const arr = ensureArray(procs);
+      latestRunningProcsRef.current = arr;
+      if (restartBaselinePidsRef.current.size === 0) return;
+
+      for (const [key, baselinePids] of Array.from(
+        restartBaselinePidsRef.current.entries()
+      )) {
+        const rule = appRulesRef.current.find(
+          (r) => r.enabled && getRuleBusyKey(r) === key
+        );
+        if (!rule) {
+          restartBaselinePidsRef.current.delete(key);
+          continue;
+        }
+        const alivePids = new Set<number>();
+        for (const p of arr) {
+          if (
+            p &&
+            typeof p === "object" &&
+            p.hasActiveSockets &&
+            baselinePids.has(p.pid) &&
+            ruleMatchesRunningProc(rule, p)
+          ) {
+            alivePids.add(p.pid);
+          }
+        }
+        if (alivePids.size === 0) {
+          restartBaselinePidsRef.current.delete(key);
+        } else if (alivePids.size !== baselinePids.size) {
+          restartBaselinePidsRef.current.set(key, alivePids);
+        }
+      }
+      syncRestartHintKeysState();
+    },
+    [syncRestartHintKeysState]
+  );
+
+  const captureRestartBaselineForRule = useCallback(
+    (busyKey: string, rule: AppRule) => {
+      const isVpnActive =
+        statusRef.current.state === "connected" ||
+        statusRef.current.state === "degraded";
+      if (!isVpnActive || !rule.enabled) return;
+
+      const cached = latestRunningProcsRef.current;
+      if (cached) {
+        const pids = collectActivePidsForRule(rule, cached);
+        if (pids.size > 0) {
+          restartBaselinePidsRef.current.set(busyKey, pids);
+          syncRestartHintKeysState();
+        }
+      }
+
+      // Always probe fresh running processes so stale cached PIDs cannot hide new sockets
+      void larkApi
+        .listRunningApps()
+        .then((fresh) => {
+          const arr = ensureArray(fresh);
+          reportRunningProcesses(arr);
+          const stillVpnActive =
+            statusRef.current.state === "connected" ||
+            statusRef.current.state === "degraded";
+          const currentRule = appRulesRef.current.find(
+            (r) => r.enabled && getRuleBusyKey(r) === busyKey
+          );
+          if (!stillVpnActive || !currentRule) return;
+          const pids = collectActivePidsForRule(currentRule, arr);
+          if (pids.size > 0) {
+            restartBaselinePidsRef.current.set(busyKey, pids);
+          } else {
+            restartBaselinePidsRef.current.delete(busyKey);
+          }
+          syncRestartHintKeysState();
+        })
+        .catch(() => {});
+    },
+    [reportRunningProcesses, syncRestartHintKeysState]
+  );
+
+  const commitStatus = useCallback(
+    (raw: RuntimeStatus) => {
+      const prevState = statusRef.current.state;
+      const normalized = normalizeStatus(raw);
+      statusRef.current = normalized;
+      setStatus(normalized);
+      setSettings((prev) => {
+        if (prev.activeProfileId === normalized.activeProfileId) return prev;
+        const synced = { ...prev, activeProfileId: normalized.activeProfileId };
+        settingsRef.current = synced;
+        return synced;
+      });
+      if (normalized.state === "disconnected" || normalized.state === "error") {
+        connectionsEpochRef.current += 1;
+        pendingConnectionsRef.current = null;
+        setConnections((prev) => (prev.length === 0 ? prev : []));
+        latestTrafficRef.current = DEFAULT_TRAFFIC;
+        hasPendingTrafficRef.current = false;
+        setTraffic(DEFAULT_TRAFFIC);
+        if (restartBaselinePidsRef.current.size > 0) {
+          restartBaselinePidsRef.current.clear();
+          syncRestartHintKeysState();
+        }
+        return;
+      }
+
+      const wasActive =
+        prevState === "connected" || prevState === "degraded";
+      const isNowActive =
+        normalized.state === "connected" || normalized.state === "degraded";
+      if (!wasActive && isNowActive) {
+        void larkApi
+          .listRunningApps()
+          .then((fresh) => {
+            const arr = ensureArray(fresh);
+            reportRunningProcesses(arr);
+            const stillVpnActive =
+              statusRef.current.state === "connected" ||
+              statusRef.current.state === "degraded";
+            if (!stillVpnActive) return;
+            for (const rule of appRulesRef.current) {
+              if (!rule.enabled) continue;
+              const pids = collectActivePidsForRule(rule, arr);
+              if (pids.size > 0) {
+                const key = getRuleBusyKey(rule);
+                const existing = restartBaselinePidsRef.current.get(key);
+                if (existing) {
+                  for (const pid of pids) existing.add(pid);
+                } else {
+                  restartBaselinePidsRef.current.set(key, pids);
+                }
+              }
+            }
+            syncRestartHintKeysState();
+          })
+          .catch(() => {});
+      }
+    },
+    [reportRunningProcesses, syncRestartHintKeysState]
+  );
 
   const notify = useCallback((message: string, tone: ToastTone = "info") => {
     const id = ++toastSeq.current;
@@ -270,23 +580,115 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [settings.theme]);
 
   const refreshStatus = useCallback(async () => {
+    const epoch = statusEpochRef.current;
+    const seq = ++refreshStatusSeqRef.current;
     const next = await larkApi.getStatus();
+    if (
+      statusEpochRef.current !== epoch ||
+      seq < committedRefreshSeqRef.current
+    ) {
+      return;
+    }
+    committedRefreshSeqRef.current = seq;
     commitStatus(next);
   }, [commitStatus]);
 
+  const refreshSettings = useCallback(async () => {
+    dirtySettingsRef.current = true;
+    const run = settingsQueueRef.current.then(async () => {
+      const cfg = await larkApi.getSettings();
+      const normalized = normalizeSettings(cfg);
+      if (liveStatusSeenRef.current) {
+        normalized.activeProfileId = statusRef.current.activeProfileId;
+      }
+      settingsRef.current = normalized;
+      setSettings(normalized);
+    });
+    settingsQueueRef.current = run.catch(() => {});
+    await run;
+  }, []);
+
   const refreshProfiles = useCallback(async () => {
     dirtyProfilesRef.current = true;
-    const list = await larkApi.listProfiles();
-    setProfiles(ensureArray(list));
+    const requestStartedAt = Date.now();
+    const list = ensureArray(await larkApi.listProfiles());
+    setProfiles((prev) =>
+      mergeProfilesWithLiveLatencies(
+        list,
+        prev,
+        latencyUpdatedAtRef.current,
+        requestStartedAt
+      )
+    );
   }, []);
 
   const refreshAppRules = useCallback(async () => {
     dirtyAppRulesRef.current = true;
-    const list = await larkApi.listAppRules();
-    const arr = ensureArray(list);
-    appRulesRef.current = arr;
-    setAppRules(arr);
-  }, []);
+    const prevSnapshot = appRulesRef.current;
+    const arr = ensureArray(await larkApi.listAppRules());
+
+    let nextRules = arr;
+    const busy = busyAppKeysRef.current;
+    if (busy.size > 0) {
+      const isBusy = (r: AppRule) =>
+        busy.has(getRuleBusyKey(r)) || busy.has(`rule:${r.id}`);
+      const prevBusyByKey = new Map<string, AppRule>();
+      const prevBusyById = new Map<string, AppRule>();
+      for (const r of prevSnapshot) {
+        if (isBusy(r)) {
+          prevBusyByKey.set(getRuleBusyKey(r), r);
+          prevBusyById.set(r.id, r);
+        }
+      }
+      const usedBusyIds = new Set<string>();
+      const merged: AppRule[] = [];
+      for (const r of arr) {
+        if (!isBusy(r)) {
+          merged.push(r);
+          continue;
+        }
+        const optimistic =
+          prevBusyById.get(r.id) ?? prevBusyByKey.get(getRuleBusyKey(r));
+        if (optimistic && !usedBusyIds.has(optimistic.id)) {
+          usedBusyIds.add(optimistic.id);
+          merged.push(optimistic);
+        }
+      }
+      for (const r of prevSnapshot) {
+        if (isBusy(r) && !usedBusyIds.has(r.id)) {
+          usedBusyIds.add(r.id);
+          merged.push(r);
+        }
+      }
+      nextRules = merged;
+    }
+
+    const prevEnabledKeys = new Set(
+      prevSnapshot.filter((r) => r.enabled).map((r) => getRuleBusyKey(r))
+    );
+    appRulesRef.current = nextRules;
+    setAppRules(nextRules);
+
+    const nextEnabledKeys = new Set(
+      nextRules.filter((r) => r.enabled).map((r) => getRuleBusyKey(r))
+    );
+    let removedAny = false;
+    for (const key of Array.from(restartBaselinePidsRef.current.keys())) {
+      if (!nextEnabledKeys.has(key)) {
+        restartBaselinePidsRef.current.delete(key);
+        removedAny = true;
+      }
+    }
+    if (removedAny) {
+      syncRestartHintKeysState();
+    }
+    for (const r of nextRules) {
+      const key = getRuleBusyKey(r);
+      if (r.enabled && !prevEnabledKeys.has(key)) {
+        captureRestartBaselineForRule(key, r);
+      }
+    }
+  }, [captureRestartBaselineForRule, syncRestartHintKeysState]);
 
   const setAppRulesOptimistic = useCallback(
     (updater: (prev: AppRule[]) => AppRule[]) => {
@@ -315,14 +717,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshConnections = useCallback(async () => {
-    const list = await larkApi.listConnections();
-    setConnections(ensureArray(list));
+    const epoch = connectionsEpochRef.current;
+    const list = ensureArray(await larkApi.listConnections());
+    if (connectionsEpochRef.current !== epoch) return;
+    if (isDocumentHidden()) {
+      pendingConnectionsRef.current = list;
+    } else {
+      pendingConnectionsRef.current = null;
+      setConnections(list);
+    }
   }, []);
 
   const refreshServiceStatus = useCallback(async () => {
-    const next = await larkApi.getServiceStatus();
-    setServiceStatus(next ?? null);
+    const next = (await larkApi.getServiceStatus()) ?? null;
+    setServiceStatus((prev) => (isSameServiceStatus(prev, next) ? prev : next));
   }, []);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const flushAndSync = () => {
+      if (hasPendingTrafficRef.current) {
+        hasPendingTrafficRef.current = false;
+        setTraffic(latestTrafficRef.current);
+      }
+      if (pendingConnectionsRef.current !== null) {
+        const nextConns = pendingConnectionsRef.current;
+        pendingConnectionsRef.current = null;
+        setConnections(nextConns);
+      }
+      if (
+        statusRef.current.state === "connected" ||
+        statusRef.current.state === "degraded"
+      ) {
+        void refreshConnections().catch(() => {});
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      flushAndSync();
+    };
+    const onFocus = () => {
+      flushAndSync();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshConnections]);
 
   // Independent slice hydration so slow calls never block or clobber live updates
   useEffect(() => {
@@ -348,32 +791,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
       .catch(() => {})
       .finally(doneOne);
 
+    const initStatusEpoch = statusEpochRef.current;
+    const initSeq = ++refreshStatusSeqRef.current;
     larkApi
       .getStatus()
       .then((st) => {
-        if (active && !liveStatusSeenRef.current) {
+        if (
+          active &&
+          !liveStatusSeenRef.current &&
+          statusEpochRef.current === initStatusEpoch &&
+          initSeq >= committedRefreshSeqRef.current
+        ) {
+          committedRefreshSeqRef.current = initSeq;
           commitStatus(st);
         }
       })
       .catch(() => {})
       .finally(doneOne);
 
+    const profilesRequestStartedAt = Date.now();
     larkApi
       .listProfiles()
       .then((prof) => {
         if (!active || dirtyProfilesRef.current) return;
         const list = ensureArray(prof);
-        setProfiles((prev) => {
-          // Preserve any live latencies already received during startup
-          if (prev.length === 0) return list;
-          const byId = new Map(prev.map((p) => [p.id, p]));
-          return list.map((p) => {
-            const existing = byId.get(p.id);
-            return existing && latencyUpdatedAtRef.current.has(p.id)
-              ? { ...p, latencyMs: existing.latencyMs }
-              : p;
-          });
-        });
+        setProfiles((prev) =>
+          mergeProfilesWithLiveLatencies(
+            list,
+            prev,
+            latencyUpdatedAtRef.current,
+            profilesRequestStartedAt
+          )
+        );
       })
       .catch(() => {})
       .finally(doneOne);
@@ -398,11 +847,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
       .catch(() => {})
       .finally(doneOne);
 
+    const initConnectionsEpoch = connectionsEpochRef.current;
     larkApi
       .listConnections()
       .then((conns) => {
-        if (active && !liveConnectionsSeenRef.current) {
-          setConnections(ensureArray(conns));
+        if (
+          active &&
+          !liveConnectionsSeenRef.current &&
+          connectionsEpochRef.current === initConnectionsEpoch
+        ) {
+          const arr = ensureArray(conns);
+          if (isDocumentHidden()) {
+            pendingConnectionsRef.current = arr;
+          } else {
+            pendingConnectionsRef.current = null;
+            setConnections(arr);
+          }
         }
       })
       .catch(() => {})
@@ -411,7 +871,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     larkApi
       .getServiceStatus()
       .then((svc) => {
-        if (active) setServiceStatus(svc ?? null);
+        if (active) {
+          const normalized = svc ?? null;
+          setServiceStatus((prev) =>
+            isSameServiceStatus(prev, normalized) ? prev : normalized
+          );
+        }
       })
       .catch(() => {})
       .finally(doneOne);
@@ -431,16 +896,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
         subscribeStatus((next) => {
           if (!disposed) {
             liveStatusSeenRef.current = true;
+            statusEpochRef.current += 1;
             commitStatus(next);
           }
         }),
         subscribeTraffic((sample) => {
-          if (!disposed) setTraffic(normalizeTraffic(sample));
+          if (!disposed) {
+            const next = normalizeTraffic(sample);
+            latestTrafficRef.current = next;
+            if (isDocumentHidden()) {
+              hasPendingTrafficRef.current = true;
+            } else {
+              hasPendingTrafficRef.current = false;
+              setTraffic(next);
+            }
+          }
         }),
         subscribeConnections((list) => {
           if (!disposed) {
+            const arr = ensureArray(list);
             liveConnectionsSeenRef.current = true;
-            setConnections(ensureArray(list));
+            connectionsEpochRef.current += 1;
+            if (isDocumentHidden()) {
+              pendingConnectionsRef.current = arr;
+            } else {
+              pendingConnectionsRef.current = null;
+              setConnections(arr);
+            }
           }
         }),
         subscribeApplying((applying) => {
@@ -537,16 +1019,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
       statusRef.current.state === "connected" ||
       statusRef.current.state === "degraded";
     togglingVpnRef.current = true;
+    statusEpochRef.current += 1;
     setVpnAction(shouldDisconnect ? "disconnecting" : "connecting");
     try {
       const next = shouldDisconnect
         ? await larkApi.disconnectVpn()
         : await larkApi.connectVpn();
+      statusEpochRef.current += 1;
       commitStatus(next);
     } catch (err) {
       notify(formatError(err), "error");
+      const fallbackEpoch = statusEpochRef.current;
       try {
-        commitStatus(await larkApi.getStatus());
+        const fallback = await larkApi.getStatus();
+        if (statusEpochRef.current === fallbackEpoch) {
+          commitStatus(fallback);
+        }
       } catch {
         // Ignore secondary refresh error
       }
@@ -560,14 +1048,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (profileId: string) => {
       if (switchingProfileRef.current || togglingVpnRef.current) return;
       switchingProfileRef.current = true;
+      statusEpochRef.current += 1;
       setSwitchingProfileId(profileId);
       try {
         const next = await larkApi.switchProfile(profileId);
+        statusEpochRef.current += 1;
         commitStatus(next);
       } catch (err) {
         notify(formatError(err), "error");
+        const fallbackEpoch = statusEpochRef.current;
         try {
-          commitStatus(await larkApi.getStatus());
+          const fallback = await larkApi.getStatus();
+          if (statusEpochRef.current === fallbackEpoch) {
+            commitStatus(fallback);
+          }
         } catch {
           // Ignore refresh error
         }
@@ -617,7 +1111,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setBusyAppKeys((prev) => new Set(prev).add(busyKey));
 
       const prevSnapshot =
-        appRulesRef.current.find((r) => r.id === rule.id) ?? null;
+        appRulesRef.current.find(
+          (r) => r.id === rule.id || getRuleBusyKey(r) === busyKey
+        ) ?? null;
+      const wasEnabled = Boolean(prevSnapshot?.enabled);
 
       setAppRulesOptimistic((prev) => {
         const idx = prev.findIndex((r) => r.id === rule.id);
@@ -628,6 +1125,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         return [...prev, rule];
       });
+
+      if (!rule.enabled) {
+        if (restartBaselinePidsRef.current.delete(busyKey)) {
+          syncRestartHintKeysState();
+        }
+      } else if (!wasEnabled) {
+        captureRestartBaselineForRule(busyKey, rule);
+      }
 
       try {
         const saved = await larkApi.saveAppRule(rule);
@@ -650,6 +1155,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
           return prev.filter((r) => r.id !== rule.id);
         });
+        if (!wasEnabled && restartBaselinePidsRef.current.delete(busyKey)) {
+          syncRestartHintKeysState();
+        }
         void refreshStatus().catch(() => {});
         notify(formatError(err), "error");
       } finally {
@@ -661,7 +1169,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [notify, refreshStatus, setAppRulesOptimistic]
+    [
+      captureRestartBaselineForRule,
+      notify,
+      refreshStatus,
+      setAppRulesOptimistic,
+      syncRestartHintKeysState,
+    ]
   );
 
   const deleteAppRuleOptimistic = useCallback(
@@ -673,6 +1187,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const prevSnapshot =
         appRulesRef.current.find((r) => r.id === ruleId) ?? null;
       setAppRulesOptimistic((prev) => prev.filter((r) => r.id !== ruleId));
+      if (restartBaselinePidsRef.current.delete(busyKey)) {
+        syncRestartHintKeysState();
+      }
 
       try {
         await larkApi.deleteAppRule(ruleId);
@@ -693,7 +1210,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         });
       }
     },
-    [notify, refreshStatus, setAppRulesOptimistic]
+    [notify, refreshStatus, setAppRulesOptimistic, syncRestartHintKeysState]
   );
 
   // Persistent component update & service actions (survive tab switches)
@@ -717,7 +1234,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ? await larkApi.updateProxifyreComponent()
               : await larkApi.updateGeodbComponent();
         notify(res.message, "ok");
-        await Promise.allSettled([refreshServiceStatus(), refreshStatus()]);
+        await Promise.allSettled([
+          refreshServiceStatus(),
+          refreshStatus(),
+          refreshSettings(),
+        ]);
         return true;
       } catch (err) {
         notify(formatError(err), "error");
@@ -728,7 +1249,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setComponentProgress(null);
       }
     },
-    [notify, refreshServiceStatus, refreshStatus]
+    [notify, refreshServiceStatus, refreshSettings, refreshStatus]
   );
 
   const runServiceAction = useCallback(
@@ -771,6 +1292,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       applyingChanges,
       switchingProfileId,
       busyAppKeys,
+      restartHintKeys,
       updatingComponent,
       componentProgress,
       serviceAction,
@@ -779,11 +1301,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       updateSettings,
       saveAppRuleOptimistic,
       deleteAppRuleOptimistic,
+      reportRunningProcesses,
       runComponentUpdate,
       runServiceAction,
       setAppRulesOptimistic,
       setNetworkRulesOptimistic,
       refreshStatus,
+      refreshSettings,
       refreshProfiles,
       refreshAppRules,
       refreshNetworkRules,
@@ -807,7 +1331,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshNetworkRules,
       refreshProfiles,
       refreshServiceStatus,
+      refreshSettings,
       refreshStatus,
+      reportRunningProcesses,
+      restartHintKeys,
       runComponentUpdate,
       runServiceAction,
       saveAppRuleOptimistic,

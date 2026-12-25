@@ -15,6 +15,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::models::{AppRule, EnrichedConnection, TrafficSample};
 
 const APP_USER_PREFIX: &str = "app:";
+const WS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Deserializes a JSON `null` or missing array as an empty `Vec<T>`.
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -403,11 +404,14 @@ impl MihomoClient {
 
                 let connect_result = tokio::select! {
                     _ = cancel_rx.changed() => break,
-                    res = tokio_tungstenite::connect_async(ws_url.as_str()) => res,
+                    res = tokio::time::timeout(
+                        WS_IO_TIMEOUT,
+                        tokio_tungstenite::connect_async(ws_url.as_str()),
+                    ) => res,
                 };
 
                 match connect_result {
-                    Ok((ws_stream, _)) => {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_ms = 400;
                         debug!("Connected to mihomo /traffic WebSocket");
                         let (mut write, mut read) = ws_stream.split();
@@ -415,10 +419,20 @@ impl MihomoClient {
                         loop {
                             let next_msg = tokio::select! {
                                 _ = cancel_rx.changed() => {
-                                    let _ = write.close().await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        write.close(),
+                                    )
+                                    .await;
                                     return;
                                 }
-                                msg = read.next() => msg,
+                                res = tokio::time::timeout(WS_IO_TIMEOUT, read.next()) => match res {
+                                    Ok(msg) => msg,
+                                    Err(_) => {
+                                        debug!("Timed out reading mihomo /traffic WebSocket; reconnecting");
+                                        break;
+                                    }
+                                },
                             };
 
                             match next_msg {
@@ -438,7 +452,11 @@ impl MihomoClient {
                                     }
                                 }
                                 Some(Ok(Message::Ping(data))) => {
-                                    let _ = write.send(Message::Pong(data)).await;
+                                    let _ = tokio::time::timeout(
+                                        WS_IO_TIMEOUT,
+                                        write.send(Message::Pong(data)),
+                                    )
+                                    .await;
                                 }
                                 Some(Ok(Message::Close(_))) | None => break,
                                 Some(Ok(_)) => {}
@@ -449,8 +467,11 @@ impl MihomoClient {
                             }
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         debug!(error = %err, "Failed to connect to mihomo /traffic WebSocket");
+                    }
+                    Err(_) => {
+                        debug!("Timed out connecting to mihomo /traffic WebSocket");
                     }
                 }
 
@@ -494,11 +515,14 @@ impl MihomoClient {
 
                 let connect_result = tokio::select! {
                     _ = cancel_rx.changed() => break,
-                    res = tokio_tungstenite::connect_async(ws_url.as_str()) => res,
+                    res = tokio::time::timeout(
+                        WS_IO_TIMEOUT,
+                        tokio_tungstenite::connect_async(ws_url.as_str()),
+                    ) => res,
                 };
 
                 match connect_result {
-                    Ok((ws_stream, _)) => {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_ms = 400;
                         debug!("Connected to mihomo /connections WebSocket");
                         let (mut write, mut read) = ws_stream.split();
@@ -506,10 +530,20 @@ impl MihomoClient {
                         loop {
                             let next_msg = tokio::select! {
                                 _ = cancel_rx.changed() => {
-                                    let _ = write.close().await;
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        write.close(),
+                                    )
+                                    .await;
                                     return;
                                 }
-                                msg = read.next() => msg,
+                                res = tokio::time::timeout(WS_IO_TIMEOUT, read.next()) => match res {
+                                    Ok(msg) => msg,
+                                    Err(_) => {
+                                        debug!("Timed out reading mihomo /connections WebSocket; reconnecting");
+                                        break;
+                                    }
+                                },
                             };
 
                             match next_msg {
@@ -539,7 +573,11 @@ impl MihomoClient {
                                     }
                                 }
                                 Some(Ok(Message::Ping(data))) => {
-                                    let _ = write.send(Message::Pong(data)).await;
+                                    let _ = tokio::time::timeout(
+                                        WS_IO_TIMEOUT,
+                                        write.send(Message::Pong(data)),
+                                    )
+                                    .await;
                                 }
                                 Some(Ok(Message::Close(_))) | None => break,
                                 Some(Ok(_)) => {}
@@ -550,8 +588,11 @@ impl MihomoClient {
                             }
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         debug!(error = %err, "Failed to connect to mihomo /connections WebSocket");
+                    }
+                    Err(_) => {
+                        debug!("Timed out connecting to mihomo /connections WebSocket");
                     }
                 }
 

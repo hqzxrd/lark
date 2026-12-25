@@ -1,10 +1,12 @@
+use std::time::{Duration, Instant};
+
 use lark_ipc::{decode_message, encode_message, ServiceRequest, ServiceResponse, PIPE_NAME};
 use tracing::{error, info, warn};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, BOOL, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
-    ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -20,7 +22,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, ResetEvent, WaitForMultipleObjects,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::nrpt::to_wide_null;
@@ -43,7 +45,7 @@ impl Drop for HandleGuard {
 }
 
 /// RAII guard freeing Win32 `LocalAlloc`-allocated memory (e.g. Security Descriptor).
-struct LocalMemGuard(HLOCAL);
+pub(crate) struct LocalMemGuard(pub(crate) HLOCAL);
 
 impl Drop for LocalMemGuard {
     fn drop(&mut self) {
@@ -250,12 +252,28 @@ fn cancel_overlapped_and_wait(pipe: HANDLE, overlapped: &OVERLAPPED) {
     let _ = unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, true) };
 }
 
+fn remaining_deadline_ms(deadline: Instant) -> Option<u32> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let ms = deadline
+        .saturating_duration_since(now)
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
+    Some(ms.max(1))
+}
+
 fn read_chunk_overlapped(
     pipe: HANDLE,
     io_event: HANDLE,
     stop_event: HANDLE,
     buf: &mut [u8],
+    deadline: Instant,
 ) -> Result<usize, String> {
+    let remaining_ms = remaining_deadline_ms(deadline)
+        .ok_or_else(|| "Timed out waiting for client IPC request".to_string())?;
+
     let _ = unsafe { ResetEvent(io_event) };
     let mut overlapped = OVERLAPPED {
         hEvent: io_event,
@@ -289,7 +307,7 @@ fn read_chunk_overlapped(
         return Err(format!("ReadFile failed: {:?}", err));
     }
 
-    match wait_io_or_stop(io_event, stop_event, IO_TIMEOUT_MS) {
+    match wait_io_or_stop(io_event, stop_event, remaining_ms) {
         WaitOutcome::IoReady => {
             let mut transferred: u32 = 0;
             match unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, false) } {
@@ -324,11 +342,12 @@ fn read_request_line(
     io_event: HANDLE,
     stop_event: HANDLE,
 ) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + Duration::from_millis(IO_TIMEOUT_MS as u64);
     let mut line = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
     loop {
-        let n = read_chunk_overlapped(pipe, io_event, stop_event, &mut chunk)?;
+        let n = read_chunk_overlapped(pipe, io_event, stop_event, &mut chunk, deadline)?;
         if n == 0 {
             break;
         }
@@ -357,8 +376,12 @@ fn write_all_overlapped(
     stop_event: HANDLE,
     data: &[u8],
 ) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(IO_TIMEOUT_MS as u64);
     let mut offset = 0usize;
     while offset < data.len() {
+        let remaining_ms = remaining_deadline_ms(deadline)
+            .ok_or_else(|| "Timed out writing IPC response".to_string())?;
+
         let _ = unsafe { ResetEvent(io_event) };
         let mut overlapped = OVERLAPPED {
             hEvent: io_event,
@@ -379,7 +402,7 @@ fn write_all_overlapped(
             if err != ERROR_IO_PENDING {
                 return Err(format!("WriteFile failed: {:?}", err));
             }
-            match wait_io_or_stop(io_event, stop_event, IO_TIMEOUT_MS) {
+            match wait_io_or_stop(io_event, stop_event, remaining_ms) {
                 WaitOutcome::IoReady => {
                     let mut transferred: u32 = 0;
                     unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, false) }
@@ -410,30 +433,73 @@ fn write_all_overlapped(
     Ok(())
 }
 
-/// Wait briefly (bounded and cancellable on `stop_event`) for the client to finish reading
-/// the response and close its pipe handle (signaling `ERROR_BROKEN_PIPE` / 0-byte EOF),
-/// avoiding synchronous `FlushFileBuffers` deadlocks or same-SID local DoS stalls.
+/// Wait briefly (bounded by a single overall `Instant` deadline and cancellable on `stop_event`)
+/// for the client to finish reading the response and close its pipe handle (signaling
+/// `ERROR_BROKEN_PIPE` / 0-byte EOF), while draining and discarding any unread inbound request
+/// bytes so `UNAUTHORIZED_CALLER` responses are never prematurely purged by `DisconnectNamedPipe`.
 fn wait_for_client_drain(pipe: HANDLE, io_event: HANDLE, stop_event: HANDLE, timeout_ms: u32) {
-    let _ = unsafe { ResetEvent(io_event) };
-    let mut dummy = [0u8; 16];
-    let mut ov = OVERLAPPED {
-        hEvent: io_event,
-        ..Default::default()
-    };
-    let res = unsafe { ReadFile(pipe, Some(&mut dummy), None, Some(&mut ov)) };
-    if res.is_err() {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let mut discard = [0u8; 4096];
+
+    while let Some(remaining_ms) = remaining_deadline_ms(deadline) {
+        if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+            break;
+        }
+
+        let _ = unsafe { ResetEvent(io_event) };
+        let mut ov = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let res = unsafe { ReadFile(pipe, Some(&mut discard), None, Some(&mut ov)) };
+        if res.is_ok() {
+            let mut n: u32 = 0;
+            match unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) } {
+                Ok(()) if n == 0 => break,
+                Ok(()) => continue,
+                Err(_) => {
+                    let gerr = unsafe { GetLastError() };
+                    if gerr == ERROR_MORE_DATA {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
         let err = unsafe { GetLastError() };
-        if err == ERROR_IO_PENDING {
-            match wait_io_or_stop(io_event, stop_event, timeout_ms) {
-                WaitOutcome::IoReady => {
-                    let mut n: u32 = 0;
-                    let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) };
+        if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+            break;
+        }
+        if err == ERROR_MORE_DATA {
+            let mut n: u32 = 0;
+            let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) };
+            continue;
+        }
+        if err != ERROR_IO_PENDING {
+            break;
+        }
+
+        match wait_io_or_stop(io_event, stop_event, remaining_ms) {
+            WaitOutcome::IoReady => {
+                let mut n: u32 = 0;
+                match unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) } {
+                    Ok(()) if n == 0 => break,
+                    Ok(()) => continue,
+                    Err(_) => {
+                        let gerr = unsafe { GetLastError() };
+                        if gerr == ERROR_MORE_DATA {
+                            continue;
+                        }
+                        break;
+                    }
                 }
-                WaitOutcome::StopRequested
-                | WaitOutcome::TimedOut
-                | WaitOutcome::Failed(_) => {
-                    cancel_overlapped_and_wait(pipe, &ov);
-                }
+            }
+            WaitOutcome::StopRequested
+            | WaitOutcome::TimedOut
+            | WaitOutcome::Failed(_) => {
+                cancel_overlapped_and_wait(pipe, &ov);
+                break;
             }
         }
     }
@@ -476,6 +542,11 @@ where
     let io_event_guard = HandleGuard(io_event);
 
     loop {
+        if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+            info!("Named Pipe server stopping gracefully");
+            break;
+        }
+
         let _ = unsafe { ResetEvent(io_event_guard.0) };
         let mut connect_ov = OVERLAPPED {
             hEvent: io_event_guard.0,
@@ -573,4 +644,107 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Threading::SetEvent;
+
+    #[test]
+    fn unauthorized_caller_receives_structured_response_even_with_unread_inbound_bytes() {
+        let pipe_name = format!(r"\\.\pipe\lark-test-unauth-drain-{}", std::process::id());
+        let pipe_w = to_wide_null(&pipe_name);
+        let srv_handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUF_SIZE,
+                PIPE_BUF_SIZE,
+                0,
+                None,
+            )
+        };
+        assert!(
+            srv_handle != INVALID_HANDLE_VALUE && !srv_handle.is_invalid(),
+            "CreateNamedPipeW failed"
+        );
+        let stop_ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+        let srv_raw = srv_handle.0 as usize;
+        let stop_raw = stop_ev.0 as usize;
+
+        let srv_thread = std::thread::spawn(move || {
+            let guard = HandleGuard(HANDLE(srv_raw as *mut c_void));
+            let stop_h = HANDLE(stop_raw as *mut c_void);
+            run_pipe_server_with_handle(
+                guard,
+                stop_h,
+                Some(r"C:\NonExistent\authorized-only-lark.exe"),
+                |_pid, _req| ServiceResponse::Ok {
+                    message: "should not reach handler".to_string(),
+                },
+            )
+        });
+
+        let client_handle = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .expect("CreateFileW failed");
+        let client_guard = HandleGuard(client_handle);
+
+        // Send a multi-hundred-byte request (>16 bytes) and slight pause before reading to
+        // verify wait_for_client_drain drains all inbound bytes without prematurely disconnecting.
+        let req = ServiceRequest::HealthCheck {
+            proxifyre_exe_path: Some("C:\\Program Files\\ProxiFyre\\ProxiFyre.exe".repeat(4)),
+        };
+        let payload = encode_message(&req).unwrap();
+        let mut written = 0u32;
+        unsafe { WriteFile(client_guard.0, Some(&payload), Some(&mut written), None) }.unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let mut resp_buf = [0u8; 4096];
+        let mut read = 0u32;
+        unsafe { ReadFile(client_guard.0, Some(&mut resp_buf), Some(&mut read), None) }
+            .expect("client ReadFile must receive UNAUTHORIZED_CALLER before disconnect");
+        assert!(read > 0, "expected non-empty UNAUTHORIZED_CALLER JSON");
+        let line = &resp_buf[..read as usize];
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let decoded: ServiceResponse = decode_message(trimmed).expect("valid ServiceResponse JSON");
+        match decoded {
+            ServiceResponse::Error { code, .. } => assert_eq!(code, "UNAUTHORIZED_CALLER"),
+            other => panic!("expected UNAUTHORIZED_CALLER, got {other:?}"),
+        }
+
+        drop(client_guard);
+        let stop_guard = HandleGuard(stop_ev);
+        let _ = unsafe { SetEvent(stop_guard.0) };
+        // Wake blocked ConnectNamedPipe cleanly if it re-entered accept before SetEvent.
+        let _ = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        let _ = srv_thread.join();
+    }
 }

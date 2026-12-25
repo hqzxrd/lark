@@ -17,7 +17,7 @@ import { EmptyState } from "@/shared/ui/EmptyState";
 type NetworkFilter = "all" | "tcp" | "udp";
 
 export function ConnectionsPage() {
-  const { refreshConnections, notify } = useApp();
+  const { appRules, refreshConnections, notify } = useApp();
   const connections = useConnections();
   const [query, setQuery] = useState("");
   const deferredQuery = useDeferredValue(query);
@@ -31,9 +31,19 @@ export function ConnectionsPage() {
     });
   }, [refreshConnections]);
 
+  const iconByAppId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rule of appRules) {
+      if (rule.id && rule.iconDataUrl) {
+        map.set(rule.id, rule.iconDataUrl);
+      }
+    }
+    return map;
+  }, [appRules]);
+
   const filtered = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
-    return connections.filter((c) => {
+    const matched = connections.filter((c) => {
       if (netFilter !== "all" && (c.network ?? "").toLowerCase() !== netFilter) {
         return false;
       }
@@ -47,6 +57,11 @@ export function ConnectionsPage() {
         (c.rule ?? "").toLowerCase().includes(q)
       );
     });
+    return matched.sort(
+      (a, b) =>
+        (b.start ?? "").localeCompare(a.start ?? "") ||
+        (a.id ?? "").localeCompare(b.id ?? "")
+    );
   }, [connections, deferredQuery, netFilter]);
 
   const handleCloseOne = useCallback(
@@ -174,6 +189,11 @@ export function ConnectionsPage() {
                   <ConnectionRow
                     key={conn.id}
                     connection={conn}
+                    appIcon={
+                      conn.appIcon ??
+                      iconByAppId.get(conn.appId ?? "") ??
+                      null
+                    }
                     onClose={handleCloseOne}
                   />
                 ))}

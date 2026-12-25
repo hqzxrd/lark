@@ -21,6 +21,33 @@ const RESERVED_PROXY_NAMES: &[&str] = &[
     "..",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeoDbStatus {
+    pub has_geosite: bool,
+    pub has_mmdb: bool,
+    pub has_geoip_dat: bool,
+}
+
+impl GeoDbStatus {
+    pub const fn all_present() -> Self {
+        Self {
+            has_geosite: true,
+            has_mmdb: true,
+            has_geoip_dat: true,
+        }
+    }
+
+    pub const fn has_any_geoip(self) -> bool {
+        self.has_mmdb || self.has_geoip_dat
+    }
+}
+
+impl Default for GeoDbStatus {
+    fn default() -> Self {
+        Self::all_present()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MihomoConfigInput<'a> {
     pub profile: &'a Profile,
@@ -51,6 +78,15 @@ pub struct GeneratedMihomoConfig {
 /// Generates the complete runtime `mihomo.yaml` configuration along with the mapping from
 /// `Profile::id` to the exact allocated proxy `name` inside mihomo.
 pub fn generate_mihomo_config(input: &MihomoConfigInput<'_>) -> AppResult<GeneratedMihomoConfig> {
+    generate_mihomo_config_with_geodb(input, GeoDbStatus::all_present())
+}
+
+/// Generates the complete runtime `mihomo.yaml` configuration while adapting GeoIP / GeoSite
+/// rules and `geodata-mode` to the actual Geo database files available on disk.
+pub fn generate_mihomo_config_with_geodb(
+    input: &MihomoConfigInput<'_>,
+    geo_db: GeoDbStatus,
+) -> AppResult<GeneratedMihomoConfig> {
     validate_config_input(input)?;
 
     let effective_ipv6 = compute_effective_ipv6(input.settings.ipv6_policy, input.profile);
@@ -73,6 +109,9 @@ pub fn generate_mihomo_config(input: &MihomoConfigInput<'_>) -> AppResult<Genera
     insert_str(&mut root, "ipv6", YamlValue::Bool(effective_ipv6));
     insert_str(&mut root, "unified-delay", YamlValue::Bool(true));
     insert_str(&mut root, "geo-auto-update", YamlValue::Bool(false));
+    if !geo_db.has_mmdb && geo_db.has_geoip_dat {
+        insert_str(&mut root, "geodata-mode", YamlValue::Bool(true));
+    }
     let mut profile_section = YamlMapping::new();
     insert_str(&mut profile_section, "store-selected", YamlValue::Bool(false));
     insert_str(&mut root, "profile", YamlValue::Mapping(profile_section));
@@ -98,7 +137,7 @@ pub fn generate_mihomo_config(input: &MihomoConfigInput<'_>) -> AppResult<Genera
     let (proxies_seq, active_proxy_name, profile_proxy_names) = build_proxies(input);
     insert_str(&mut root, "proxies", YamlValue::Sequence(proxies_seq));
     insert_str(&mut root, "proxy-groups", build_proxy_groups(&active_proxy_name));
-    insert_str(&mut root, "rules", build_rules(input, effective_ipv6));
+    insert_str(&mut root, "rules", build_rules(input, effective_ipv6, geo_db));
 
     let raw_yaml = serde_yaml::to_string(&YamlValue::Mapping(root))
         .map_err(|e| AppError::ConfigGeneration(format!("Failed to serialize mihomo YAML: {e}")))?;
@@ -114,6 +153,13 @@ pub fn generate_mihomo_config(input: &MihomoConfigInput<'_>) -> AppResult<Genera
 /// and active optional module hooks.
 pub fn generate_mihomo_yaml(input: &MihomoConfigInput<'_>) -> AppResult<String> {
     generate_mihomo_config(input).map(|cfg| cfg.yaml)
+}
+
+pub fn generate_mihomo_yaml_with_geodb(
+    input: &MihomoConfigInput<'_>,
+    geo_db: GeoDbStatus,
+) -> AppResult<String> {
+    generate_mihomo_config_with_geodb(input, geo_db).map(|cfg| cfg.yaml)
 }
 
 fn validate_config_input(input: &MihomoConfigInput<'_>) -> AppResult<()> {
@@ -237,6 +283,13 @@ fn build_listeners(input: &MihomoConfigInput<'_>) -> YamlValue {
     YamlValue::Sequence(listeners)
 }
 
+fn is_safe_app_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id
+            .chars()
+            .any(|c| matches!(c, ',' | '(' | ')') || c.is_whitespace() || c.is_control())
+}
+
 fn collect_listener_users(
     app_rules: &[AppRule],
     kill_switch_only: bool,
@@ -250,7 +303,7 @@ fn collect_listener_users(
             continue;
         }
         let id = rule.id.trim();
-        if id.is_empty() || !seen_ids.insert(id.to_string()) {
+        if !is_safe_app_rule_id(id) || !seen_ids.insert(id.to_string()) {
             continue;
         }
         let mut entry = YamlMapping::new();
@@ -489,14 +542,22 @@ fn build_proxy_groups(active_proxy_name: &str) -> YamlValue {
     YamlValue::Sequence(vec![YamlValue::Mapping(group)])
 }
 
-fn build_rules(input: &MihomoConfigInput<'_>, effective_ipv6: bool) -> YamlValue {
+fn build_rules(
+    input: &MihomoConfigInput<'_>,
+    effective_ipv6: bool,
+    geo_db: GeoDbStatus,
+) -> YamlValue {
     let mut rules: Vec<YamlValue> = Vec::new();
 
     // 1. Optional module top-priority direct domains (above strict listener and RU -> Direct).
     let mut seen_top_domains = HashSet::new();
     for raw_domain in &input.module_hooks.top_priority_direct_domains {
         let domain = normalize_domain_suffix(raw_domain);
-        if domain.is_empty() || !seen_top_domains.insert(domain.to_ascii_lowercase()) {
+        if domain.is_empty()
+            || domain.contains(',')
+            || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !seen_top_domains.insert(domain.to_ascii_lowercase())
+        {
             continue;
         }
         rules.push(YamlValue::String(format!("DOMAIN-SUFFIX,{domain},DIRECT")));
@@ -519,7 +580,7 @@ fn build_rules(input: &MihomoConfigInput<'_>, effective_ipv6: bool) -> YamlValue
     // directly to the ISP; mihomo cleanly rejects UDP packets tagged with `app:<rule.id>`.
     for app_rule in input.app_rules.iter().filter(|r| r.enabled && r.tcp_only) {
         let rule_id = app_rule.id.trim();
-        if rule_id.is_empty() || rule_id.contains(',') {
+        if !is_safe_app_rule_id(rule_id) {
             continue;
         }
         rules.push(YamlValue::String(format!(
@@ -546,7 +607,27 @@ fn build_rules(input: &MihomoConfigInput<'_>, effective_ipv6: bool) -> YamlValue
     }
 
     // 5. Private LAN ranges always bypass VPN without triggering local DNS lookups.
-    rules.push(YamlValue::String("GEOIP,private,DIRECT,no-resolve".to_string()));
+    if geo_db.has_any_geoip() {
+        rules.push(YamlValue::String("GEOIP,private,DIRECT,no-resolve".to_string()));
+    } else {
+        for cidr in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+        ] {
+            rules.push(YamlValue::String(format!("IP-CIDR,{cidr},DIRECT,no-resolve")));
+        }
+        if effective_ipv6 {
+            for cidr6 in ["::1/128", "fc00::/7", "fe80::/10"] {
+                rules.push(YamlValue::String(format!(
+                    "IP-CIDR6,{cidr6},DIRECT,no-resolve"
+                )));
+            }
+        }
+    }
 
     // 6. Independent RU -> Direct bypass rules (no-resolve prevents ISP DNS latency/poisoning on foreign domains).
     if input.settings.ru_direct {
@@ -554,10 +635,14 @@ fn build_rules(input: &MihomoConfigInput<'_>, effective_ipv6: bool) -> YamlValue
             "DOMAIN-SUFFIX,ru,DIRECT",
             "DOMAIN-SUFFIX,xn--p1ai,DIRECT",
             "DOMAIN-SUFFIX,su,DIRECT",
-            "GEOSITE,category-ru,DIRECT",
-            "GEOIP,RU,DIRECT,no-resolve",
         ] {
             rules.push(YamlValue::String(r.to_string()));
+        }
+        if geo_db.has_geosite {
+            rules.push(YamlValue::String("GEOSITE,category-ru,DIRECT".to_string()));
+        }
+        if geo_db.has_any_geoip() {
+            rules.push(YamlValue::String("GEOIP,RU,DIRECT,no-resolve".to_string()));
         }
     }
 
@@ -602,12 +687,25 @@ fn format_network_rule(rule: &NetworkRule) -> Option<String> {
     Some(line)
 }
 
-fn normalize_domain_suffix(raw: &str) -> String {
+pub(crate) fn normalize_domain_suffix(raw: &str) -> String {
     let mut s = raw.trim();
-    while let Some(stripped) = s.strip_prefix("*.") {
-        s = stripped;
+    loop {
+        if let Some(stripped) = s.strip_prefix("*.") {
+            s = stripped;
+        } else if let Some(stripped) = s.strip_prefix("+.") {
+            s = stripped;
+        } else if let Some(stripped) = s.strip_prefix('.') {
+            s = stripped;
+        } else {
+            break;
+        }
     }
-    s.trim_start_matches('.').to_string()
+    let trimmed = s.trim();
+    if matches!(trimmed, "*" | "+") {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub(crate) fn validate_and_normalize_ipv4_cidr(raw: &str) -> Option<String> {
@@ -1354,5 +1452,145 @@ PersistentKeepalive = 25
             "loopback proxy must not bind physical interface-name:\n{}",
             generated.yaml
         );
+    }
+
+    #[test]
+    fn adapts_rules_and_geodata_mode_when_geodb_files_are_missing() {
+        let active = sample_reality_profile("Main", "00a1b2");
+        let settings = AppSettings {
+            ru_direct: true,
+            ipv6_policy: Ipv6Policy::Enable,
+            ..AppSettings::default()
+        };
+        let hooks = ModuleHooksSnapshot::default();
+        let input = MihomoConfigInput {
+            profile: &active,
+            settings: &settings,
+            app_rules: &[],
+            network_rules: &[],
+            module_hooks: &hooks,
+            api_port: 19090,
+            app_standard_port: None,
+            app_strict_port: None,
+            api_secret: "secret",
+            session_auth_password: "pw",
+            external_profiles: &[],
+        };
+
+        // Case 1: Only geoip.dat present (no mmdb, no geosite.dat) -> geodata-mode: true, no GEOSITE.
+        let yaml_dat = generate_mihomo_yaml_with_geodb(
+            &input,
+            GeoDbStatus {
+                has_geosite: false,
+                has_mmdb: false,
+                has_geoip_dat: true,
+            },
+        )
+        .unwrap();
+        let parsed_dat: YamlValue = serde_yaml::from_str(&yaml_dat).unwrap();
+        assert_eq!(parsed_dat["geodata-mode"].as_bool(), Some(true));
+        let rules_dat: Vec<&str> = parsed_dat["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(rules_dat.contains(&"GEOIP,private,DIRECT,no-resolve"));
+        assert!(rules_dat.contains(&"GEOIP,RU,DIRECT,no-resolve"));
+        assert!(rules_dat.contains(&"DOMAIN-SUFFIX,ru,DIRECT"));
+        assert!(!rules_dat.contains(&"GEOSITE,category-ru,DIRECT"));
+
+        // Case 2: Neither mmdb nor geoip.dat nor geosite.dat present -> RFC1918/loopback CIDRs, no GEOIP/GEOSITE.
+        let yaml_none = generate_mihomo_yaml_with_geodb(
+            &input,
+            GeoDbStatus {
+                has_geosite: false,
+                has_mmdb: false,
+                has_geoip_dat: false,
+            },
+        )
+        .unwrap();
+        let parsed_none: YamlValue = serde_yaml::from_str(&yaml_none).unwrap();
+        assert!(parsed_none.get("geodata-mode").is_none());
+        let rules_none: Vec<&str> = parsed_none["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!rules_none.contains(&"GEOIP,private,DIRECT,no-resolve"));
+        assert!(!rules_none.contains(&"GEOIP,RU,DIRECT,no-resolve"));
+        assert!(!rules_none.contains(&"GEOSITE,category-ru,DIRECT"));
+        for expected in [
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+            "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+            "DOMAIN-SUFFIX,ru,DIRECT",
+            "DOMAIN-SUFFIX,xn--p1ai,DIRECT",
+            "DOMAIN-SUFFIX,su,DIRECT",
+        ] {
+            assert!(rules_none.contains(&expected), "missing rule {expected}");
+        }
+    }
+
+    #[test]
+    fn sanitizes_plus_dot_suffixes_top_priority_domains_and_tcp_only_rule_ids() {
+        let active = sample_reality_profile("Main", "00a1b2");
+        let settings = AppSettings::default();
+        let hooks = ModuleHooksSnapshot {
+            top_priority_direct_domains: vec![
+                "+.auth.example.org".to_string(),
+                "bad,injected,REJECT".to_string(),
+                "bad\nline.example".to_string(),
+            ],
+            ..ModuleHooksSnapshot::default()
+        };
+        let mut bad_paren_rule = sample_app_rule("bad(id)", true, false);
+        bad_paren_rule.tcp_only = true;
+        let mut bad_space_rule = sample_app_rule("bad id", true, false);
+        bad_space_rule.tcp_only = true;
+        let mut good_rule = sample_app_rule("good-app_1.0", true, false);
+        good_rule.tcp_only = true;
+
+        let network_rules = vec![NetworkRule {
+            id: "r-plus".to_string(),
+            match_type: RuleMatchType::DomainSuffix,
+            value: "+.cdn.example.org".to_string(),
+            action: RuleAction::Direct,
+            enabled: true,
+            comment: None,
+        }];
+
+        let app_rules = vec![bad_paren_rule, bad_space_rule, good_rule];
+        let yaml = generate_mihomo_yaml(&MihomoConfigInput {
+            profile: &active,
+            settings: &settings,
+            app_rules: &app_rules,
+            network_rules: &network_rules,
+            module_hooks: &hooks,
+            api_port: 19090,
+            app_standard_port: Some(19108),
+            app_strict_port: None,
+            api_secret: "secret",
+            session_auth_password: "pw",
+            external_profiles: &[],
+        })
+        .unwrap();
+
+        assert!(yaml.contains("DOMAIN-SUFFIX,auth.example.org,DIRECT"), "YAML:\n{yaml}");
+        assert!(!yaml.contains("bad,injected"), "YAML:\n{yaml}");
+        assert!(yaml.contains("DOMAIN-SUFFIX,cdn.example.org,DIRECT"), "YAML:\n{yaml}");
+        assert!(
+            yaml.contains("AND,((IN-USER,app:good-app_1.0),(NETWORK,UDP)),REJECT"),
+            "YAML:\n{yaml}"
+        );
+        assert!(!yaml.contains("bad(id)"), "YAML:\n{yaml}");
+        assert!(!yaml.contains("bad id"), "YAML:\n{yaml}");
     }
 }

@@ -24,13 +24,14 @@ export function RulesPage() {
     networkRules,
     applyingChanges,
     updateSettings,
-    refreshNetworkRules,
     setNetworkRulesOptimistic,
     notify,
   } = useApp();
   const [query, setQuery] = useState("");
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const busyIdsRef = useRef<Set<string>>(new Set());
+  const networkRulesRef = useRef(networkRules);
+  networkRulesRef.current = networkRules;
   const [ruDirectBusy, setRuDirectBusy] = useState(false);
 
   const rulesSections = useMemo(
@@ -74,9 +75,57 @@ export function RulesPage() {
   };
 
   const handleAdd = async (rule: NetworkRule): Promise<boolean> => {
+    const normValue = rule.value.trim().toLowerCase();
+    const existing =
+      networkRulesRef.current.find(
+        (r) =>
+          r.matchType === rule.matchType &&
+          r.value.trim().toLowerCase() === normValue
+      ) ?? null;
+
+    if (existing) {
+      if (busyIdsRef.current.has(existing.id)) return false;
+      busyIdsRef.current.add(existing.id);
+      setBusyIds((prev) => new Set(prev).add(existing.id));
+      const prevSnapshot = existing;
+      const updated: NetworkRule = {
+        ...existing,
+        value: rule.value,
+        action: rule.action,
+        enabled: true,
+      };
+      setNetworkRulesOptimistic((prev) =>
+        prev.map((r) => (r.id === existing.id ? updated : r))
+      );
+      try {
+        const saved = await larkApi.saveNetworkRule(updated);
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === existing.id ? saved : r))
+        );
+        return true;
+      } catch (err) {
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === existing.id ? prevSnapshot : r))
+        );
+        notify(formatError(err), "error");
+        return false;
+      } finally {
+        busyIdsRef.current.delete(existing.id);
+        setBusyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(existing.id);
+          return next;
+        });
+      }
+    }
+
     try {
       const saved = await larkApi.saveNetworkRule(rule);
-      setNetworkRulesOptimistic((prev) => [...prev.filter((r) => r.id !== saved.id), saved]);
+      setNetworkRulesOptimistic((prev) =>
+        prev.some((r) => r.id === saved.id)
+          ? prev.map((r) => (r.id === saved.id ? saved : r))
+          : [...prev, saved]
+      );
       return true;
     } catch (err) {
       notify(formatError(err), "error");
@@ -86,14 +135,21 @@ export function RulesPage() {
 
   const handleToggle = (rule: NetworkRule, enabled: boolean) => {
     void withRuleBusy(rule.id, async () => {
-      const updated = { ...rule, enabled };
+      const prevSnapshot =
+        networkRulesRef.current.find((r) => r.id === rule.id) ?? rule;
+      const updated = { ...prevSnapshot, enabled };
       setNetworkRulesOptimistic((prev) =>
         prev.map((r) => (r.id === rule.id ? updated : r))
       );
       try {
-        await larkApi.saveNetworkRule(updated);
+        const saved = await larkApi.saveNetworkRule(updated);
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === rule.id ? saved : r))
+        );
       } catch (err) {
-        await refreshNetworkRules().catch(() => {});
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === rule.id ? prevSnapshot : r))
+        );
         throw err;
       }
     });
@@ -101,14 +157,21 @@ export function RulesPage() {
 
   const handleCycleAction = (rule: NetworkRule, action: RuleAction) => {
     void withRuleBusy(rule.id, async () => {
-      const updated = { ...rule, action };
+      const prevSnapshot =
+        networkRulesRef.current.find((r) => r.id === rule.id) ?? rule;
+      const updated = { ...prevSnapshot, action };
       setNetworkRulesOptimistic((prev) =>
         prev.map((r) => (r.id === rule.id ? updated : r))
       );
       try {
-        await larkApi.saveNetworkRule(updated);
+        const saved = await larkApi.saveNetworkRule(updated);
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === rule.id ? saved : r))
+        );
       } catch (err) {
-        await refreshNetworkRules().catch(() => {});
+        setNetworkRulesOptimistic((prev) =>
+          prev.map((r) => (r.id === rule.id ? prevSnapshot : r))
+        );
         throw err;
       }
     });
@@ -116,11 +179,22 @@ export function RulesPage() {
 
   const handleDelete = (ruleId: string) => {
     void withRuleBusy(ruleId, async () => {
+      const currentList = networkRulesRef.current;
+      const prevIdx = currentList.findIndex((r) => r.id === ruleId);
+      const prevSnapshot = prevIdx >= 0 ? currentList[prevIdx] : null;
       setNetworkRulesOptimistic((prev) => prev.filter((r) => r.id !== ruleId));
       try {
         await larkApi.deleteNetworkRule(ruleId);
       } catch (err) {
-        await refreshNetworkRules().catch(() => {});
+        if (prevSnapshot) {
+          setNetworkRulesOptimistic((prev) => {
+            if (prev.some((r) => r.id === ruleId)) return prev;
+            const next = [...prev];
+            const insertAt = Math.min(Math.max(0, prevIdx), next.length);
+            next.splice(insertAt, 0, prevSnapshot);
+            return next;
+          });
+        }
         throw err;
       }
     });

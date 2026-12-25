@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,16 +10,18 @@ use serde::Serialize;
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::{AppRule, AppSettings, NetworkRule, Profile};
 
-const RESTRICTED_DIR_SEGMENTS: [&str; 3] = [
-    "\\program files\\",
-    "\\program files (x86)\\",
-    "\\windows\\",
+const PROTECTED_DIR_ENV_VARS: [&str; 5] = [
+    "SystemRoot",
+    "windir",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
 ];
 
-const RESTRICTED_DIR_SUFFIXES: [&str; 3] = [
-    "\\program files",
-    "\\program files (x86)",
-    "\\windows",
+const FALLBACK_PROTECTED_ROOTS: [&str; 3] = [
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
 ];
 
 /// Portable directory layout and atomic JSON/YAML persistence rooted next to `lark.exe`
@@ -181,7 +184,7 @@ impl PortableStorage {
             ))
         })?;
 
-        let mut profiles = Vec::new();
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         for entry_res in entries {
             let entry = entry_res.map_err(|err| {
                 AppError::Storage(format!(
@@ -202,6 +205,38 @@ impl PortableStorage {
                 continue;
             }
 
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                tracing::warn!(
+                    "Skipping profile file with non-UTF-8 stem '{}'",
+                    path.display()
+                );
+                continue;
+            };
+            if let Err(err) = validate_safe_id(stem, "profile file stem") {
+                tracing::warn!(
+                    "Skipping profile file '{}' with invalid stem '{}': {err}",
+                    path.display(),
+                    stem
+                );
+                continue;
+            }
+            candidates.push((stem.to_string(), path));
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut profiles = Vec::new();
+        for (stem, path) in candidates {
+            if !seen_ids.insert(stem.to_ascii_lowercase()) {
+                tracing::warn!(
+                    "Skipping duplicate profile stem '{}' at '{}'",
+                    stem,
+                    path.display()
+                );
+                continue;
+            }
+
             let raw = match fs::read_to_string(&path) {
                 Ok(r) => r,
                 Err(err) => {
@@ -209,13 +244,21 @@ impl PortableStorage {
                     continue;
                 }
             };
-            let profile: Profile = match serde_json::from_str(raw.trim_start_matches('\u{FEFF}')) {
-                Ok(p) => p,
-                Err(err) => {
-                    tracing::warn!("Skipping malformed profile file '{}': {err}", path.display());
-                    continue;
-                }
-            };
+            let mut profile: Profile =
+                match serde_json::from_str(raw.trim_start_matches('\u{FEFF}')) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::warn!(
+                            "Skipping malformed profile file '{}': {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+
+            if validate_safe_id(&profile.id, "profile id").is_err() || profile.id != stem {
+                profile.id = stem;
+            }
             profiles.push(profile);
         }
 
@@ -231,8 +274,13 @@ impl PortableStorage {
 
     pub fn load_profile(&self, id: &str) -> AppResult<Profile> {
         let path = self.profile_path(id)?;
-        self.load_json_file(&path)?
-            .ok_or_else(|| AppError::NotFound(format!("Profile '{id}' not found")))
+        let mut profile: Profile = self
+            .load_json_file(&path)?
+            .ok_or_else(|| AppError::NotFound(format!("Profile '{id}' not found")))?;
+        if profile.id != id {
+            profile.id = id.to_string();
+        }
+        Ok(profile)
     }
 
     pub fn save_profile(&self, profile: &Profile) -> AppResult<()> {
@@ -385,23 +433,96 @@ fn validate_safe_id(id: &str, label: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn detect_restricted_location(path: &Path) -> Option<String> {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
+fn normalize_windows_prefix_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim().replace('/', "\\");
+    let lower_head = s.to_ascii_lowercase();
+    if lower_head.starts_with(r"\\?\unc\") {
+        s = format!(r"\\{}", &s[8..]);
+    } else if lower_head.starts_with(r"\\?\") || lower_head.starts_with(r"\??\") {
+        s = s[4..].to_string();
+    }
 
-    for (segment, suffix) in RESTRICTED_DIR_SEGMENTS
-        .iter()
-        .zip(RESTRICTED_DIR_SUFFIXES.iter())
-    {
-        if normalized.contains(segment) || normalized.ends_with(suffix) {
-            return Some(format!(
-                "Portable folder '{}' is inside a protected Windows system directory. Move Lark to a user-writable folder (for example C:\\Tools\\Lark) to avoid UAC VirtualStore split-brain.",
-                path.display()
-            ));
+    let is_unc = s.starts_with(r"\\");
+    let body = if is_unc { &s[2..] } else { s.as_str() };
+    let min_root_parts = if is_unc { 2usize } else { 1usize };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in body.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." {
+            if parts.len() > min_root_parts {
+                parts.pop();
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+
+    if parts.len() < min_root_parts {
+        return None;
+    }
+    if !is_unc {
+        let first = parts[0].as_bytes();
+        let is_drive = first.len() == 2 && first[0].is_ascii_alphabetic() && first[1] == b':';
+        if !is_drive {
+            return None;
+        }
+    }
+
+    let joined = parts.join("\\");
+    let rebuilt = if is_unc {
+        format!(r"\\{joined}")
+    } else {
+        joined
+    };
+    Some(rebuilt.to_lowercase())
+}
+
+fn is_within_protected_root(candidate_norm: &str, root_norm: &str) -> bool {
+    if root_norm.is_empty() {
+        return false;
+    }
+    candidate_norm == root_norm
+        || candidate_norm
+            .strip_prefix(root_norm)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn detect_restricted_location(path: &Path) -> Option<String> {
+    let raw_lossy = path.to_string_lossy();
+    let candidate_norm = normalize_windows_prefix_path(&raw_lossy).or_else(|| {
+        let cwd = std::env::current_dir().ok()?;
+        normalize_windows_prefix_path(&cwd.join(path).to_string_lossy())
+    })?;
+
+    let mut roots: Vec<String> = Vec::with_capacity(8);
+    for env_key in PROTECTED_DIR_ENV_VARS {
+        if let Some(val) = std::env::var_os(env_key) {
+            if let Some(norm) = normalize_windows_prefix_path(&val.to_string_lossy()) {
+                if !roots.contains(&norm) {
+                    roots.push(norm);
+                }
+            }
+        }
+    }
+    for fallback in FALLBACK_PROTECTED_ROOTS {
+        if let Some(norm) = normalize_windows_prefix_path(fallback) {
+            if !roots.contains(&norm) {
+                roots.push(norm);
+            }
+        }
+    }
+
+    if roots
+        .iter()
+        .any(|root| is_within_protected_root(&candidate_norm, root))
+    {
+        return Some(format!(
+            "Portable folder '{}' is inside a protected Windows system directory. Move Lark to a user-writable folder (for example C:\\Tools\\Lark) to avoid UAC VirtualStore split-brain.",
+            path.display()
+        ));
     }
     None
 }
@@ -619,6 +740,19 @@ mod tests {
             assert!(!ok, "expected {protected} to be rejected");
             assert!(reason.is_some());
         }
+
+        // User folders that merely contain `windows` or `Program Files` as inner directory names
+        // must NOT be falsely flagged as OS system directories.
+        for allowed_user_path in [
+            r"C:\Users\Alice\Desktop\windows\Lark",
+            r"D:\Projects\Program Files\Lark",
+            r"C:\Windows_Portable\Lark",
+        ] {
+            assert!(
+                detect_restricted_location(Path::new(allowed_user_path)).is_none(),
+                "expected {allowed_user_path} not to be flagged as restricted"
+            );
+        }
     }
 
     #[test]
@@ -824,5 +958,40 @@ mod tests {
             storage.load_module_config::<SampleModuleConfig>("..\\evil"),
             Err(AppError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn list_profiles_aligns_mismatched_or_unsafe_manual_ids_and_skips_invalid_stems() {
+        let tmp = TempDirGuard::new("manual-profile-align");
+        let storage = PortableStorage::from_dir(tmp.path.clone());
+        storage.ensure_layout().expect("ensure layout");
+
+        // Manual JSON with mismatched & unsafe internal `id` should align to file stem `manual-eu`.
+        let mismatched = r#"{"id":"My Unsafe / ID","name":"Manual EU","protocol":"vless","server":"1.1.1.1","port":443}"#;
+        fs::write(
+            storage.profiles_dir().join("manual-eu.json"),
+            mismatched.as_bytes(),
+        )
+        .expect("write manual-eu.json");
+
+        // Invalid stem (`bad stem!.json`) should be skipped rather than breaking profile operations.
+        fs::write(
+            storage.profiles_dir().join("bad stem!.json"),
+            mismatched.as_bytes(),
+        )
+        .expect("write bad stem");
+
+        let listed = storage.list_profiles().expect("list profiles");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "manual-eu");
+        let loaded = storage.load_profile("manual-eu").expect("load manual-eu");
+        assert_eq!(loaded.id, "manual-eu");
+        storage
+            .save_profile(&loaded)
+            .expect("aligned manual profile must be editable/savable");
+        storage
+            .delete_profile(&listed[0].id)
+            .expect("aligned manual profile must be deletable");
+        assert!(storage.list_profiles().unwrap().is_empty());
     }
 }
