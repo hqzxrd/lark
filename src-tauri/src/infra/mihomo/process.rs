@@ -648,9 +648,12 @@ impl RotatingLogWriter {
             let _ = w.flush();
         }
         self.dirty = false;
+        self.written_bytes = 0;
 
-        let _ = fs::remove_file(&self.rotated_path);
-        let _ = fs::rename(&self.path, &self.rotated_path);
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.rotated_path);
+            let _ = fs::rename(&self.path, &self.rotated_path);
+        }
 
         match OpenOptions::new()
             .create(true)
@@ -660,7 +663,6 @@ impl RotatingLogWriter {
         {
             Ok(file) => {
                 self.writer = Some(BufWriter::new(file));
-                self.written_bytes = 0;
             }
             Err(err) => {
                 warn!(
@@ -846,6 +848,47 @@ mod tests {
         assert!(rotated_path.is_file(), "expected rotated mihomo.log.1");
         let current_contents = fs::read_to_string(&log_path).expect("read current log");
         assert!(current_contents.contains("after-non-utf8-and-rotation"));
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rotate_resets_counter_and_preserves_rotated_log_when_active_file_missing() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lark-mihomo-rotate-guard-{}-{}",
+            std::process::id(),
+            &generate_random_secret()[..12]
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let log_path = tmp_dir.join("mihomo.log");
+        let rotated_path = tmp_dir.join("mihomo.log.1");
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .expect("open log");
+        let mut writer = RotatingLogWriter::new(log_path.clone(), file, 16);
+
+        // Simulate a prior rotation whose active log file was moved to `.1` and failed to reopen.
+        writer.writer = None;
+        writer.written_bytes = 64;
+        fs::remove_file(&log_path).expect("remove active log");
+        fs::write(&rotated_path, b"precious-previous-log\n").expect("write rotated log");
+
+        // Simulate a transient reopen error (parent directory unavailable) while `.1` already exists:
+        // `rotate()` must reset `written_bytes` to 0 and leave `mihomo.log.1` intact across subsequent writes.
+        writer.path = tmp_dir.join("missing-subdir").join("mihomo.log");
+        writer.rotate();
+        assert!(writer.writer.is_none());
+        assert_eq!(writer.written_bytes, 0);
+        writer.write_line("line-while-reopen-failed", true);
+        assert_eq!(
+            fs::read_to_string(&rotated_path).expect("rotated log preserved"),
+            "precious-previous-log\n"
+        );
 
         drop(writer);
         let _ = fs::remove_dir_all(&tmp_dir);

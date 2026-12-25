@@ -31,7 +31,7 @@ const STUN_BINDING_SUCCESS: u16 = 0x0101;
 const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_ATTR_SOFTWARE: u16 = 0x8022;
-const STUN_ATTR_PADDING_OPT: u16 = 0xC057;
+const STUN_ATTR_PADDING_OPT: u16 = 0x80FF;
 
 const STUN_ENDPOINTS: &[(&str, u16)] = &[
     ("stun.cloudflare.com", 3478),
@@ -527,7 +527,7 @@ async fn probe_stun_via_socks(
 /// Constructs an RFC 5389 STUN Binding Request padded to at least `target_payload_len` bytes
 /// (minimum 20, rounded up to 4-byte STUN boundary). Keeps `SOFTWARE` (`0x8022`) <= 64 bytes
 /// per RFC 5389 §15.10 and pads remaining space with comprehension-optional unknown attributes
-/// (`0xC057`) in chunks <= 512 bytes each.
+/// (`0x80FF`) in chunks <= 512 bytes each.
 fn build_stun_binding_request(tx_id: &[u8; 12], target_payload_len: usize) -> Vec<u8> {
     const MAX_PAD_CHUNK_TLV_BYTES: usize = 512;
     let aligned_len = (target_payload_len.max(20) + 3) & !3;
@@ -1744,6 +1744,7 @@ mod tests {
                 assert!(tlv_total <= 64, "SOFTWARE TLV exceeded 64 bytes: {tlv_total}");
             } else {
                 assert_eq!(atype, STUN_ATTR_PADDING_OPT);
+                assert_eq!(atype, 0x80FF);
                 assert!(tlv_total <= 512, "padding TLV exceeded 512 bytes: {tlv_total}");
             }
             pos += tlv_total;

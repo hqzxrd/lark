@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -25,11 +26,17 @@ impl AppState {
 
 pub struct TauriEventSink {
     app_handle: AppHandle,
+    last_connections_non_empty: AtomicBool,
+    last_traffic_non_zero: AtomicBool,
 }
 
 impl TauriEventSink {
     pub fn new(app_handle: AppHandle) -> Arc<Self> {
-        Arc::new(Self { app_handle })
+        Arc::new(Self {
+            app_handle,
+            last_connections_non_empty: AtomicBool::new(false),
+            last_traffic_non_zero: AtomicBool::new(false),
+        })
     }
 
     fn is_main_window_hidden(&self) -> bool {
@@ -52,15 +59,31 @@ impl RuntimeEventSink for TauriEventSink {
     }
 
     fn on_traffic_sample(&self, sample: &TrafficSample) {
+        let is_zero = sample.up_bytes_per_sec == 0
+            && sample.down_bytes_per_sec == 0
+            && sample.total_upload == 0
+            && sample.total_download == 0;
         if self.is_main_window_hidden() {
-            return;
+            if !(is_zero && self.last_traffic_non_zero.swap(false, Ordering::AcqRel)) {
+                return;
+            }
+        } else {
+            self.last_traffic_non_zero
+                .store(!is_zero, Ordering::Release);
         }
         let _ = self.app_handle.emit(EVENT_TRAFFIC, sample);
     }
 
     fn on_connections_updated(&self, connections: &[EnrichedConnection]) {
         if self.is_main_window_hidden() {
-            return;
+            if !(connections.is_empty()
+                && self.last_connections_non_empty.swap(false, Ordering::AcqRel))
+            {
+                return;
+            }
+        } else {
+            self.last_connections_non_empty
+                .store(!connections.is_empty(), Ordering::Release);
         }
         let _ = self.app_handle.emit(EVENT_CONNECTIONS, connections);
     }

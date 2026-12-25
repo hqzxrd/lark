@@ -96,9 +96,92 @@ fn read_geodb_version_stamp(bin_dir: &Path) -> Option<String> {
 #[derive(Debug, Clone, Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
     html_url: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
+}
+
+fn compute_geodb_release_stamp(
+    rel: &GithubRelease,
+    geoip_asset: &GithubAsset,
+    geosite_asset: &GithubAsset,
+) -> Option<String> {
+    if let (Some(geoip_sha), Some(geosite_sha)) = (
+        parse_github_asset_sha256(geoip_asset),
+        parse_github_asset_sha256(geosite_asset),
+    ) {
+        return Some(format!("sha256:{geoip_sha}+{geosite_sha}"));
+    }
+    if let Some(published) = rel
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(published.to_string());
+    }
+    let tag = rel.tag_name.trim();
+    if !tag.is_empty() && !tag.eq_ignore_ascii_case("latest") {
+        return Some(tag.to_string());
+    }
+    None
+}
+
+fn format_geodb_display_version(rel: &GithubRelease) -> String {
+    let tag = rel.tag_name.trim();
+    if tag.eq_ignore_ascii_case("latest") {
+        if let Some(published) = rel
+            .published_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let date = published.split('T').next().unwrap_or(published).trim();
+            if date.len() == 10
+                && date.as_bytes()[4] == b'-'
+                && date.as_bytes()[7] == b'-'
+                && date
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+            {
+                return date.to_string();
+            }
+        }
+        if let Some(name) = rel
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"))
+        {
+            return name.to_string();
+        }
+    }
+    tag.to_string()
+}
+
+fn is_geodb_update_available(
+    bin_dir: &Path,
+    installed_geodb_label: Option<&str>,
+    installed_stamp: Option<&str>,
+    latest_stamp: Option<&str>,
+) -> bool {
+    let missing_or_partial =
+        installed_geodb_label.is_none() || installed_geodb_label == Some("Частично");
+    if missing_or_partial {
+        return true;
+    }
+    let effective_installed = installed_stamp
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest"));
+    match (effective_installed, latest_stamp) {
+        (Some(inst), Some(latest)) => !inst.eq_ignore_ascii_case(latest),
+        _ => is_stampless_geodb_older_than(bin_dir, STAMPLESS_GEODB_MAX_AGE),
+    }
 }
 
 fn build_http_client(proxy_port: Option<u16>, total_timeout: Duration) -> AppResult<reqwest::Client> {
@@ -492,7 +575,7 @@ pub async fn check_component_updates(
     };
 
     let installed_geodb = check_geodb_installed_label(&bin_dir);
-    let installed_geodb_tag = read_geodb_version_stamp(&bin_dir);
+    let installed_geodb_stamp = read_geodb_version_stamp(&bin_dir);
     let geodb = match geodb_res {
         Ok(rel) => {
             let geoip = rel
@@ -507,20 +590,22 @@ pub async fn check_component_updates(
                 (Some(a), Some(b)) => Some(a.size + b.size),
                 _ => None,
             };
-            let geodb_missing_or_partial =
-                installed_geodb.is_none() || installed_geodb.as_deref() == Some("Частично");
-            let geodb_outdated = match installed_geodb_tag.as_deref() {
-                Some(stamp) => !stamp.eq_ignore_ascii_case(rel.tag_name.trim()),
-                None => {
-                    !geodb_missing_or_partial
-                        && is_stampless_geodb_older_than(&bin_dir, STAMPLESS_GEODB_MAX_AGE)
-                }
+            let latest_stamp = match (geoip, geosite) {
+                (Some(a), Some(b)) => compute_geodb_release_stamp(&rel, a, b),
+                _ => None,
             };
+            let display_version = format_geodb_display_version(&rel);
+            let update_available = is_geodb_update_available(
+                &bin_dir,
+                installed_geodb.as_deref(),
+                installed_geodb_stamp.as_deref(),
+                latest_stamp.as_deref(),
+            );
             ComponentVersionInfo {
                 id: "geodb".to_string(),
                 installed_version: installed_geodb.clone(),
-                latest_version: Some(rel.tag_name.clone()),
-                update_available: geodb_missing_or_partial || geodb_outdated,
+                latest_version: Some(display_version),
+                update_available,
                 asset_name: Some("geoip.metadb + geosite.dat".to_string()),
                 asset_size_bytes: total_size,
                 download_url: geoip.map(|a| a.browser_download_url.clone()),
@@ -869,6 +954,7 @@ async fn verify_release_asset_sha256(
     actual_sha: &str,
     active_proxy_port: Option<u16>,
     label: &str,
+    require_checksum: bool,
 ) -> AppResult<()> {
     if let Some(expected_sha) = parse_github_asset_sha256(asset) {
         if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
@@ -908,6 +994,12 @@ async fn verify_release_asset_sha256(
     {
         return Err(AppError::Validation(format!(
             "Неподдерживаемый или повреждённый формат контрольной суммы GitHub для {label}"
+        )));
+    }
+
+    if require_checksum {
+        return Err(AppError::Validation(format!(
+            "В релизе отсутствует контрольная сумма SHA-256 для {label}. Обновление отменено."
         )));
     }
 
@@ -957,6 +1049,7 @@ where
         &actual_sha,
         active_proxy_port,
         "архива mihomo",
+        true,
     )
     .await
     {
@@ -1064,16 +1157,27 @@ where
         total_bytes: Some(asset.size),
     });
 
-    let expected_sha = if let Some(sha_asset) = sha_opt {
-        let sha_txt = fetch_text_small(&sha_asset.browser_download_url, active_proxy_port).await?;
-        parse_sha256_text(&sha_txt).ok_or_else(|| {
-            let _ = fs::remove_file(&installer_path);
-            AppError::Validation(
-                "Не удалось прочитать SHA-256 контрольную сумму с GitHub".to_string(),
-            )
-        })?
-    } else if let Some(digest_sha) = parse_github_asset_sha256(asset) {
+    let expected_sha = if let Some(digest_sha) = parse_github_asset_sha256(asset) {
         digest_sha
+    } else if let Some(sha_asset) = sha_opt {
+        let sha_txt = match fetch_text_small(&sha_asset.browser_download_url, active_proxy_port)
+            .await
+        {
+            Ok(txt) => txt,
+            Err(err) => {
+                let _ = fs::remove_file(&installer_path);
+                return Err(err);
+            }
+        };
+        match parse_sha256_text(&sha_txt) {
+            Some(hex) => hex,
+            None => {
+                let _ = fs::remove_file(&installer_path);
+                return Err(AppError::Validation(
+                    "Не удалось прочитать SHA-256 контрольную сумму с GitHub".to_string(),
+                ));
+            }
+        }
     } else {
         let _ = fs::remove_file(&installer_path);
         return Err(AppError::Validation(
@@ -1277,6 +1381,7 @@ where
         &actual_sha1,
         active_proxy_port,
         "geoip.metadb",
+        false,
     )
     .await
     {
@@ -1304,6 +1409,7 @@ where
         &actual_sha2,
         active_proxy_port,
         "geosite.dat",
+        false,
     )
     .await
     {
@@ -1333,9 +1439,12 @@ where
         return Err(e);
     }
 
-    let _ = fs::write(bin_dir.join(GEODB_VERSION_STAMP), rel.tag_name.as_bytes());
-    info!("Updated GeoDB databases to release {}", rel.tag_name);
-    Ok(rel.tag_name)
+    let stamp = compute_geodb_release_stamp(&rel, geoip_asset, geosite_asset)
+        .unwrap_or_else(|| format!("sha256:{actual_sha1}+{actual_sha2}"));
+    let _ = fs::write(bin_dir.join(GEODB_VERSION_STAMP), stamp.as_bytes());
+    let display_version = format_geodb_display_version(&rel);
+    info!("Updated GeoDB databases to release {display_version} (stamp: {stamp})");
+    Ok(display_version)
 }
 
 #[cfg(test)]
@@ -1493,5 +1602,138 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(is_stampless_geodb_older_than(&dir, Duration::from_millis(1)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geodb_rolling_latest_stamp_display_and_update_detection() {
+        let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let h3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let mut geoip = mk_asset("geoip.metadb");
+        geoip.digest = Some(format!("sha256:{h1}"));
+        let mut geosite = mk_asset("geosite.dat");
+        geosite.digest = Some(format!("sha256:{h2}"));
+
+        let rel = GithubRelease {
+            tag_name: "latest".to_string(),
+            name: Some("Release 2026-04-12".to_string()),
+            published_at: Some("2026-04-12T03:14:15Z".to_string()),
+            html_url: None,
+            assets: vec![geoip.clone(), geosite.clone()],
+        };
+        let expected_stamp = format!("sha256:{h1}+{h2}");
+        assert_eq!(
+            compute_geodb_release_stamp(&rel, &geoip, &geosite).as_deref(),
+            Some(expected_stamp.as_str())
+        );
+        assert_eq!(format_geodb_display_version(&rel), "2026-04-12");
+
+        // Fallback to published_at when digests are absent, and rel.name when published_at is absent.
+        let geoip_no_digest = mk_asset("geoip.metadb");
+        let geosite_no_digest = mk_asset("geosite.dat");
+        assert_eq!(
+            compute_geodb_release_stamp(&rel, &geoip_no_digest, &geosite_no_digest).as_deref(),
+            Some("2026-04-12T03:14:15Z")
+        );
+
+        let rel_no_pub = GithubRelease {
+            tag_name: "latest".to_string(),
+            name: Some("Rolling 20260412".to_string()),
+            published_at: None,
+            html_url: None,
+            assets: vec![],
+        };
+        assert_eq!(format_geodb_display_version(&rel_no_pub), "Rolling 20260412");
+        assert_eq!(
+            compute_geodb_release_stamp(&rel_no_pub, &geoip_no_digest, &geosite_no_digest),
+            None
+        );
+
+        // Update detection against real stamps and legacy "latest" stamp.
+        let dir = std::env::temp_dir().join(format!("lark-geodb-stamp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("geoip.metadb"), b"geoip").unwrap();
+        fs::write(dir.join("geosite.dat"), b"geosite").unwrap();
+
+        let stamp_old = format!("sha256:{h1}+{h2}");
+        let stamp_new = format!("sha256:{h1}+{h3}");
+        assert!(!is_geodb_update_available(
+            &dir,
+            Some("Установлены (0.1 МБ)"),
+            Some(&stamp_old),
+            Some(&stamp_old),
+        ));
+        assert!(is_geodb_update_available(
+            &dir,
+            Some("Установлены (0.1 МБ)"),
+            Some(&stamp_old),
+            Some(&stamp_new),
+        ));
+        // Fresh files with legacy "latest" stamp are treated as stampless (not older than 14 days).
+        assert!(!is_geodb_update_available(
+            &dir,
+            Some("Установлены (0.1 МБ)"),
+            Some("latest"),
+            Some(&stamp_new),
+        ));
+        assert!(is_geodb_update_available(
+            &dir,
+            Some("Частично"),
+            Some(&stamp_old),
+            Some(&stamp_old),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_release_asset_enforces_required_checksum_flag() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime");
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let asset_no_sha = mk_asset("mihomo-windows-amd64-v1.19.36.zip");
+
+        let required_res = rt.block_on(verify_release_asset_sha256(
+            &asset_no_sha,
+            &[asset_no_sha.clone()],
+            sha,
+            None,
+            "архива mihomo",
+            true,
+        ));
+        assert!(required_res.is_err());
+
+        let optional_res = rt.block_on(verify_release_asset_sha256(
+            &asset_no_sha,
+            &[asset_no_sha.clone()],
+            sha,
+            None,
+            "geoip.metadb",
+            false,
+        ));
+        assert!(optional_res.is_ok());
+
+        let mut asset_with_digest = mk_asset("mihomo-windows-amd64-v1.19.36.zip");
+        asset_with_digest.digest = Some(format!("sha256:{sha}"));
+        let ok_res = rt.block_on(verify_release_asset_sha256(
+            &asset_with_digest,
+            &[asset_with_digest.clone()],
+            sha,
+            None,
+            "архива mihomo",
+            true,
+        ));
+        assert!(ok_res.is_ok());
+
+        let mismatch_res = rt.block_on(verify_release_asset_sha256(
+            &asset_with_digest,
+            &[asset_with_digest.clone()],
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            None,
+            "архива mihomo",
+            true,
+        ));
+        assert!(mismatch_res.is_err());
     }
 }

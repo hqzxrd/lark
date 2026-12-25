@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -959,15 +959,12 @@ fn preprocess_hysteria2_port_hopping(raw: &str) -> (String, Option<String>) {
         .unwrap_or(after_scheme.len());
     let before_qf = &after_scheme[..qf_end];
 
-    let (user_prefix, host_port_and_path) = match before_qf.rfind('@') {
-        Some(at) => (&before_qf[..=at], &before_qf[at + 1..]),
-        None => ("", before_qf),
+    let (userinfo_at, authority_end) = find_authority_bounds(before_qf, true);
+    let (user_prefix, host_port) = match userinfo_at {
+        Some(at) => (&before_qf[..=at], &before_qf[at + 1..authority_end]),
+        None => ("", &before_qf[..authority_end]),
     };
-    let host_port_end = host_port_and_path
-        .find('/')
-        .unwrap_or(host_port_and_path.len());
-    let host_port = &host_port_and_path[..host_port_end];
-    let rest = &after_scheme[user_prefix.len() + host_port_end..];
+    let rest = &after_scheme[authority_end..];
 
     // Locate port separator outside IPv6 brackets `[::1]:port`.
     let colon_pos = if let Some(bracket_end) = host_port.rfind(']') {
@@ -1220,7 +1217,7 @@ fn parse_tuic_uri(raw: &str) -> AppResult<Profile> {
     let params = parse_query_params(&url);
 
     let mut extra = Map::new();
-    if raw_password.is_none() && Uuid::parse_str(&uuid).is_err() {
+    if !raw_password.as_deref().is_some_and(|p| !p.is_empty()) && Uuid::parse_str(&uuid).is_err() {
         extra.insert("token".to_string(), Value::String(uuid));
     } else {
         extra.insert("uuid".to_string(), Value::String(uuid));
@@ -1554,7 +1551,7 @@ fn parse_wireguard_uri(raw: &str) -> AppResult<Profile> {
     } else {
         false
     };
-    let supports_ipv6 = has_v6_addr || is_ipv6_literal(&server);
+    let supports_ipv6 = has_v6_addr;
 
     if let Some(mtu_raw) = query_get_non_empty(&params, &["mtu"]) {
         let mtu: u16 = mtu_raw
@@ -1608,20 +1605,131 @@ fn parse_wireguard_uri(raw: &str) -> AppResult<Profile> {
     ))
 }
 
+fn looks_like_hostname_chars(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn looks_like_port_or_spec(port_str: &str, allow_port_spec: bool) -> bool {
+    if port_str.parse::<u16>().is_ok_and(|p| p > 0) {
+        return true;
+    }
+    if !allow_port_spec || (!port_str.contains('-') && !port_str.contains(',')) {
+        return false;
+    }
+    let mut any = false;
+    for part in port_str.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        any = true;
+        if let Some((start, end)) = part.split_once('-') {
+            if !start.parse::<u16>().is_ok_and(|p| p > 0)
+                || !end.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return false;
+            }
+        } else if !part.parse::<u16>().is_ok_and(|p| p > 0) {
+            return false;
+        }
+    }
+    any
+}
+
+fn looks_like_host_with_port(s: &str, allow_port_spec: bool) -> bool {
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let Some(port_str) = after.strip_prefix(':') else {
+            return false;
+        };
+        return ip_part.parse::<Ipv6Addr>().is_ok()
+            && looks_like_port_or_spec(port_str, allow_port_spec);
+    }
+    let Some((host, port_str)) = s.rsplit_once(':') else {
+        return false;
+    };
+    !host.contains(':')
+        && looks_like_hostname_chars(host)
+        && looks_like_port_or_spec(port_str, allow_port_spec)
+}
+
+fn looks_like_bare_host(s: &str) -> bool {
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if s.parse::<Ipv4Addr>().is_ok() || s.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    s.contains('.') && looks_like_hostname_chars(s)
+}
+
+/// Locates `(userinfo_at_pos, authority_end_pos)` within the URI slice after `scheme://`
+/// and before `?`/`#`, tolerating unencoded `/` in userinfo while never mistaking an `@`
+/// inside the URL path (e.g. `socks5://127.0.0.1:1080/@public` or
+/// `hy2://pw@hy2.example.org:443,20000-30000/@v1`) for the userinfo delimiter.
+fn find_authority_bounds(before_qf: &str, allow_port_spec: bool) -> (Option<usize>, usize) {
+    let first_slash = before_qf.find('/').unwrap_or(before_qf.len());
+    let before_first_slash = &before_qf[..first_slash];
+
+    if let Some(at_pos) = before_first_slash.rfind('@') {
+        let host_part = &before_first_slash[at_pos + 1..];
+        if first_slash == before_qf.len()
+            || looks_like_host_with_port(host_part, allow_port_spec)
+            || looks_like_bare_host(host_part)
+        {
+            return (Some(at_pos), first_slash);
+        }
+    }
+
+    if first_slash == before_qf.len() || !before_qf.contains('@') {
+        return (None, first_slash);
+    }
+
+    if looks_like_host_with_port(before_first_slash, allow_port_spec) {
+        return (None, first_slash);
+    }
+
+    let prefix_is_bare_host = looks_like_bare_host(before_first_slash);
+    for (rel_idx, ch) in before_qf[first_slash..].char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let at_pos = first_slash + rel_idx;
+        let after_at = &before_qf[at_pos + 1..];
+        let host_len = after_at.find('/').unwrap_or(after_at.len());
+        let host_part = &after_at[..host_len];
+        let is_valid_host = looks_like_host_with_port(host_part, allow_port_spec)
+            || (!prefix_is_bare_host && looks_like_bare_host(host_part));
+        if is_valid_host {
+            return (Some(at_pos), at_pos + 1 + host_len);
+        }
+    }
+
+    (None, first_slash)
+}
+
 fn encode_unencoded_userinfo_slashes(uri: &str) -> String {
     let Some(scheme_pos) = uri.find("://") else {
         return uri.to_string();
     };
     let after_scheme = &uri[scheme_pos + 3..];
-    let authority_end = after_scheme
+    let qf_end = after_scheme
         .find(['?', '#'])
         .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
+    let before_qf = &after_scheme[..qf_end];
 
-    let Some(at_pos) = authority.rfind('@') else {
+    let (Some(at_pos), _) = find_authority_bounds(before_qf, false) else {
         return uri.to_string();
     };
-    let userinfo = &authority[..at_pos];
+    let userinfo = &before_qf[..at_pos];
     if !userinfo.contains('/') {
         return uri.to_string();
     }
@@ -1990,7 +2098,7 @@ fn parse_wireguard_conf(
     } else {
         false
     };
-    let supports_ipv6 = has_v6_addr || is_ipv6_literal(&server);
+    let supports_ipv6 = has_v6_addr;
 
     if !dns_entries.is_empty() {
         extra.insert("dns".to_string(), Value::Array(dns_entries));
@@ -2269,7 +2377,7 @@ fn parse_yaml_proxy_mapping(map: &YamlMapping, source_format: &str) -> AppResult
     if protocol == "wireguard" {
         normalize_awg_random_trailers_field(&mut json_map);
     }
-    let supports_ipv6 = detect_supports_ipv6(&json_map, &server);
+    let supports_ipv6 = detect_supports_ipv6(&protocol, &json_map, &server);
 
     Ok(make_profile(
         name,
@@ -2393,11 +2501,29 @@ fn resolve_uri_supports_ipv6(params: &[(String, String)], server: &str) -> bool 
     }
 }
 
-fn detect_supports_ipv6(extra: &Map<String, Value>, server: &str) -> bool {
+fn detect_supports_ipv6(protocol: &str, extra: &Map<String, Value>, server: &str) -> bool {
+    let is_wg = protocol.eq_ignore_ascii_case("wireguard");
     match extra.get("ipv6") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        _ => is_ipv6_literal(server),
+        Some(Value::Bool(b)) => !is_wg && *b,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
+            {
+                false
+            } else if is_wg {
+                parse_wg_addresses(trimmed)
+                    .ok()
+                    .and_then(|(_, v6)| v6)
+                    .is_some()
+            } else {
+                true
+            }
+        }
+        _ => !is_wg && is_ipv6_literal(server),
     }
 }
 
@@ -3289,5 +3415,94 @@ AllowedIPs = 10.66.66.3/32
 
         let bad_server_yaml = "name: Bad\ntype: socks5\nserver: \"bad host.example\"\nport: 1080\n";
         assert!(parse_import_input(bad_server_yaml).is_err());
+    }
+
+    #[test]
+    fn handles_wireguard_ipv6_endpoint_without_tunnel_v6_at_in_path_and_tuic_empty_password() {
+        // WireGuard with outer IPv6 endpoint but IPv4-only inner client address must NOT claim supports_ipv6.
+        let wg_v6_endpoint_v4_tunnel_conf = r#"
+[Interface]
+PrivateKey = cHJpdg==
+Address = 10.66.66.2/32
+
+[Peer]
+PublicKey = cHVi
+Endpoint = [2001:db8::42]:51820
+"#;
+        let p_wg_conf = &parse_import_input(wg_v6_endpoint_v4_tunnel_conf).unwrap()[0];
+        assert_eq!(p_wg_conf.server, "2001:db8::42");
+        assert!(!p_wg_conf.supports_ipv6);
+
+        let wg_v6_endpoint_v4_tunnel_uri =
+            "wireguard://cHJpdg==@[2001:db8::42]:51820?publickey=cHVi&address=10.66.66.2/32#WG-V4Tunnel";
+        let p_wg_uri = &parse_import_input(wg_v6_endpoint_v4_tunnel_uri).unwrap()[0];
+        assert_eq!(p_wg_uri.server, "2001:db8::42");
+        assert!(!p_wg_uri.supports_ipv6);
+
+        let wg_yaml_no_v6 = "name: WG-YAML\ntype: wireguard\nserver: 2001:db8::42\nport: 51820\nip: 10.0.0.2\nprivate-key: priv\npublic-key: pub\n";
+        let p_wg_yaml = &parse_import_input(wg_yaml_no_v6).unwrap()[0];
+        assert!(!p_wg_yaml.supports_ipv6);
+
+        // String falsy values for `ipv6` in YAML must be treated as false even with an IPv6 literal server.
+        for falsy in ["false", "FALSE", "0", "no", "No", "off", "OFF"] {
+            let y = format!(
+                "name: V6Off\ntype: vless\nserver: 2001:db8::9\nport: 443\nuuid: 11111111-2222-3333-4444-555555555555\nipv6: \"{falsy}\"\n"
+            );
+            let p = &parse_import_input(&y).unwrap()[0];
+            assert!(!p.supports_ipv6, "expected ipv6=\"{falsy}\" to be false");
+        }
+
+        // `@` inside URL paths must NOT be treated as userinfo delimiter.
+        let socks_at_path = "socks5://127.0.0.1:1080/@public#Socks-AtPath";
+        let p_socks_path = &parse_import_input(socks_at_path).unwrap()[0];
+        assert_eq!(p_socks_path.server, "127.0.0.1");
+        assert_eq!(p_socks_path.port, 1080);
+        assert!(!p_socks_path.extra_fields.contains_key("username"));
+        assert!(!p_socks_path.extra_fields.contains_key("password"));
+
+        let socks_bare_host_at_path = "socks5://proxy.example.com/@public#Socks-BareAtPath";
+        let p_socks_bare = &parse_import_input(socks_bare_host_at_path).unwrap()[0];
+        assert_eq!(p_socks_bare.server, "proxy.example.com");
+        assert_eq!(p_socks_bare.port, 1080);
+        assert!(!p_socks_bare.extra_fields.contains_key("username"));
+
+        let hy2_at_path = "hy2://pw@hy2.example.org:443,20000-30000/@v1#HY2-AtPath";
+        let p_hy2_path = &parse_import_input(hy2_at_path).unwrap()[0];
+        assert_eq!(p_hy2_path.server, "hy2.example.org");
+        assert_eq!(p_hy2_path.port, 443);
+        assert_eq!(p_hy2_path.extra_fields["password"], json!("pw"));
+        assert_eq!(p_hy2_path.extra_fields["ports"], json!("443,20000-30000"));
+
+        let hy2_slash_and_at_path =
+            "hy2://ab/cd+ef=@hy2.example.org:443,20000-30000/@v1#HY2-SlashAtPath";
+        let p_hy2_both = &parse_import_input(hy2_slash_and_at_path).unwrap()[0];
+        assert_eq!(p_hy2_both.server, "hy2.example.org");
+        assert_eq!(p_hy2_both.port, 443);
+        assert_eq!(p_hy2_both.extra_fields["password"], json!("ab/cd+ef="));
+        assert_eq!(p_hy2_both.extra_fields["ports"], json!("443,20000-30000"));
+
+        let socks_slash_and_at_path = "socks5://us/er:pa/ss@[2001:db8::5]:1080/@public#Socks-Both";
+        let p_socks_both = &parse_import_input(socks_slash_and_at_path).unwrap()[0];
+        assert_eq!(p_socks_both.server, "2001:db8::5");
+        assert_eq!(p_socks_both.port, 1080);
+        assert_eq!(p_socks_both.extra_fields["username"], json!("us/er"));
+        assert_eq!(p_socks_both.extra_fields["password"], json!("pa/ss"));
+
+        // TUIC v4 token with trailing `:` (empty password) must store `"token"`, not `"uuid"`.
+        let tuic_empty_pass_token = "tuic://my-token:@tuic.example.com:443#TUIC-TokenColon";
+        let p_tuic_tok = &parse_import_input(tuic_empty_pass_token).unwrap()[0];
+        assert_eq!(p_tuic_tok.extra_fields["token"], json!("my-token"));
+        assert!(!p_tuic_tok.extra_fields.contains_key("uuid"));
+        assert!(!p_tuic_tok.extra_fields.contains_key("password"));
+
+        let tuic_empty_pass_uuid =
+            "tuic://11111111-1111-1111-1111-111111111111:@tuic.example.com:443#TUIC-UuidColon";
+        let p_tuic_uuid = &parse_import_input(tuic_empty_pass_uuid).unwrap()[0];
+        assert_eq!(
+            p_tuic_uuid.extra_fields["uuid"],
+            json!("11111111-1111-1111-1111-111111111111")
+        );
+        assert!(!p_tuic_uuid.extra_fields.contains_key("token"));
+        assert!(!p_tuic_uuid.extra_fields.contains_key("password"));
     }
 }

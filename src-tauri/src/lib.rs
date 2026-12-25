@@ -145,7 +145,7 @@ pub fn run() {
         Ok(app) => {
             app.run(|app_handle, event| {
                 if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                    if !app::lifecycle::is_exiting() {
+                    if !app::lifecycle::is_ready_to_exit() {
                         api.prevent_exit();
                         app::lifecycle::request_app_exit(app_handle);
                     }
