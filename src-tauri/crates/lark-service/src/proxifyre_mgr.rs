@@ -10,17 +10,20 @@ use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CHANGE_CONFIG,
+    SERVICE_DEMAND_START, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_STATUS_PROCESS,
 };
 use windows_service::service::{ServiceAccess, ServiceStartType, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use crate::nrpt::to_wide_null;
+use crate::nrpt::{reject_reparse_points_in_ancestors, to_wide_null, write_file_atomic_secure};
 
 pub const PROXIFYRE_SERVICE_NAME: &str = "ProxiFyreService";
 pub const NDISRD_SERVICE_NAME: &str = "ndisrd";
 pub const DEFAULT_PROXIFYRE_EXE: &str = r"C:\Program Files\ProxiFyre\ProxiFyre.exe";
+const DEFAULT_PROXIFYRE_CFG: &str = r"C:\Program Files\ProxiFyre\app-config.json";
 
 #[derive(Debug, Clone, Default)]
 pub struct ProxiFyreStatus {
@@ -187,7 +190,55 @@ pub fn resolve_scm_proxifyre_exe() -> Option<PathBuf> {
     extract_exe_from_command_line(&raw)
 }
 
-fn validate_proxifyre_config_path(config_path: &str) -> Result<(), String> {
+/// Query the live OS process ID (`dwProcessId`) of `ProxiFyreService` when it is `SERVICE_RUNNING`.
+pub fn query_running_pid() -> Option<u32> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?;
+    let scm_guard = ScHandleGuard(scm);
+    let name_wide = to_wide_null(PROXIFYRE_SERVICE_NAME);
+    let svc =
+        unsafe { OpenServiceW(scm_guard.0, PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_STATUS) }
+            .ok()?;
+    let svc_guard = ScHandleGuard(svc);
+
+    let mut ssp = SERVICE_STATUS_PROCESS::default();
+    let mut bytes_needed: u32 = 0;
+    let status_buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    unsafe {
+        QueryServiceStatusEx(
+            svc_guard.0,
+            SC_STATUS_PROCESS_INFO,
+            Some(status_buf),
+            &mut bytes_needed,
+        )
+    }
+    .ok()?;
+
+    if ssp.dwCurrentState == SERVICE_RUNNING && ssp.dwProcessId != 0 {
+        Some(ssp.dwProcessId)
+    } else {
+        None
+    }
+}
+
+fn normalize_dir_for_cmp(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped
+        .replace('/', r"\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn validate_proxifyre_config_path_with_scm_dir(
+    config_path: &str,
+    scm_dir: Option<&Path>,
+) -> Result<(), String> {
     let target = Path::new(config_path);
     if !target.is_absolute() {
         return Err(format!("proxifyre_config_path must be absolute: '{config_path}'"));
@@ -209,14 +260,28 @@ fn validate_proxifyre_config_path(config_path: &str) -> Result<(), String> {
             "proxifyre_config_path must point to app-config.json: '{config_path}'"
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
+    if let Some(expected_dir) = scm_dir {
+        let Some(target_dir) = target.parent() else {
             return Err(format!(
-                "Refusing to overwrite symlinked app-config.json: '{config_path}'"
+                "proxifyre_config_path has no parent directory: '{config_path}'"
+            ));
+        };
+        if normalize_dir_for_cmp(target_dir) != normalize_dir_for_cmp(expected_dir) {
+            return Err(format!(
+                "proxifyre_config_path '{}' must reside inside ProxiFyreService directory '{}'",
+                config_path,
+                expected_dir.display()
             ));
         }
     }
+    reject_reparse_points_in_ancestors(target)?;
     Ok(())
+}
+
+fn validate_proxifyre_config_path(config_path: &str) -> Result<(), String> {
+    let scm_exe = resolve_scm_proxifyre_exe();
+    let scm_dir = scm_exe.as_deref().and_then(Path::parent);
+    validate_proxifyre_config_path_with_scm_dir(config_path, scm_dir)
 }
 
 /// Query status of `ProxiFyreService`, `ndisrd` driver, and `ProxiFyre.exe` file version.
@@ -357,65 +422,44 @@ fn wait_for_service_state(
 fn write_config_atomic(config_path: &str, cfg: &ProxiFyreAppConfigJson) -> Result<(), String> {
     validate_proxifyre_config_path(config_path)?;
     let target = Path::new(config_path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create ProxiFyre config parent dir: {e}"))?;
-        }
-    }
-
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize ProxiFyre app-config.json: {e}"))?;
 
-    let tmp_path = format!("{config_path}.lark.tmp.{}", std::process::id());
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp config file '{tmp_path}': {e}"))?;
-        file.write_all(json.as_bytes())
-            .map_err(|e| format!("Failed to write temp config file: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Failed to flush temp config file: {e}"))?;
-    }
+    write_file_atomic_secure(target, json.as_bytes())
+        .map_err(|e| format!("Failed to atomically replace ProxiFyre config '{config_path}': {e}"))
+}
 
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match std::fs::rename(&tmp_path, target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt + 1 < 5 {
-                    std::thread::sleep(Duration::from_millis(40));
+/// Resolve the target `app-config.json` path:
+/// - If `requested` is provided (non-empty), validate it strictly (including SCM directory confinement
+///   whenever `ProxiFyreService` is installed, plus ancestor reparse-point checks).
+/// - If `requested` is `None` or empty, derive `<scm_dir>\app-config.json` from SCM.
+fn resolve_validated_config_path(requested: Option<&str>) -> Result<Option<String>, String> {
+    let scm_exe = resolve_scm_proxifyre_exe();
+    let scm_dir = scm_exe.as_deref().and_then(Path::parent);
+
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dir) = scm_dir {
+            if raw.eq_ignore_ascii_case(DEFAULT_PROXIFYRE_CFG)
+                && normalize_dir_for_cmp(dir) != normalize_dir_for_cmp(Path::new(r"C:\Program Files\ProxiFyre"))
+            {
+                let remapped = dir.join("app-config.json");
+                if let Some(s) = remapped.to_str() {
+                    validate_proxifyre_config_path_with_scm_dir(s, Some(dir))?;
+                    return Ok(Some(s.to_string()));
                 }
             }
         }
+        validate_proxifyre_config_path_with_scm_dir(raw, scm_dir)?;
+        return Ok(Some(raw.to_string()));
     }
-
-    let _ = std::fs::remove_file(&tmp_path);
-    Err(format!(
-        "Failed to atomically replace ProxiFyre config '{config_path}': {}",
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".to_string())
-    ))
-}
-
-/// Prefer the `app-config.json` co-located with SCM's registered `ProxiFyre.exe` so a
-/// custom ProxiFyre installation directory works seamlessly even if the caller passed
-/// the default path or `None`.
-fn resolve_effective_config_path(requested: Option<&str>) -> Option<String> {
-    if let Some(scm_exe) = resolve_scm_proxifyre_exe() {
-        if let Some(parent) = scm_exe.parent() {
-            let scm_cfg = parent.join("app-config.json");
-            if let Some(s) = scm_cfg.to_str() {
-                return Some(s.to_string());
-            }
+    if let Some(dir) = scm_dir {
+        let scm_cfg = dir.join("app-config.json");
+        if let Some(s) = scm_cfg.to_str() {
+            validate_proxifyre_config_path_with_scm_dir(s, Some(dir))?;
+            return Ok(Some(s.to_string()));
         }
     }
-    requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    Ok(None)
 }
 
 fn convert_proxy_entry(entry: &InterceptorProxyEntry) -> ProxiFyreProxyJson {
@@ -440,7 +484,7 @@ fn convert_proxy_entry(entry: &InterceptorProxyEntry) -> ProxiFyreProxyJson {
 /// Write `app-config.json` atomically (ALWAYS with `dns.mode = "Direct"` and `bypassLan = true`),
 /// enforce `Manual` start type on `ProxiFyreService`, and start/restart or stop the service cleanly.
 pub fn apply_config(req: &InterceptorApplyRequest) -> Result<String, String> {
-    let config_path = resolve_effective_config_path(Some(&req.proxifyre_config_path))
+    let config_path = resolve_validated_config_path(Some(&req.proxifyre_config_path))?
         .ok_or_else(|| "proxifyre_config_path must not be empty".to_string())?;
 
     let installed = ensure_manual_start_type()?;
@@ -540,16 +584,25 @@ pub fn stop_service(config_path: Option<&str>) -> Result<String, String> {
         }
     }
 
-    if let Some(path) = resolve_effective_config_path(config_path) {
+    let candidate_cfg = match resolve_validated_config_path(config_path) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("Ignoring invalid proxifyre_config_path during stop_service ({e}); checking SCM config path");
+            resolve_validated_config_path(None).unwrap_or(None)
+        }
+    };
+
+    if let Some(path) = candidate_cfg {
         if Path::new(&path).exists() {
             let safe_empty = ProxiFyreAppConfigJson {
                 log_level: "Info".to_string(),
                 bypass_lan: true,
                 dns: ProxiFyreDnsConfig { mode: "Direct" },
                 excludes: vec![
-                    "mihomo.exe".to_string(),
-                    "lark.exe".to_string(),
-                    "lark-service.exe".to_string(),
+                    r"\mihomo.exe".to_string(),
+                    r"\lark.exe".to_string(),
+                    r"\lark-service.exe".to_string(),
+                    r"\ProxiFyre.exe".to_string(),
                 ],
                 proxies: Vec::new(),
             };
@@ -585,5 +638,30 @@ mod tests {
             extract_exe_from_command_line(bare),
             Some(PathBuf::from(r"C:\Tools\ProxiFyre\ProxiFyre.exe"))
         );
+    }
+
+    #[test]
+    fn confines_proxifyre_config_path_to_scm_service_directory() {
+        let scm_dir = Path::new(r"C:\Program Files\ProxiFyre");
+        assert!(validate_proxifyre_config_path_with_scm_dir(
+            r"C:\Program Files\ProxiFyre\app-config.json",
+            Some(scm_dir)
+        )
+        .is_ok());
+        assert!(validate_proxifyre_config_path_with_scm_dir(
+            r"c:\program files\proxifyre\app-config.json",
+            Some(scm_dir)
+        )
+        .is_ok());
+        assert!(validate_proxifyre_config_path_with_scm_dir(
+            r"C:\Users\Public\app-config.json",
+            Some(scm_dir)
+        )
+        .is_err());
+        assert!(validate_proxifyre_config_path_with_scm_dir(
+            r"C:\Program Files\ProxiFyre\..\Public\app-config.json",
+            Some(scm_dir)
+        )
+        .is_err());
     }
 }

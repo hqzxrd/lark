@@ -1,17 +1,45 @@
+use std::ffi::c_void;
+use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use lark_ipc::{DirtyState, NrptPolicyRequest, NRPT_MANAGED_TAG};
 use tracing::{info, warn};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ,
+    KEY_WRITE, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -19,11 +47,14 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Registry key storing Lark helper configuration (allowed caller SID/exe, last dirty-state path).
+pub(crate) const LARK_REG_ROOT_SUBKEY: &str = r"SOFTWARE\Lark";
 pub(crate) const HELPER_REG_SUBKEY: &str = r"SOFTWARE\Lark\Helper";
 pub(crate) const REG_VAL_CALLER_SID: &str = "AllowedCallerSid";
 pub(crate) const REG_VAL_CALLER_EXE: &str = "AllowedCallerExe";
 pub(crate) const REG_VAL_LAST_DIRTY_PATH: &str = "LastDirtyStatePath";
 pub(crate) const REG_VAL_LAST_PROXIFYRE_CFG: &str = "LastProxifyreConfigPath";
+pub(crate) const REG_VAL_PERSISTENT_KS_STATE: &str = "PersistentKillSwitchState";
+pub(crate) const REG_VAL_ORIG_UDP_OFFLOAD: &str = "OriginalUdpOffloadState";
 
 /// Windows Name Resolution Policy Table (NRPT) registry root.
 const NRPT_ROOT_SUBKEY: &str =
@@ -215,8 +246,208 @@ pub(crate) fn write_helper_reg_string(value_name: &str, value: &str) -> Result<(
     write_reg_sz(key.0, value_name, value)
 }
 
+pub(crate) fn delete_helper_reg_value(value_name: &str) {
+    if let Ok(key) = open_hklm(HELPER_REG_SUBKEY, KEY_WRITE) {
+        let wide_name = to_wide_null(value_name);
+        let _ = unsafe { RegDeleteValueW(key.0, PCWSTR(wide_name.as_ptr())) };
+    }
+}
+
+pub(crate) fn delete_lark_registry_tree() {
+    let wide = to_wide_null(LARK_REG_ROOT_SUBKEY);
+    let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wide.as_ptr())) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        warn!(
+            "RegDeleteTreeW(HKLM\\{LARK_REG_ROOT_SUBKEY}) returned {:?}",
+            status
+        );
+    }
+}
+
+/// Resolve an authoritative `<System32>\<exe_name>` path via `GetSystemDirectoryW`
+/// so elevated command execution never relies on `%PATH%` or working-directory search.
+pub(crate) fn system32_exe_path(exe_name: &str) -> PathBuf {
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len as usize >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        let len2 = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len2 > 0 && (len2 as usize) < buf.len() {
+            return PathBuf::from(String::from_utf16_lossy(&buf[..len2 as usize])).join(exe_name);
+        }
+    } else if len > 0 {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])).join(exe_name);
+    }
+
+    let windir = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(windir).join("System32").join(exe_name)
+}
+
+/// Check whether `path` currently exists with `FILE_ATTRIBUTE_REPARSE_POINT` (NTFS junction,
+/// symlink, mount point, or any custom reparse tag). Non-existent paths return `Ok(false)`.
+pub(crate) fn path_has_reparse_point(path: &Path) -> Result<bool, String> {
+    let raw = path.to_string_lossy();
+    let check_str = if raw.len() == 2 && raw.as_bytes()[1] == b':' {
+        format!(r"{raw}\")
+    } else {
+        raw.into_owned()
+    };
+    let wide = to_wide_null(&check_str);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(format!(
+            "GetFileAttributesW('{}') failed: {:?}",
+            path.display(),
+            err
+        ));
+    }
+    Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+}
+
+/// Walk `target` and EVERY existing ancestor directory, rejecting any `FILE_ATTRIBUTE_REPARSE_POINT`.
+pub(crate) fn reject_reparse_points_in_ancestors(target: &Path) -> Result<(), String> {
+    for ancestor in target.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if path_has_reparse_point(ancestor)? {
+            return Err(format!(
+                "Refusing path '{}' because '{}' is a reparse point (junction/symlink)",
+                target.display(),
+                ancestor.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn random_hex_128() -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    let nt_status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if nt_status != 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let pid = (std::process::id() as u128) << 64;
+        let addr_entropy = (&bytes as *const _ as usize) as u128;
+        let mixed = nanos ^ pid ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15_u128)) ^ addr_entropy;
+        bytes = mixed.to_le_bytes();
+    }
+    let val = u128::from_le_bytes(bytes);
+    format!("{val:032x}")
+}
+
+/// Atomically write `bytes` to `target` using an unpredictable 128-bit temp file opened with
+/// `create_new(true)` + `FILE_FLAG_OPEN_REPARSE_POINT`, verifying no ancestor is a reparse point
+/// before and after directory creation and right before `MoveFileExW`.
+pub(crate) fn write_file_atomic_secure(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_reparse_points_in_ancestors(target)?;
+
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create parent directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    reject_reparse_points_in_ancestors(target)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Target path has no valid UTF-8 file name: '{}'", target.display()))?;
+    let token = random_hex_128();
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{token}"));
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "Failed to exclusively create temp file '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write/flush temp file '{}': {e}",
+                tmp_path.display()
+            ));
+        }
+    }
+
+    let tmp_str = tmp_path
+        .to_str()
+        .ok_or_else(|| "Temp file path is not valid UTF-8".to_string())?;
+    let dst_str = target
+        .to_str()
+        .ok_or_else(|| "Target file path is not valid UTF-8".to_string())?;
+    let tmp_w = to_wide_null(tmp_str);
+    let dst_w = to_wide_null(dst_str);
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        if let Err(e) = reject_reparse_points_in_ancestors(target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(tmp_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < 5 {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(format!(
+        "Failed to atomically commit '{}': {}",
+        target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
 pub(crate) fn read_dirty_state(path: &str) -> Option<DirtyState> {
-    let data = std::fs::read_to_string(path).ok()?;
+    let trimmed = path.trim();
+    validate_dirty_state_path(trimmed).ok()?;
+    let data = std::fs::read_to_string(trimmed).ok()?;
     serde_json::from_str::<DirtyState>(data.trim_start_matches('\u{FEFF}')).ok()
 }
 
@@ -242,14 +473,8 @@ fn validate_dirty_state_path(path: &str) -> Result<(), String> {
             "dirty_state_path must point to dirty-state.json: '{path}'"
         ));
     }
-    // Reject symlinks/reparse points on existing target to prevent SYSTEM overwrite tricks.
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to write dirty-state.json through symlink: '{path}'"
-            ));
-        }
-    }
+    // Reject symlinks/junctions/reparse points on target AND every existing ancestor directory.
+    reject_reparse_points_in_ancestors(target)?;
     Ok(())
 }
 
@@ -268,44 +493,10 @@ pub(crate) fn update_dirty_state(
     state.updated_at = Some(Utc::now().to_rfc3339());
 
     let target = Path::new(trimmed);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create dirty-state directory: {e}"))?;
-        }
-    }
-
     let json = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("Failed to serialize dirty-state.json: {e}"))?;
 
-    let tmp_path = format!("{trimmed}.tmp.{}", std::process::id());
-    std::fs::write(&tmp_path, json.as_bytes())
-        .map_err(|e| format!("Failed to write temp dirty-state file: {e}"))?;
-    let mut last_err = None;
-    let mut committed = false;
-    for attempt in 0..5 {
-        match std::fs::rename(&tmp_path, target) {
-            Ok(()) => {
-                committed = true;
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-                if attempt + 1 < 5 {
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
-            }
-        }
-    }
-    if !committed {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to commit dirty-state.json: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".to_string())
-        ));
-    }
+    write_file_atomic_secure(target, json.as_bytes())?;
 
     if let Err(e) = write_helper_reg_string(REG_VAL_LAST_DIRTY_PATH, trimmed) {
         warn!("Could not persist LastDirtyStatePath in HKLM: {e}");
@@ -513,7 +704,8 @@ pub fn apply_policy(req: &NrptPolicyRequest) -> Result<String, String> {
 
 /// Trigger Windows DNS client cache refresh cleanly with hidden window.
 pub fn flush_dns_cache() {
-    let result = Command::new("ipconfig")
+    let ipconfig_exe = system32_exe_path("ipconfig.exe");
+    let result = Command::new(ipconfig_exe)
         .arg("/flushdns")
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -532,5 +724,63 @@ pub fn flush_dns_cache() {
         Err(e) => {
             warn!("Failed to invoke ipconfig /flushdns: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_hex_128_produces_distinct_32_char_tokens() {
+        let a = random_hex_128();
+        let b = random_hex_128();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn rejects_dirty_state_junction_ancestors_and_commits_clean_paths() {
+        let base = std::env::temp_dir().join(format!("lark_nrpt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real_target");
+        let junction_dir = base.join("junction_runtime");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let clean_dirty = real_dir.join("dirty-state.json");
+        write_file_atomic_secure(&clean_dirty, br#"{"nrptActive":true,"interceptorActive":false}"#)
+            .expect("atomic write on real directory must succeed");
+        let loaded = read_dirty_state(clean_dirty.to_str().unwrap()).expect("must read clean dirty-state");
+        assert!(loaded.nrpt_active);
+
+        // Create an unprivileged NTFS directory junction and verify ancestor reparse detection rejects it.
+        let mklink = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction_dir.to_str().unwrap(),
+                real_dir.to_str().unwrap(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        if mklink.is_ok_and(|o| o.status.success()) {
+            let poisoned = junction_dir.join("nested").join("dirty-state.json");
+            let err = validate_dirty_state_path(poisoned.to_str().unwrap());
+            assert!(
+                err.is_err(),
+                "expected NTFS junction ancestor to be rejected: {poisoned:?}"
+            );
+            assert!(
+                read_dirty_state(junction_dir.join("dirty-state.json").to_str().unwrap()).is_none(),
+                "read_dirty_state must refuse reading through junction ancestor"
+            );
+            let _ = std::fs::remove_dir(&junction_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

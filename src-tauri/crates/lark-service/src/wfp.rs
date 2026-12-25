@@ -1,28 +1,40 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
 use lark_ipc::{KillSwitchStateRequest, KillSwitchTarget, FIREWALL_RULE_PREFIX};
 use tracing::{info, warn};
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{Interface, BSTR, GUID, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     LocalFree, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HLOCAL,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, VARIANT_TRUE,
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
     FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_PACKAGE_ID,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0,
-    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB,
-    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID,
-    FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-    FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+};
+use windows::Win32::NetworkManagement::WindowsFirewall::{
+    INetFwPolicy2, INetFwRule, INetFwRule3, INetFwRules, NetFwPolicy2, NetFwRule,
+    NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_ANY, NET_FW_IP_PROTOCOL_TCP,
+    NET_FW_IP_PROTOCOL_UDP, NET_FW_PROFILE2_ALL, NET_FW_RULE_DIRECTION, NET_FW_RULE_DIR_IN,
+    NET_FW_RULE_DIR_OUT,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{PSID, SID};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Registry::{RegEnumValueW, KEY_READ, REG_SZ};
+use windows::Win32::System::Variant::{VT_ARRAY, VT_VARIANT};
 
 // `FwpmEngineOpen0` is gated behind `Win32_System_Rpc` in `windows = "0.58"` solely for the
 // optional `authIdentity` parameter (always NULL for local BFE sessions). Bind directly to
@@ -51,13 +63,11 @@ extern "system" {
     fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
 }
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use crate::nrpt::{open_hklm, path_has_reparse_point, to_wide_null};
 
-use crate::nrpt::{open_hklm, to_wide_null};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RPC_C_AUTHN_WINNT: u32 = 10;
+const WINDOWS_APPS_MAX_DEPTH: usize = 6;
+const WINDOWS_APPS_MAX_EXES: usize = 128;
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
 const FWP_E_SESSION_ABORTED: u32 = 0x8032_001D;
 const RPC_S_SERVER_UNAVAILABLE: u32 = 0x0000_06BA;
@@ -133,12 +143,15 @@ impl Drop for WfpAppIdBlob {
     }
 }
 
-/// Manages Lark's dynamic WFP session for runtime Kill-Switch outbound blocks and
-/// `Lark-Managed-*` Windows Firewall rules (ProxiFyre inbound allow, virtual interface
-/// inbound blocks, and opt-in persistent Kill-Switch rules).
+/// Manages Lark's dynamic WFP session for runtime Kill-Switch outbound/inbound blocks,
+/// connected-state port-53 DNS leak guards, and `Lark-Managed-*` Windows Firewall rules
+/// via in-process Win32 COM (`INetFwPolicy2` / `INetFwRule3`).
 pub struct WfpManager {
     engine: Option<WfpEngineHandle>,
     active_filter_ids: Vec<u64>,
+    /// True ONLY when full Kill-Switch (`block_active == true`) is engaged; kept `false` when
+    /// only connected-state port-53 DNS leak-guard filters are installed.
+    full_block_active: bool,
     last_proxifyre_exe: Option<String>,
     active_inbound_blocks: HashSet<String>,
 }
@@ -148,13 +161,14 @@ impl WfpManager {
         Self {
             engine: None,
             active_filter_ids: Vec::new(),
+            full_block_active: false,
             last_proxifyre_exe: None,
             active_inbound_blocks: HashSet::new(),
         }
     }
 
     pub fn is_dynamic_active(&self) -> bool {
-        !self.active_filter_ids.is_empty()
+        self.full_block_active && !self.active_filter_ids.is_empty()
     }
 
     /// Lazily open the dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) and register
@@ -218,6 +232,7 @@ impl WfpManager {
 
     /// Remove all active dynamic WFP filters while keeping the dynamic session alive.
     pub fn clear_dynamic_filters(&mut self) {
+        self.full_block_active = false;
         if let Some(ref engine) = self.engine {
             for filter_id in self.active_filter_ids.drain(..) {
                 let rc = unsafe { FwpmFilterDeleteById0(engine.0, filter_id) };
@@ -233,105 +248,131 @@ impl WfpManager {
     /// Install higher-priority (`weight = 15`) loopback PERMIT filters (`127.0.0.0/8` on V4
     /// and `::1/128` on V6) inside Lark's dedicated sublayer using `FWP_MATCH_EQUAL`.
     ///
-    /// Using higher-weight `PERMIT (FWP_MATCH_EQUAL loopback)` + lower-weight `BLOCK (ALE_APP_ID)`
-    /// avoids `FWP_E_INVALID_MATCH_TYPE` on `FWP_MATCH_NOT_EQUAL` with address masks across
-    /// Windows versions, and does not override other sublayers (no `CLEAR_ACTION_RIGHT`).
-    fn add_dynamic_loopback_permits(&mut self, out_ids: &mut Vec<u64>) -> Result<(), String> {
+    /// When `include_inbound` is true (full Kill-Switch active), installs matching loopback
+    /// PERMITs on both `ALE_AUTH_CONNECT_V4/V6` and `ALE_AUTH_RECV_ACCEPT_V4/V6`.
+    fn add_dynamic_loopback_permits(
+        &mut self,
+        include_inbound: bool,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<(), String> {
         let engine = self.ensure_engine()?;
 
-        // IPv4 loopback 127.0.0.0/8 (WFP FWP_V4_ADDR_AND_MASK uses HOST byte order).
-        let mut v4_loopback = FWP_V4_ADDR_AND_MASK {
-            addr: 0x7F00_0000,
-            mask: 0xFF00_0000,
-        };
-        let mut v4_cond = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_V4_ADDR_MASK,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    v4AddrMask: &mut v4_loopback,
-                },
-            },
-        }];
-
-        let mut v4_name = to_wide_null("Lark Kill-Switch Allow IPv4 Loopback");
-        let mut v4_desc = to_wide_null("Permit 127.0.0.0/8 inside Lark Kill-Switch sublayer");
-        let v4_filter = FWPM_FILTER0 {
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(v4_name.as_mut_ptr()),
-                description: PWSTR(v4_desc.as_mut_ptr()),
-            },
-            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            subLayerKey: LARK_WFP_SUBLAYER_GUID,
-            weight: FWP_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: 15 },
-            },
-            numFilterConditions: v4_cond.len() as u32,
-            filterCondition: v4_cond.as_mut_ptr(),
-            action: FWPM_ACTION0 {
-                r#type: FWP_ACTION_PERMIT,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut v4_id: u64 = 0;
-        let rc_v4 = unsafe { FwpmFilterAdd0(engine, &v4_filter, None, Some(&mut v4_id)) };
-        if rc_v4 != 0 {
-            return Err(format!(
-                "FwpmFilterAdd0(V4 loopback permit) failed: 0x{rc_v4:08X}"
+        let mut v4_layers = vec![(
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            "Lark Kill-Switch Allow IPv4 Loopback Out",
+        )];
+        let mut v6_layers = vec![(
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            "Lark Kill-Switch Allow IPv6 Loopback Out",
+        )];
+        if include_inbound {
+            v4_layers.push((
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                "Lark Kill-Switch Allow IPv4 Loopback In",
+            ));
+            v6_layers.push((
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                "Lark Kill-Switch Allow IPv6 Loopback In",
             ));
         }
-        out_ids.push(v4_id);
+
+        // IPv4 loopback 127.0.0.0/8 (WFP FWP_V4_ADDR_AND_MASK uses HOST byte order).
+        for (layer_key, label) in v4_layers {
+            let mut v4_loopback = FWP_V4_ADDR_AND_MASK {
+                addr: 0x7F00_0000,
+                mask: 0xFF00_0000,
+            };
+            let mut v4_cond = [FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v4AddrMask: &mut v4_loopback,
+                    },
+                },
+            }];
+
+            let mut v4_name = to_wide_null(label);
+            let mut v4_desc = to_wide_null("Permit 127.0.0.0/8 inside Lark Kill-Switch sublayer");
+            let v4_filter = FWPM_FILTER0 {
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(v4_name.as_mut_ptr()),
+                    description: PWSTR(v4_desc.as_mut_ptr()),
+                },
+                layerKey: layer_key,
+                subLayerKey: LARK_WFP_SUBLAYER_GUID,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                },
+                numFilterConditions: v4_cond.len() as u32,
+                filterCondition: v4_cond.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_PERMIT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut v4_id: u64 = 0;
+            let rc_v4 = unsafe { FwpmFilterAdd0(engine, &v4_filter, None, Some(&mut v4_id)) };
+            if rc_v4 != 0 {
+                return Err(format!(
+                    "FwpmFilterAdd0({label}) failed: 0x{rc_v4:08X}"
+                ));
+            }
+            out_ids.push(v4_id);
+        }
 
         // IPv6 loopback ::1/128 (network byte order).
-        let mut v6_loopback = FWP_V6_ADDR_AND_MASK {
-            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            prefixLength: 128,
-        };
-        let mut v6_cond = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_V6_ADDR_MASK,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    v6AddrMask: &mut v6_loopback,
+        for (layer_key, label) in v6_layers {
+            let mut v6_loopback = FWP_V6_ADDR_AND_MASK {
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                prefixLength: 128,
+            };
+            let mut v6_cond = [FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V6_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v6AddrMask: &mut v6_loopback,
+                    },
                 },
-            },
-        }];
+            }];
 
-        let mut v6_name = to_wide_null("Lark Kill-Switch Allow IPv6 Loopback");
-        let mut v6_desc = to_wide_null("Permit ::1/128 inside Lark Kill-Switch sublayer");
-        let v6_filter = FWPM_FILTER0 {
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(v6_name.as_mut_ptr()),
-                description: PWSTR(v6_desc.as_mut_ptr()),
-            },
-            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            subLayerKey: LARK_WFP_SUBLAYER_GUID,
-            weight: FWP_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: 15 },
-            },
-            numFilterConditions: v6_cond.len() as u32,
-            filterCondition: v6_cond.as_mut_ptr(),
-            action: FWPM_ACTION0 {
-                r#type: FWP_ACTION_PERMIT,
+            let mut v6_name = to_wide_null(label);
+            let mut v6_desc = to_wide_null("Permit ::1/128 inside Lark Kill-Switch sublayer");
+            let v6_filter = FWPM_FILTER0 {
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(v6_name.as_mut_ptr()),
+                    description: PWSTR(v6_desc.as_mut_ptr()),
+                },
+                layerKey: layer_key,
+                subLayerKey: LARK_WFP_SUBLAYER_GUID,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                },
+                numFilterConditions: v6_cond.len() as u32,
+                filterCondition: v6_cond.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_PERMIT,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
+            };
 
-        let mut v6_id: u64 = 0;
-        let rc_v6 = unsafe { FwpmFilterAdd0(engine, &v6_filter, None, Some(&mut v6_id)) };
-        if rc_v6 != 0 {
-            return Err(format!(
-                "FwpmFilterAdd0(V6 loopback permit) failed: 0x{rc_v6:08X}"
-            ));
+            let mut v6_id: u64 = 0;
+            let rc_v6 = unsafe { FwpmFilterAdd0(engine, &v6_filter, None, Some(&mut v6_id)) };
+            if rc_v6 != 0 {
+                return Err(format!(
+                    "FwpmFilterAdd0({label}) failed: 0x{rc_v6:08X}"
+                ));
+            }
+            out_ids.push(v6_id);
         }
-        out_ids.push(v6_id);
 
         Ok(())
     }
@@ -340,6 +381,7 @@ impl WfpManager {
         &mut self,
         exe_path: &str,
         app_id_label: &str,
+        port53_only: bool,
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let clean_path = strip_extended_prefix(exe_path);
@@ -359,105 +401,89 @@ impl WfpManager {
         }
         let app_blob = WfpAppIdBlob(raw_blob);
 
+        let layers: &[(GUID, &str)] = if port53_only {
+            &[
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "DNS53 Out V4"),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "DNS53 Out V6"),
+            ]
+        } else {
+            &[
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Out V4"),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "Out V6"),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "In V4"),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "In V6"),
+            ]
+        };
+
         let mut added = 0usize;
-
-        // 1. IPv4 Outbound Block on FWPM_LAYER_ALE_AUTH_CONNECT_V4 (weight 10 < loopback permit weight 15)
-        let mut v4_conditions = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_BYTE_BLOB_TYPE,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    byteBlob: app_blob.0,
+        for &(layer_key, suffix) in layers {
+            let mut conditions = Vec::with_capacity(2);
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_BYTE_BLOB_TYPE,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        byteBlob: app_blob.0,
+                    },
                 },
-            },
-        }];
+            });
+            if port53_only {
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                    },
+                });
+            }
 
-        let mut v4_name = to_wide_null(&format!("Lark Kill-Switch IPv4 ({app_id_label})"));
-        let mut v4_desc = to_wide_null("Dynamic outbound IPv4 Kill-Switch filter (loopback permitted at higher weight)");
-        let v4_filter = FWPM_FILTER0 {
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(v4_name.as_mut_ptr()),
-                description: PWSTR(v4_desc.as_mut_ptr()),
-            },
-            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            subLayerKey: LARK_WFP_SUBLAYER_GUID,
-            weight: FWP_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: 10 },
-            },
-            numFilterConditions: v4_conditions.len() as u32,
-            filterCondition: v4_conditions.as_mut_ptr(),
-            action: FWPM_ACTION0 {
-                r#type: FWP_ACTION_BLOCK,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut v4_filter_id: u64 = 0;
-        let rc_v4 = unsafe { FwpmFilterAdd0(engine, &v4_filter, None, Some(&mut v4_filter_id)) };
-        if rc_v4 != 0 {
-            return Err(format!(
-                "FwpmFilterAdd0(V4) failed for '{exe_path}': 0x{rc_v4:08X}"
-            ));
-        }
-        out_ids.push(v4_filter_id);
-        added += 1;
-
-        // 2. IPv6 Outbound Block on FWPM_LAYER_ALE_AUTH_CONNECT_V6 (weight 10 < loopback permit weight 15)
-        let mut v6_conditions = [FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_BYTE_BLOB_TYPE,
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    byteBlob: app_blob.0,
+            let mut name_w = to_wide_null(&format!("Lark Kill-Switch {suffix} ({app_id_label})"));
+            let mut desc_w = to_wide_null(
+                "Dynamic Lark WFP Kill-Switch filter (loopback permitted at higher weight)",
+            );
+            let filter = FWPM_FILTER0 {
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(name_w.as_mut_ptr()),
+                    description: PWSTR(desc_w.as_mut_ptr()),
                 },
-            },
-        }];
-
-        let mut v6_name = to_wide_null(&format!("Lark Kill-Switch IPv6 ({app_id_label})"));
-        let mut v6_desc = to_wide_null("Dynamic outbound IPv6 Kill-Switch filter (::1 permitted at higher weight)");
-        let v6_filter = FWPM_FILTER0 {
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(v6_name.as_mut_ptr()),
-                description: PWSTR(v6_desc.as_mut_ptr()),
-            },
-            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            subLayerKey: LARK_WFP_SUBLAYER_GUID,
-            weight: FWP_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: 10 },
-            },
-            numFilterConditions: v6_conditions.len() as u32,
-            filterCondition: v6_conditions.as_mut_ptr(),
-            action: FWPM_ACTION0 {
-                r#type: FWP_ACTION_BLOCK,
+                layerKey: layer_key,
+                subLayerKey: LARK_WFP_SUBLAYER_GUID,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 10 },
+                },
+                numFilterConditions: conditions.len() as u32,
+                filterCondition: conditions.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_BLOCK,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
+            };
 
-        let mut v6_filter_id: u64 = 0;
-        let rc_v6 = unsafe { FwpmFilterAdd0(engine, &v6_filter, None, Some(&mut v6_filter_id)) };
-        if rc_v6 != 0 {
-            return Err(format!(
-                "FwpmFilterAdd0(V6) failed for '{exe_path}': 0x{rc_v6:08X}"
-            ));
+            let mut filter_id: u64 = 0;
+            let rc_add = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
+            if rc_add != 0 {
+                return Err(format!(
+                    "FwpmFilterAdd0({suffix}) failed for '{exe_path}': 0x{rc_add:08X}"
+                ));
+            }
+            out_ids.push(filter_id);
+            added += 1;
         }
-        out_ids.push(v6_filter_id);
-        added += 1;
 
         Ok(added)
     }
 
-    /// Add dynamic WFP IPv4/IPv6 outbound block filters by MSIX Package Family Name using
+    /// Add dynamic WFP IPv4/IPv6 block filters by MSIX Package Family Name using
     /// `DeriveAppContainerSidFromAppContainerName` + `FWPM_CONDITION_ALE_PACKAGE_ID`.
     fn add_dynamic_package_block(
         &mut self,
         package_family_name: &str,
         app_id_label: &str,
+        port53_only: bool,
         out_ids: &mut Vec<u64>,
     ) -> Result<usize, String> {
         let pfn = package_family_name.trim();
@@ -476,21 +502,45 @@ impl WfpManager {
         }
         let sid_guard = AppContainerSidGuard(sid_ptr);
 
+        let layers: &[(GUID, &str)] = if port53_only {
+            &[
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "DNS53 Out IPv4"),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "DNS53 Out IPv6"),
+            ]
+        } else {
+            &[
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Out IPv4"),
+                (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "Out IPv6"),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "In IPv4"),
+                (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "In IPv6"),
+            ]
+        };
+
         let mut added = 0usize;
-        for (layer_key, suffix) in [
-            (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "IPv4"),
-            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "IPv6"),
-        ] {
-            let mut conditions = [FWPM_FILTER_CONDITION0 {
+        for &(layer_key, suffix) in layers {
+            let mut conditions = Vec::with_capacity(2);
+            conditions.push(FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
                     r#type: FWP_SID,
                     Anonymous: FWP_CONDITION_VALUE0_0 { sid: sid_guard.0 },
                 },
-            }];
-            let mut name_w = to_wide_null(&format!("Lark Kill-Switch MSIX {suffix} ({app_id_label})"));
-            let mut desc_w = to_wide_null("Dynamic outbound MSIX package Kill-Switch filter");
+            });
+            if port53_only {
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 53 },
+                    },
+                });
+            }
+
+            let mut name_w =
+                to_wide_null(&format!("Lark Kill-Switch MSIX {suffix} ({app_id_label})"));
+            let mut desc_w = to_wide_null("Dynamic MSIX package Kill-Switch filter");
             let filter = FWPM_FILTER0 {
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: PWSTR(name_w.as_mut_ptr()),
@@ -552,7 +602,6 @@ impl WfpManager {
             .as_deref()
             .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed))
         {
-            // Verify rules still exist; if they do, skip redundant netsh calls.
             let existing = find_firewall_rules_with_prefix("Lark-Managed-ProxiFyre-");
             if existing.iter().any(|r| r == PROXIFYRE_TCP_IN_RULE)
                 && existing.iter().any(|r| r == PROXIFYRE_UDP_IN_RULE)
@@ -561,36 +610,20 @@ impl WfpManager {
             }
         }
 
-        delete_firewall_rule_by_name(PROXIFYRE_TCP_IN_RULE);
-        delete_firewall_rule_by_name(PROXIFYRE_UDP_IN_RULE);
+        let session = FwComSession::open()?;
+        session.remove_all_by_exact_name(PROXIFYRE_TCP_IN_RULE);
+        session.remove_all_by_exact_name(PROXIFYRE_UDP_IN_RULE);
 
-        run_netsh(&[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={PROXIFYRE_TCP_IN_RULE}"),
-            "dir=in",
-            "action=allow",
-            &format!("program={trimmed}"),
-            "protocol=tcp",
-            "profile=any",
-            "enable=yes",
-        ])?;
-
-        run_netsh(&[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={PROXIFYRE_UDP_IN_RULE}"),
-            "dir=in",
-            "action=allow",
-            &format!("program={trimmed}"),
-            "protocol=udp",
-            "profile=any",
-            "enable=yes",
-        ])?;
+        session.add_program_allow_rule(
+            PROXIFYRE_TCP_IN_RULE,
+            trimmed,
+            NET_FW_IP_PROTOCOL_TCP.0,
+        )?;
+        session.add_program_allow_rule(
+            PROXIFYRE_UDP_IN_RULE,
+            trimmed,
+            NET_FW_IP_PROTOCOL_UDP.0,
+        )?;
 
         self.last_proxifyre_exe = Some(trimmed.to_string());
         info!("Ensured ProxiFyre TCP/UDP Inbound Allow firewall rules for '{trimmed}'");
@@ -604,6 +637,12 @@ impl WfpManager {
         aliases: &[String],
         enabled: bool,
     ) -> Result<String, String> {
+        if aliases.is_empty() {
+            return Ok(format!(
+                "Updated interface inbound block rules (enabled={enabled}, count=0)"
+            ));
+        }
+
         let mut updated = 0usize;
         let existing_rules: HashSet<String> = if enabled {
             find_firewall_rules_with_prefix(INBOUND_BLOCK_PREFIX)
@@ -612,6 +651,8 @@ impl WfpManager {
         } else {
             HashSet::new()
         };
+
+        let mut session_opt: Option<FwComSession> = None;
 
         for raw_alias in aliases {
             let alias = validate_interface_alias(raw_alias)?;
@@ -624,11 +665,19 @@ impl WfpManager {
                     updated += 1;
                     continue;
                 }
-                delete_firewall_rule_by_name(&rule_name);
-                add_interface_inbound_block_rule(&rule_name, &alias)?;
+                let session = match session_opt {
+                    Some(ref s) => s,
+                    None => session_opt.insert(FwComSession::open()?),
+                };
+                session.remove_all_by_exact_name(&rule_name);
+                session.add_interface_inbound_block_rule(&rule_name, &alias)?;
                 self.active_inbound_blocks.insert(rule_name);
             } else {
-                delete_firewall_rule_by_name(&rule_name);
+                let session = match session_opt {
+                    Some(ref s) => s,
+                    None => session_opt.insert(FwComSession::open()?),
+                };
+                session.remove_all_by_exact_name(&rule_name);
                 self.active_inbound_blocks.remove(&rule_name);
             }
             updated += 1;
@@ -639,28 +688,42 @@ impl WfpManager {
         ))
     }
 
+    /// Remove all `Lark-Managed-InboundBlock-*` firewall rules cleanly.
+    pub fn clear_all_interface_inbound_blocks(&mut self) -> usize {
+        self.active_inbound_blocks.clear();
+        delete_firewall_rules_with_prefix(INBOUND_BLOCK_PREFIX)
+    }
+
+    pub fn cleanup_inbound_block_rules_static() -> usize {
+        delete_firewall_rules_with_prefix(INBOUND_BLOCK_PREFIX)
+    }
+
+    /// Re-engage persistent Windows Firewall Kill-Switch rules during startup crash recovery,
+    /// service shutdown, or emergency client-crash recovery.
+    pub fn reengage_persistent_ks_rules_static(
+        targets: &[KillSwitchTarget],
+    ) -> Result<usize, String> {
+        let persistent_targets: Vec<&KillSwitchTarget> =
+            targets.iter().filter(|t| t.persistent).collect();
+        if persistent_targets.is_empty() {
+            return Ok(0);
+        }
+
+        let session = FwComSession::open()?;
+        let existing = find_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
+        for name in &existing {
+            session.remove_rule(name);
+        }
+
+        let mut added = 0usize;
+        for target in persistent_targets {
+            added += add_persistent_ks_rules(&session, target)?;
+        }
+        info!("Re-engaged {added} persistent Kill-Switch firewall rule(s)");
+        Ok(added)
+    }
+
     /// Handle `ServiceRequest::SetKillSwitchState`.
-    ///
-    /// IMPORTANT — Windows 11 outbound stack order (WFP executes BEFORE NDIS LWF):
-    ///   App `connect()` -> `tcpip.sys` -> [1. WFP `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6`]
-    ///   -> [2. NDIS LWF `ndisrd.sys` / `ProxiFyre`] -> NIC.
-    ///
-    /// Because WFP evaluates outbound filters *before* `tcpip.sys` generates any packets
-    /// for `ndisrd.sys`, ANY active outbound block rule (dynamic WFP or persistent
-    /// `Lark-Managed-KS-*` Windows Firewall rule) would immediately reject sockets with
-    /// `WSAEACCES` and starve `ProxiFyre` of packets!
-    ///
-    /// Therefore:
-    /// - FIRST: always guarantee `ProxiFyre.exe` Inbound Allow rules (TCP/UDP) and any
-    ///   interface inbound block rules so `ProxiFyre` is never blocked by Windows Firewall.
-    /// - When `req.block_active == true` (VPN offline, degraded, switching, or shutdown
-    ///   with persistent targets): install dynamic WFP `FWP_ACTION_BLOCK` filters for all
-    ///   targets AND persistent `Lark-Managed-KS-*` rules ONLY for targets with
-    ///   `persistent == true`.
-    /// - When `req.block_active == false` (VPN + interceptor confirmed healthy): tear down
-    ///   ALL dynamic WFP filters AND ALL persistent `Lark-Managed-KS-*` outbound block
-    ///   rules so `ProxiFyre` at NDIS LWF receives packets cleanly. Persistent rules are
-    ///   re-applied automatically on clean disconnect, degradation, or Lark shutdown.
     pub fn set_kill_switch_state(&mut self, req: &KillSwitchStateRequest) -> Result<String, String> {
         // Step 1: Always ensure ProxiFyre Inbound Allow & virtual-interface Inbound Block rules first.
         if let Some(ref exe) = req.proxifyre_exe_path {
@@ -677,7 +740,33 @@ impl WfpManager {
         }
 
         if !req.block_active {
-            self.clear_dynamic_filters();
+            if req.targets.is_empty() {
+                self.clear_dynamic_filters();
+            } else {
+                // Connected state with Kill-Switch targets: atomically replace full blocks with
+                // lightweight non-loopback remote port-53 blocks so apps cannot bypass ProxiFyre
+                // (`dns.mode = "Direct"`) via direct port-53 sockets.
+                let (new_ids, port53_count) = match self.apply_dynamic_kill_switch_tx(&req.targets, true) {
+                    Ok(res) => res,
+                    Err((rc, first_err)) if is_stale_engine_error(rc) => {
+                        warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
+                        self.engine = None;
+                        self.active_filter_ids.clear();
+                        self.apply_dynamic_kill_switch_tx(&req.targets, true)
+                            .map_err(|(_, e)| e)?
+                    }
+                    Err((_, e)) => {
+                        warn!("Port-53 connected guard warning ({e}); clearing dynamic filters");
+                        self.clear_dynamic_filters();
+                        (Vec::new(), 0)
+                    }
+                };
+                self.active_filter_ids = new_ids;
+                self.full_block_active = false;
+                if port53_count > 0 {
+                    info!("Installed {port53_count} connected-state port-53 DNS leak-guard WFP filter(s)");
+                }
+            }
             delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
             info!("Kill-Switch outbound blocks released (VPN + interceptor healthy)");
             return Ok("Kill-Switch outbound blocks released".to_string());
@@ -692,27 +781,37 @@ impl WfpManager {
         // Step 2: Atomically replace dynamic WFP filters inside a WFP transaction (retrying once
         // if BFE restarted and invalidated our cached dynamic session handle). Existing blocks stay
         // enforced if the transaction aborts — never fail-open!
-        let (new_ids, dynamic_count) = match self.apply_dynamic_kill_switch_tx(&req.targets) {
+        let (new_ids, dynamic_count) = match self.apply_dynamic_kill_switch_tx(&req.targets, false) {
             Ok(res) => res,
             Err((rc, first_err)) if is_stale_engine_error(rc) => {
                 warn!("WFP engine session became stale ({first_err}); reopening dynamic WFP session");
                 self.engine = None;
                 self.active_filter_ids.clear();
-                self.apply_dynamic_kill_switch_tx(&req.targets)
+                self.full_block_active = false;
+                self.apply_dynamic_kill_switch_tx(&req.targets, false)
                     .map_err(|(_, e)| e)?
             }
             Err((_, e)) => return Err(e),
         };
         self.active_filter_ids = new_ids;
+        self.full_block_active = true;
 
-        // Step 3: Reconcile opt-in persistent Windows Firewall rules (`Lark-Managed-KS-*`).
-        // Only remove old persistent rules after dynamic WFP filters are already active.
-        delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
+        // Step 3: Reconcile opt-in persistent Windows Firewall rules (`Lark-Managed-KS-*`)
+        // via in-process COM `INetFwPolicy2` / `INetFwRule3`.
         let mut persistent_count = 0usize;
-        for target in &req.targets {
-            if target.persistent {
-                persistent_count += add_persistent_ks_rules(target)?;
+        let has_persistent = req.targets.iter().any(|t| t.persistent);
+        if has_persistent {
+            let session = FwComSession::open()?;
+            for name in find_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX) {
+                session.remove_rule(&name);
             }
+            for target in &req.targets {
+                if target.persistent {
+                    persistent_count += add_persistent_ks_rules(&session, target)?;
+                }
+            }
+        } else {
+            delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
         }
 
         info!(
@@ -726,6 +825,7 @@ impl WfpManager {
     fn apply_dynamic_kill_switch_tx(
         &mut self,
         targets: &[KillSwitchTarget],
+        port53_only: bool,
     ) -> Result<(Vec<u64>, usize), (u32, String)> {
         let engine = self.ensure_engine().map_err(|e| (0u32, e))?;
         let tx_rc = unsafe { FwpmTransactionBegin0(engine, 0) };
@@ -750,38 +850,56 @@ impl WfpManager {
                 }
             }
 
-            self.add_dynamic_loopback_permits(&mut new_ids)?;
+            let mut permit_ids = Vec::new();
+            self.add_dynamic_loopback_permits(!port53_only, &mut permit_ids)?;
 
             for target in targets {
+                let effective_exes = resolve_effective_target_executables(target);
                 let mut target_filters = 0usize;
-                for exe in &target.executable_paths {
+                for exe in &effective_exes {
                     let trimmed = strip_extended_prefix(exe.trim());
                     if trimmed.is_empty() {
                         continue;
                     }
                     let lower = trimmed.to_lowercase();
                     if seen_dynamic.insert(lower) {
-                        target_filters +=
-                            self.add_dynamic_app_block(trimmed, &target.app_id, &mut new_ids)?;
+                        target_filters += self.add_dynamic_app_block(
+                            trimmed,
+                            &target.app_id,
+                            port53_only,
+                            &mut new_ids,
+                        )?;
+                    } else if Path::new(trimmed).exists() {
+                        // Already covered by an identical executable filter in this transaction.
+                        target_filters += 1;
                     }
                 }
                 if let Some(ref pfn) = target.package_family_name {
                     let pfn_trimmed = pfn.trim();
-                    if !pfn_trimmed.is_empty()
-                        && seen_packages.insert(pfn_trimmed.to_ascii_lowercase())
-                    {
-                        target_filters += self.add_dynamic_package_block(
-                            pfn_trimmed,
-                            &target.app_id,
-                            &mut new_ids,
-                        )?;
+                    if !pfn_trimmed.is_empty() {
+                        if seen_packages.insert(pfn_trimmed.to_ascii_lowercase()) {
+                            target_filters += self.add_dynamic_package_block(
+                                pfn_trimmed,
+                                &target.app_id,
+                                port53_only,
+                                &mut new_ids,
+                            )?;
+                        } else if derive_package_sid_string(pfn_trimmed).is_some() {
+                            target_filters += 1;
+                        }
                     }
                 }
                 if target_filters == 0 {
+                    if !port53_only {
+                        return Err(format!(
+                            "Kill-Switch target '{}' produced 0 WFP filters (no valid executable or AppContainer SID)",
+                            target.app_id
+                        ));
+                    }
                     warn!(
-                        "Kill-Switch target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
+                        "Port-53 guard target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
                         target.app_id,
-                        target.executable_paths.len(),
+                        effective_exes.len(),
                         target.package_family_name
                     );
                 }
@@ -789,10 +907,20 @@ impl WfpManager {
             }
 
             if dynamic_count == 0 {
-                return Err(
-                    "Kill-Switch could not install any WFP block filters for the requested target(s)"
-                        .to_string(),
-                );
+                if !port53_only {
+                    return Err(
+                        "Kill-Switch could not install any WFP block filters for the requested target(s)"
+                            .to_string(),
+                    );
+                }
+                // No port-53 target filters needed; remove the temporary loopback permits inside the same tx.
+                for pid in permit_ids {
+                    let _ = unsafe { FwpmFilterDeleteById0(engine, pid) };
+                }
+            } else {
+                let mut combined = permit_ids;
+                combined.append(&mut new_ids);
+                new_ids = combined;
             }
             Ok(())
         })();
@@ -848,7 +976,8 @@ impl Default for WfpManager {
 }
 
 fn strip_extended_prefix(path: &str) -> &str {
-    path.strip_prefix(r"\\?\").unwrap_or(path)
+    let trimmed = path.trim().trim_matches('"').trim();
+    trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed)
 }
 
 fn validate_safe_path(path: &str) -> Result<(), String> {
@@ -899,73 +1028,407 @@ fn sanitize_rule_token(raw: &str) -> String {
     }
 }
 
-fn run_netsh(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("netsh")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch netsh: {e}"))?;
+/// Enumerate concrete `.exe` binaries inside `C:\Program Files\WindowsApps\<pfn_prefix>_*_<pfn_pub>`
+/// running as `SYSTEM`, so Desktop Bridge (`runFullTrust`) MSIX apps ALWAYS receive `ALE_APP_ID`
+/// blocks even when non-elevated `lark.exe` lacked permissions to read `WindowsApps`.
+fn enumerate_windows_apps_executables_for_pfn(pfn: &str) -> Vec<String> {
+    let trimmed = pfn.trim();
+    let Some((pfn_prefix, pfn_pub)) = trimmed.rsplit_once('_') else {
+        return Vec::new();
+    };
+    if pfn_prefix.is_empty()
+        || pfn_pub.is_empty()
+        || !pfn_prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        || !pfn_pub.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Vec::new();
+    }
 
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Err(format!(
-            "netsh exited with {:?}: {} {}",
-            out.status.code(),
-            stdout.trim(),
-            stderr.trim()
-        ))
+    let mut roots = vec![PathBuf::from(r"C:\Program Files\WindowsApps")];
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let candidate = PathBuf::from(pf.trim()).join("WindowsApps");
+        if !roots
+            .iter()
+            .any(|r| r.to_string_lossy().eq_ignore_ascii_case(&candidate.to_string_lossy()))
+        {
+            roots.push(candidate);
+        }
+    }
+
+    let expected_prefix = format!("{}_", pfn_prefix.to_ascii_lowercase());
+    let expected_suffix = format!("_{}", pfn_pub.to_ascii_lowercase());
+    let mut discovered = Vec::new();
+
+    for root in roots {
+        if !root.exists() || path_has_reparse_point(&root).unwrap_or(true) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if discovered.len() >= WINDOWS_APPS_MAX_EXES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let folder_name = entry.file_name();
+            let Some(name_str) = folder_name.to_str() else {
+                continue;
+            };
+            let lower_name = name_str.to_ascii_lowercase();
+            if !lower_name.starts_with(&expected_prefix)
+                || !lower_name.ends_with(&expected_suffix)
+            {
+                continue;
+            }
+            let pkg_dir = entry.path();
+            if path_has_reparse_point(&pkg_dir).unwrap_or(true) {
+                continue;
+            }
+            collect_exes_bfs(
+                &pkg_dir,
+                WINDOWS_APPS_MAX_DEPTH,
+                WINDOWS_APPS_MAX_EXES,
+                &mut discovered,
+            );
+        }
+    }
+
+    discovered
+}
+
+fn collect_exes_bfs(
+    root: &Path,
+    max_depth: usize,
+    max_total: usize,
+    out: &mut Vec<String>,
+) {
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= max_total {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            if out.len() >= max_total {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if path_has_reparse_point(&path).unwrap_or(true) {
+                continue;
+            }
+            if ft.is_file() {
+                let is_exe = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if is_exe {
+                    if let Some(s) = path.to_str() {
+                        out.push(s.to_string());
+                    }
+                }
+            } else if ft.is_dir() && depth < max_depth {
+                subdirs.push(path);
+            }
+        }
+        for sub in subdirs {
+            queue.push_back((sub, depth + 1));
+        }
     }
 }
 
-fn delete_firewall_rule_by_name(rule_name: &str) {
-    let _ = Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            &format!("name={rule_name}"),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+fn resolve_effective_target_executables(target: &KillSwitchTarget) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for raw in &target.executable_paths {
+        let clean = strip_extended_prefix(raw);
+        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+            out.push(clean.to_string());
+        }
+    }
+
+    if let Some(ref pfn) = target.package_family_name {
+        for discovered in enumerate_windows_apps_executables_for_pfn(pfn) {
+            let clean = strip_extended_prefix(&discovered);
+            if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+
+    out
 }
 
-/// Add an interface-scoped Inbound Block rule via PowerShell `New-NetFirewallRule`
-/// passing all dynamic values strictly via environment variables (zero string interpolation).
-fn add_interface_inbound_block_rule(rule_name: &str, alias: &str) -> Result<(), String> {
-    const PS_SCRIPT: &str = "Remove-NetFirewallRule -Name $env:LARK_RULE_NAME -ErrorAction SilentlyContinue; New-NetFirewallRule -Name $env:LARK_RULE_NAME -DisplayName $env:LARK_RULE_NAME -Direction Inbound -Action Block -InterfaceAlias $env:LARK_IF_ALIAS -Profile Any -Enabled True | Out-Null";
+/// RAII COM initialization guard (`CoUninitialize` only when `S_OK` or `S_FALSE`).
+struct ComGuard {
+    should_uninit: bool,
+}
 
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            PS_SCRIPT,
-        ])
-        .env("LARK_RULE_NAME", rule_name)
-        .env("LARK_IF_ALIAS", alias)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to invoke PowerShell for interface firewall rule: {e}"))?;
+impl ComGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
+        }
+    }
+}
 
-    if out.status.success() {
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// In-process Windows Firewall COM session (`INetFwPolicy2` / `INetFwRules`).
+/// Field order ensures `rules` and `_policy` drop (`Release()`) BEFORE `_com` calls `CoUninitialize()`.
+struct FwComSession {
+    rules: INetFwRules,
+    _policy: INetFwPolicy2,
+    _com: ComGuard,
+}
+
+impl FwComSession {
+    fn open() -> Result<Self, String> {
+        let com = ComGuard::init()?;
+        let policy: INetFwPolicy2 =
+            unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("CoCreateInstance(NetFwPolicy2) failed: {e}"))?;
+        let rules = unsafe { policy.Rules() }
+            .map_err(|e| format!("INetFwPolicy2::Rules() failed: {e}"))?;
+        Ok(Self {
+            rules,
+            _policy: policy,
+            _com: com,
+        })
+    }
+
+    fn remove_rule(&self, rule_name: &str) {
+        let name_bstr = BSTR::from(rule_name);
+        let _ = unsafe { self.rules.Remove(&name_bstr) };
+    }
+
+    fn remove_all_by_exact_name(&self, rule_name: &str) {
+        let count = find_firewall_rules_with_prefix(rule_name)
+            .into_iter()
+            .filter(|n| n == rule_name)
+            .count();
+        for _ in 0..count.max(1) {
+            self.remove_rule(rule_name);
+        }
+    }
+
+    fn add_program_allow_rule(
+        &self,
+        rule_name: &str,
+        program_path: &str,
+        protocol: i32,
+    ) -> Result<(), String> {
+        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
+        let name_bstr = BSTR::from(rule_name);
+        let app_bstr = BSTR::from(program_path);
+        unsafe {
+            rule.SetName(&name_bstr)
+                .map_err(|e| format!("INetFwRule::SetName('{rule_name}') failed: {e}"))?;
+            rule.SetApplicationName(&app_bstr).map_err(|e| {
+                format!("INetFwRule::SetApplicationName('{program_path}') failed: {e}")
+            })?;
+            rule.SetProtocol(protocol)
+                .map_err(|e| format!("INetFwRule::SetProtocol failed: {e}"))?;
+            rule.SetDirection(NET_FW_RULE_DIR_IN)
+                .map_err(|e| format!("INetFwRule::SetDirection failed: {e}"))?;
+            rule.SetAction(NET_FW_ACTION_ALLOW)
+                .map_err(|e| format!("INetFwRule::SetAction failed: {e}"))?;
+            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+                .map_err(|e| format!("INetFwRule::SetProfiles failed: {e}"))?;
+            rule.SetEnabled(VARIANT_TRUE)
+                .map_err(|e| format!("INetFwRule::SetEnabled failed: {e}"))?;
+            self.rules
+                .Add(&rule)
+                .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
+        }
         Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        warn!(
-            "Interface inbound block rule '{rule_name}' for '{alias}' returned {:?}: {}",
-            out.status.code(),
-            stderr.trim()
-        );
-        Err(format!(
-            "Failed to create interface inbound block rule for '{alias}': {}",
-            stderr.trim()
-        ))
+    }
+
+    fn add_program_ks_block_rule(
+        &self,
+        rule_name: &str,
+        program_path: &str,
+        direction: NET_FW_RULE_DIRECTION,
+        remote_ranges: &str,
+    ) -> Result<(), String> {
+        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
+        let name_bstr = BSTR::from(rule_name);
+        let app_bstr = BSTR::from(program_path);
+        let remote_bstr = BSTR::from(remote_ranges);
+        unsafe {
+            rule.SetName(&name_bstr)
+                .map_err(|e| format!("INetFwRule::SetName('{rule_name}') failed: {e}"))?;
+            rule.SetApplicationName(&app_bstr).map_err(|e| {
+                format!("INetFwRule::SetApplicationName('{program_path}') failed: {e}")
+            })?;
+            rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)
+                .map_err(|e| format!("INetFwRule::SetProtocol failed: {e}"))?;
+            rule.SetDirection(direction)
+                .map_err(|e| format!("INetFwRule::SetDirection failed: {e}"))?;
+            rule.SetAction(NET_FW_ACTION_BLOCK)
+                .map_err(|e| format!("INetFwRule::SetAction failed: {e}"))?;
+            rule.SetRemoteAddresses(&remote_bstr)
+                .map_err(|e| format!("INetFwRule::SetRemoteAddresses failed: {e}"))?;
+            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+                .map_err(|e| format!("INetFwRule::SetProfiles failed: {e}"))?;
+            rule.SetEnabled(VARIANT_TRUE)
+                .map_err(|e| format!("INetFwRule::SetEnabled failed: {e}"))?;
+            self.rules
+                .Add(&rule)
+                .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn add_msix_ks_block_rule(
+        &self,
+        rule_name: &str,
+        package_sid: &str,
+        direction: NET_FW_RULE_DIRECTION,
+        remote_ranges: &str,
+    ) -> Result<(), String> {
+        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
+        let rule3: INetFwRule3 = rule
+            .cast::<INetFwRule3>()
+            .map_err(|e| format!("INetFwRule::cast::<INetFwRule3>() failed: {e}"))?;
+        let name_bstr = BSTR::from(rule_name);
+        let sid_bstr = BSTR::from(package_sid);
+        let remote_bstr = BSTR::from(remote_ranges);
+        unsafe {
+            rule3
+                .SetName(&name_bstr)
+                .map_err(|e| format!("INetFwRule3::SetName('{rule_name}') failed: {e}"))?;
+            rule3
+                .SetLocalAppPackageId(&sid_bstr)
+                .map_err(|e| format!("INetFwRule3::SetLocalAppPackageId('{package_sid}') failed: {e}"))?;
+            rule3
+                .SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)
+                .map_err(|e| format!("INetFwRule3::SetProtocol failed: {e}"))?;
+            rule3
+                .SetDirection(direction)
+                .map_err(|e| format!("INetFwRule3::SetDirection failed: {e}"))?;
+            rule3
+                .SetAction(NET_FW_ACTION_BLOCK)
+                .map_err(|e| format!("INetFwRule3::SetAction failed: {e}"))?;
+            rule3
+                .SetRemoteAddresses(&remote_bstr)
+                .map_err(|e| format!("INetFwRule3::SetRemoteAddresses failed: {e}"))?;
+            rule3
+                .SetProfiles(NET_FW_PROFILE2_ALL.0)
+                .map_err(|e| format!("INetFwRule3::SetProfiles failed: {e}"))?;
+            rule3
+                .SetEnabled(VARIANT_TRUE)
+                .map_err(|e| format!("INetFwRule3::SetEnabled failed: {e}"))?;
+            self.rules
+                .Add(&rule)
+                .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn add_interface_inbound_block_rule(
+        &self,
+        rule_name: &str,
+        alias: &str,
+    ) -> Result<(), String> {
+        let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| format!("CoCreateInstance(NetFwRule) failed: {e}"))?;
+
+        let psa = unsafe { SafeArrayCreateVector(VT_VARIANT, 0, 1) };
+        if psa.is_null() {
+            return Err("SafeArrayCreateVector(VT_VARIANT) returned null".to_string());
+        }
+
+        let elem_var = VARIANT::from(BSTR::from(alias));
+
+        let index: i32 = 0;
+        let put_res = unsafe {
+            SafeArrayPutElement(
+                psa,
+                &index,
+                (&elem_var as *const VARIANT).cast::<c_void>(),
+            )
+        };
+        drop(elem_var);
+        if let Err(e) = put_res {
+            let _ = unsafe { SafeArrayDestroy(psa) };
+            return Err(format!(
+                "SafeArrayPutElement(interface='{alias}') failed: {e}"
+            ));
+        }
+
+        let mut raw_array_var = *VARIANT::default().as_raw();
+        raw_array_var.Anonymous.Anonymous.vt = VT_ARRAY.0 | VT_VARIANT.0;
+        raw_array_var.Anonymous.Anonymous.Anonymous.parray = psa.cast();
+        let array_var = unsafe { VARIANT::from_raw(raw_array_var) };
+
+        let name_bstr = BSTR::from(rule_name);
+        let cfg_res = (|| -> Result<(), String> {
+            unsafe {
+                rule.SetName(&name_bstr)
+                    .map_err(|e| format!("INetFwRule::SetName('{rule_name}') failed: {e}"))?;
+                rule.SetProtocol(NET_FW_IP_PROTOCOL_ANY.0)
+                    .map_err(|e| format!("INetFwRule::SetProtocol failed: {e}"))?;
+                rule.SetDirection(NET_FW_RULE_DIR_IN)
+                    .map_err(|e| format!("INetFwRule::SetDirection failed: {e}"))?;
+                rule.SetAction(NET_FW_ACTION_BLOCK)
+                    .map_err(|e| format!("INetFwRule::SetAction failed: {e}"))?;
+                rule.SetInterfaces(&array_var).map_err(|e| {
+                    format!("INetFwRule::SetInterfaces('{alias}') failed: {e}")
+                })?;
+                rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
+                    .map_err(|e| format!("INetFwRule::SetProfiles failed: {e}"))?;
+                rule.SetEnabled(VARIANT_TRUE)
+                    .map_err(|e| format!("INetFwRule::SetEnabled failed: {e}"))?;
+                self.rules
+                    .Add(&rule)
+                    .map_err(|e| format!("INetFwRules::Add('{rule_name}') failed: {e}"))?;
+            }
+            Ok(())
+        })();
+
+        // Dropping `array_var` invokes `VariantClear`, destroying `psa` safely.
+        drop(array_var);
+        cfg_res
     }
 }
 
@@ -998,45 +1461,15 @@ fn derive_package_sid_string(package_family_name: &str) -> Option<String> {
     result
 }
 
-fn add_persistent_msix_ks_rule(
-    rule_name: &str,
-    package_sid: &str,
-    remote_ranges_csv: &str,
-) -> Result<(), String> {
-    const PS_SCRIPT: &str = "Remove-NetFirewallRule -Name $env:LARK_RULE_NAME -ErrorAction SilentlyContinue; $addrs = $env:LARK_REMOTE_ADDRS.Split(','); New-NetFirewallRule -Name $env:LARK_RULE_NAME -DisplayName $env:LARK_RULE_NAME -Direction Outbound -Action Block -Package $env:LARK_PKG_SID -RemoteAddress $addrs -Profile Any -Enabled True | Out-Null";
-
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            PS_SCRIPT,
-        ])
-        .env("LARK_RULE_NAME", rule_name)
-        .env("LARK_PKG_SID", package_sid)
-        .env("LARK_REMOTE_ADDRS", remote_ranges_csv)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to invoke PowerShell for MSIX persistent KS rule: {e}"))?;
-
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "Failed to create persistent MSIX Kill-Switch rule '{rule_name}': {}",
-            stderr.trim()
-        ))
-    }
-}
-
-fn add_persistent_ks_rules(target: &KillSwitchTarget) -> Result<usize, String> {
+fn add_persistent_ks_rules(
+    session: &FwComSession,
+    target: &KillSwitchTarget,
+) -> Result<usize, String> {
     let token = sanitize_rule_token(&target.app_id);
+    let effective_exes = resolve_effective_target_executables(target);
     let mut added = 0usize;
 
-    for (idx, raw_exe) in target.executable_paths.iter().enumerate() {
+    for (idx, raw_exe) in effective_exes.iter().enumerate() {
         let exe = strip_extended_prefix(raw_exe.trim());
         if exe.is_empty() || !Path::new(exe).exists() {
             continue;
@@ -1045,35 +1478,39 @@ fn add_persistent_ks_rules(target: &KillSwitchTarget) -> Result<usize, String> {
 
         let rule_v4 = format!("{PERSISTENT_KS_PREFIX}{token}-{idx}-V4");
         let rule_v6 = format!("{PERSISTENT_KS_PREFIX}{token}-{idx}-V6");
+        let rule_in_v4 = format!("{PERSISTENT_KS_PREFIX}{token}-{idx}-In-V4");
+        let rule_in_v6 = format!("{PERSISTENT_KS_PREFIX}{token}-{idx}-In-V6");
 
-        run_netsh(&[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={rule_v4}"),
-            "dir=out",
-            "action=block",
-            &format!("program={exe}"),
-            &format!("remoteip={NON_LOOPBACK_V4_RANGES}"),
-            "profile=any",
-            "enable=yes",
-        ])?;
+        session.add_program_ks_block_rule(
+            &rule_v4,
+            exe,
+            NET_FW_RULE_DIR_OUT,
+            NON_LOOPBACK_V4_RANGES,
+        )?;
         added += 1;
 
-        run_netsh(&[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            &format!("name={rule_v6}"),
-            "dir=out",
-            "action=block",
-            &format!("program={exe}"),
-            &format!("remoteip={NON_LOOPBACK_V6_RANGES}"),
-            "profile=any",
-            "enable=yes",
-        ])?;
+        session.add_program_ks_block_rule(
+            &rule_v6,
+            exe,
+            NET_FW_RULE_DIR_OUT,
+            NON_LOOPBACK_V6_RANGES,
+        )?;
+        added += 1;
+
+        session.add_program_ks_block_rule(
+            &rule_in_v4,
+            exe,
+            NET_FW_RULE_DIR_IN,
+            NON_LOOPBACK_V4_RANGES,
+        )?;
+        added += 1;
+
+        session.add_program_ks_block_rule(
+            &rule_in_v6,
+            exe,
+            NET_FW_RULE_DIR_IN,
+            NON_LOOPBACK_V6_RANGES,
+        )?;
         added += 1;
     }
 
@@ -1081,11 +1518,45 @@ fn add_persistent_ks_rules(target: &KillSwitchTarget) -> Result<usize, String> {
         if let Some(pkg_sid) = derive_package_sid_string(pfn) {
             let rule_v4 = format!("{PERSISTENT_KS_PREFIX}{token}-MSIX-V4");
             let rule_v6 = format!("{PERSISTENT_KS_PREFIX}{token}-MSIX-V6");
-            add_persistent_msix_ks_rule(&rule_v4, &pkg_sid, NON_LOOPBACK_V4_RANGES)?;
+            let rule_in_v4 = format!("{PERSISTENT_KS_PREFIX}{token}-MSIX-In-V4");
+            let rule_in_v6 = format!("{PERSISTENT_KS_PREFIX}{token}-MSIX-In-V6");
+
+            session.add_msix_ks_block_rule(
+                &rule_v4,
+                &pkg_sid,
+                NET_FW_RULE_DIR_OUT,
+                NON_LOOPBACK_V4_RANGES,
+            )?;
             added += 1;
-            add_persistent_msix_ks_rule(&rule_v6, &pkg_sid, NON_LOOPBACK_V6_RANGES)?;
+            session.add_msix_ks_block_rule(
+                &rule_v6,
+                &pkg_sid,
+                NET_FW_RULE_DIR_OUT,
+                NON_LOOPBACK_V6_RANGES,
+            )?;
+            added += 1;
+            session.add_msix_ks_block_rule(
+                &rule_in_v4,
+                &pkg_sid,
+                NET_FW_RULE_DIR_IN,
+                NON_LOOPBACK_V4_RANGES,
+            )?;
+            added += 1;
+            session.add_msix_ks_block_rule(
+                &rule_in_v6,
+                &pkg_sid,
+                NET_FW_RULE_DIR_IN,
+                NON_LOOPBACK_V6_RANGES,
+            )?;
             added += 1;
         }
+    }
+
+    if added == 0 {
+        return Err(format!(
+            "Persistent Kill-Switch target '{}' produced 0 firewall rules (no valid executable or AppContainer SID)",
+            target.app_id
+        ));
     }
 
     Ok(added)
@@ -1098,9 +1569,10 @@ fn find_firewall_rules_with_prefix(prefix: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    let mut matched = HashSet::new();
+    let mut matched = Vec::new();
     let mut index: u32 = 0;
-    let mut name_buf = vec![0u16; 260];
+    // Max Win32 registry value name length is 16,383 UTF-16 chars (+1 NUL = 16,384).
+    let mut name_buf = vec![0u16; 16_384];
     let mut data_buf = vec![0u8; 4096];
 
     loop {
@@ -1158,19 +1630,56 @@ fn find_firewall_rules_with_prefix(prefix: &str) -> Vec<String> {
         for segment in rule_str.split('|') {
             if let Some(rule_name) = segment.strip_prefix("Name=") {
                 if rule_name.starts_with(prefix) {
-                    matched.insert(rule_name.to_string());
+                    matched.push(rule_name.to_string());
+                    break;
                 }
             }
         }
     }
 
-    matched.into_iter().collect()
+    matched
 }
 
 fn delete_firewall_rules_with_prefix(prefix: &str) -> usize {
     let rules = find_firewall_rules_with_prefix(prefix);
-    for rule_name in &rules {
-        delete_firewall_rule_by_name(rule_name);
+    if rules.is_empty() {
+        return 0;
     }
-    rules.len()
+    match FwComSession::open() {
+        Ok(session) => {
+            for rule_name in &rules {
+                session.remove_rule(rule_name);
+            }
+            rules.len()
+        }
+        Err(e) => {
+            warn!("Failed to open COM firewall policy session for rule cleanup ('{prefix}'): {e}");
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_valid_appcontainer_sid_for_msix_pfn() {
+        let sid = derive_package_sid_string("Microsoft.WindowsCalculator_8wekyb3d8bbwe");
+        assert!(
+            sid.as_deref().is_some_and(|s| s.starts_with("S-1-15-2-")),
+            "expected AppContainer SID S-1-15-2-..., got: {sid:?}"
+        );
+    }
+
+    #[test]
+    fn com_firewall_session_opens_cleanly_and_strips_extended_prefixes() {
+        assert_eq!(
+            strip_extended_prefix(r#" "\\?\C:\Program Files\App\app.exe" "#),
+            r"C:\Program Files\App\app.exe"
+        );
+        // Opening INetFwPolicy2 for read/inspection works even non-elevated.
+        let session = FwComSession::open();
+        assert!(session.is_ok(), "FwComSession::open failed: {:?}", session.err());
+    }
 }

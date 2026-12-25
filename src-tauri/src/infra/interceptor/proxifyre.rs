@@ -195,6 +195,19 @@ pub fn resolve_msix_install_paths(package_family_name: &str) -> Vec<String> {
     paths
 }
 
+/// Normalize user/system target input by stripping surrounding quotes and `\\?\` prefixes
+/// before and after `%VAR%` environment expansion.
+pub(crate) fn sanitize_target_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let no_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let expanded = expand_windows_env_vars(no_prefix);
+    let exp_trimmed = expanded.trim().trim_matches('"').trim();
+    exp_trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(exp_trimmed)
+        .to_string()
+}
+
 /// Breadth-first walk of `root` up to `max_depth` directory levels collecting concrete `.exe`
 /// paths. BFS guarantees depth-0 / depth-1 primary executables are always captured before
 /// deeply nested helper binaries even if a subdirectory has many `.exe` files.
@@ -211,7 +224,8 @@ pub fn enumerate_executables_under(
     if root.is_file() {
         if is_exe_path(root) {
             if let Some(s) = root.to_str() {
-                results.push(s.to_string());
+                let clean = s.strip_prefix(r"\\?\").unwrap_or(s);
+                results.push(clean.to_string());
             }
         }
         return results;
@@ -219,9 +233,12 @@ pub fn enumerate_executables_under(
 
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     queue.push_back((root.to_path_buf(), 0));
+    let mut hit_max_results = false;
+    let mut hit_max_depth = false;
 
     while let Some((dir, depth)) = queue.pop_front() {
         if results.len() >= max_results {
+            hit_max_results = true;
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -231,6 +248,7 @@ pub fn enumerate_executables_under(
         let mut subdirs = Vec::new();
         for entry in entries.flatten() {
             if results.len() >= max_results {
+                hit_max_results = true;
                 break;
             }
             let Ok(ft) = entry.file_type() else {
@@ -242,16 +260,39 @@ pub fn enumerate_executables_under(
             let path = entry.path();
             if ft.is_file() && is_exe_path(&path) {
                 if let Some(s) = path.to_str() {
-                    results.push(s.to_string());
+                    let clean = s.strip_prefix(r"\\?\").unwrap_or(s);
+                    results.push(clean.to_string());
                 }
-            } else if ft.is_dir() && depth < max_depth {
-                subdirs.push(path);
+            } else if ft.is_dir() {
+                if depth < max_depth {
+                    subdirs.push(path);
+                } else {
+                    hit_max_depth = true;
+                }
             }
+        }
+
+        if results.len() >= max_results && (!subdirs.is_empty() || !queue.is_empty()) {
+            hit_max_results = true;
+            break;
         }
 
         for subdir in subdirs {
             queue.push_back((subdir, depth + 1));
         }
+    }
+
+    if hit_max_results {
+        warn!(
+            "Executable enumeration under '{}' hit max_results cap ({max_results}); remaining executables were skipped",
+            root.display()
+        );
+    }
+    if hit_max_depth {
+        warn!(
+            "Executable enumeration under '{}' reached max_depth ({max_depth}); deeper subdirectories were skipped",
+            root.display()
+        );
     }
 
     results
@@ -278,7 +319,7 @@ fn wildcard_walk_root(pattern: &str) -> Option<String> {
 
 /// Case-insensitive Windows path wildcard matcher supporting `*` (single segment), `**` (any depth),
 /// and `?` (single non-separator character).
-fn wildcard_matches_path(pattern: &str, candidate: &str) -> bool {
+pub(crate) fn wildcard_matches_path(pattern: &str, candidate: &str) -> bool {
     let p: Vec<char> = pattern.trim().replace('/', "\\").to_lowercase().chars().collect();
     let s: Vec<char> = candidate.trim().replace('/', "\\").to_lowercase().chars().collect();
 
@@ -353,7 +394,7 @@ fn strip_trailing_glob(path: &str) -> &str {
 }
 
 fn translate_prefix_for_proxifyre(raw_prefix: &str, recursive_globs: bool) -> Vec<String> {
-    let expanded = expand_windows_env_vars(raw_prefix);
+    let expanded = sanitize_target_path(raw_prefix);
     let trimmed = strip_trailing_glob(&expanded);
     if trimmed.is_empty() {
         return Vec::new();
@@ -364,7 +405,7 @@ fn translate_prefix_for_proxifyre(raw_prefix: &str, recursive_globs: bool) -> Ve
     }
 
     // Compatibility mode for ProxiFyre < 2.9.0 (e.g. 2.7.0) where `**` recursive globs are unsupported:
-    // enumerate concrete `.exe` binaries up to depth 3, falling back to `prefix\` if unreadable/empty.
+    // enumerate concrete `.exe` binaries up to MAX_COMPAT_ENUM_DEPTH, falling back to `prefix\` if unreadable/empty.
     let exes = enumerate_executables_under(
         Path::new(trimmed),
         MAX_COMPAT_ENUM_DEPTH,
@@ -381,7 +422,7 @@ fn translate_prefix_for_proxifyre(raw_prefix: &str, recursive_globs: bool) -> Ve
 pub fn translate_target_to_app_names(target: &AppTarget, recursive_globs: bool) -> Vec<String> {
     let raw = match target {
         AppTarget::ExactPath { path } => {
-            let expanded = expand_windows_env_vars(path).trim().to_string();
+            let expanded = sanitize_target_path(path);
             if expanded.is_empty() {
                 Vec::new()
             } else {
@@ -394,7 +435,7 @@ pub fn translate_target_to_app_names(target: &AppTarget, recursive_globs: bool) 
         }
 
         AppTarget::WildcardPattern { pattern } => {
-            let expanded = expand_windows_env_vars(pattern).trim().to_string();
+            let expanded = sanitize_target_path(pattern);
             if expanded.is_empty() {
                 Vec::new()
             } else if !recursive_globs && expanded.contains("**") {
@@ -443,7 +484,7 @@ pub fn translate_target_to_app_names(target: &AppTarget, recursive_globs: bool) 
 pub fn resolve_target_executables(target: &AppTarget) -> Vec<String> {
     let raw = match target {
         AppTarget::ExactPath { path } => {
-            let expanded = expand_windows_env_vars(path).trim().to_string();
+            let expanded = sanitize_target_path(path);
             if expanded.is_empty() {
                 Vec::new()
             } else {
@@ -452,7 +493,7 @@ pub fn resolve_target_executables(target: &AppTarget) -> Vec<String> {
         }
 
         AppTarget::PathPrefix { prefix } => {
-            let expanded = expand_windows_env_vars(prefix);
+            let expanded = sanitize_target_path(prefix);
             let base = strip_trailing_glob(&expanded);
             enumerate_executables_under(
                 Path::new(base),
@@ -462,7 +503,7 @@ pub fn resolve_target_executables(target: &AppTarget) -> Vec<String> {
         }
 
         AppTarget::WildcardPattern { pattern } => {
-            let expanded = expand_windows_env_vars(pattern);
+            let expanded = sanitize_target_path(pattern);
             let trimmed = expanded.trim();
             if trimmed.is_empty() {
                 Vec::new()
@@ -488,14 +529,17 @@ pub fn resolve_target_executables(target: &AppTarget) -> Vec<String> {
         } => {
             let mut exes = Vec::new();
             for pkg_path in resolve_msix_install_paths(package_family_name) {
-                exes.extend(enumerate_executables_under(
-                    Path::new(&pkg_path),
-                    MAX_KILLSWITCH_ENUM_DEPTH,
-                    MAX_ENUM_EXES_PER_TARGET,
-                ));
+                let clean_pkg = sanitize_target_path(&pkg_path);
+                if !clean_pkg.is_empty() {
+                    exes.extend(enumerate_executables_under(
+                        Path::new(&clean_pkg),
+                        MAX_KILLSWITCH_ENUM_DEPTH,
+                        MAX_ENUM_EXES_PER_TARGET,
+                    ));
+                }
             }
             for extra in extra_data_prefixes {
-                let expanded = expand_windows_env_vars(extra);
+                let expanded = sanitize_target_path(extra);
                 let base = strip_trailing_glob(&expanded);
                 if !base.is_empty() {
                     exes.extend(enumerate_executables_under(
@@ -531,55 +575,108 @@ fn build_version_warning(version: Option<&str>) -> Option<HealthWarning> {
     }
 }
 
+fn build_excludes_core(
+    mihomo_path: Option<&str>,
+    proxifyre_exe_path: &Path,
+    interceptor_excludes: &[String],
+    recursive_globs: bool,
+    current_exe: Option<&Path>,
+) -> Vec<String> {
+    let mut excludes = vec![
+        r"\mihomo.exe".to_string(),
+        r"\lark-service.exe".to_string(),
+        r"\ProxiFyre.exe".to_string(),
+    ];
+
+    let pf_exe = sanitize_target_path(&proxifyre_exe_path.to_string_lossy());
+    if !pf_exe.is_empty() {
+        excludes.push(pf_exe);
+    }
+
+    if let Some(mihomo) = mihomo_path.map(str::trim) {
+        if !mihomo.is_empty() {
+            let clean_mihomo = sanitize_target_path(mihomo);
+            if !clean_mihomo.is_empty() {
+                excludes.push(clean_mihomo);
+            }
+        }
+    }
+
+    let mut resolved_lark_full_path = false;
+    if let Some(cur_exe) = current_exe {
+        if let Some(s) = cur_exe.to_str() {
+            let clean_cur = sanitize_target_path(s);
+            if !clean_cur.is_empty() {
+                excludes.push(clean_cur);
+                resolved_lark_full_path = true;
+            }
+        }
+        if let Some(parent) = cur_exe.parent() {
+            let helper = parent.join("lark-service.exe");
+            if let Some(s) = helper.to_str() {
+                let clean = sanitize_target_path(s);
+                if !clean.is_empty() {
+                    excludes.push(clean);
+                }
+            }
+            let bundled_mihomo = parent.join("bin").join("mihomo.exe");
+            if let Some(s) = bundled_mihomo.to_str() {
+                let clean = sanitize_target_path(s);
+                if !clean.is_empty() {
+                    excludes.push(clean);
+                }
+            }
+        }
+    }
+    if !resolved_lark_full_path {
+        // Use leading backslash `\lark.exe` rather than bare `"lark.exe"` so unrelated
+        // binaries like `skylark.exe` are never substring-excluded by ProxiFyre.
+        excludes.push(r"\lark.exe".to_string());
+    }
+
+    let program_data = std::env::var("ProgramData")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\ProgramData".to_string());
+    if let Some(protected_helper) = PathBuf::from(program_data.trim())
+        .join("Lark")
+        .join("Helper")
+        .join("lark-service.exe")
+        .to_str()
+    {
+        excludes.push(sanitize_target_path(protected_helper));
+    }
+
+    for item in interceptor_excludes {
+        let trimmed = sanitize_target_path(item);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !recursive_globs && trimmed.contains("**") {
+            let prefix = trimmed.split("**").next().unwrap_or(&trimmed);
+            excludes.extend(translate_prefix_for_proxifyre(prefix, false));
+        } else {
+            excludes.push(trimmed);
+        }
+    }
+
+    dedup_case_insensitive(excludes)
+}
+
 fn build_excludes(
     settings: &AppSettings,
     module_hooks: &ModuleHooksSnapshot,
     recursive_globs: bool,
 ) -> Vec<String> {
-    let mut excludes = vec![
-        "mihomo.exe".to_string(),
-        "lark.exe".to_string(),
-        "lark-service.exe".to_string(),
-        "ProxiFyre.exe".to_string(),
-    ];
-
-    if let Some(mihomo_path) = settings.mihomo_path.as_deref().map(str::trim) {
-        if !mihomo_path.is_empty() {
-            excludes.push(expand_windows_env_vars(mihomo_path));
-        }
-    }
-
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(s) = current_exe.to_str() {
-            excludes.push(s.to_string());
-        }
-        if let Some(parent) = current_exe.parent() {
-            let helper = parent.join("lark-service.exe");
-            if let Some(s) = helper.to_str() {
-                excludes.push(s.to_string());
-            }
-            let bundled_mihomo = parent.join("bin").join("mihomo.exe");
-            if let Some(s) = bundled_mihomo.to_str() {
-                excludes.push(s.to_string());
-            }
-        }
-    }
-
-    for item in &module_hooks.interceptor_excludes {
-        let expanded = expand_windows_env_vars(item);
-        let trimmed = expanded.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !recursive_globs && trimmed.contains("**") {
-            let prefix = trimmed.split("**").next().unwrap_or(trimmed);
-            excludes.extend(translate_prefix_for_proxifyre(prefix, false));
-        } else {
-            excludes.push(trimmed.to_string());
-        }
-    }
-
-    dedup_case_insensitive(excludes)
+    let cur = std::env::current_exe().ok();
+    let pf_exe = resolve_proxifyre_exe_path(settings);
+    build_excludes_core(
+        settings.mihomo_path.as_deref(),
+        &pf_exe,
+        &module_hooks.interceptor_excludes,
+        recursive_globs,
+        cur.as_deref(),
+    )
 }
 
 /// `AppInterceptor` implementation delegating `ProxiFyre` configuration and service
@@ -880,5 +977,36 @@ mod tests {
     fn rejects_oversized_wildcard_patterns() {
         let huge = "*".repeat(600);
         assert!(!wildcard_matches_path(&huge, r"C:\Program Files\App\app.exe"));
+    }
+
+    #[test]
+    fn strips_quotes_and_extended_prefixes_and_avoids_bare_lark_substring_exclude() {
+        let quoted_exact = AppTarget::ExactPath {
+            path: r#" "\\?\C:\Program Files\Skylark\skylark.exe" "#.to_string(),
+        };
+        assert_eq!(
+            translate_target_to_app_names(&quoted_exact, true),
+            vec![r"C:\Program Files\Skylark\skylark.exe".to_string()]
+        );
+        assert_eq!(
+            resolve_target_executables(&quoted_exact),
+            vec![r"C:\Program Files\Skylark\skylark.exe".to_string()]
+        );
+
+        let pf_exe = Path::new(r"C:\Program Files\ProxiFyre\ProxiFyre.exe");
+        let with_full = build_excludes_core(
+            None,
+            pf_exe,
+            &[],
+            true,
+            Some(Path::new(r"\\?\C:\Portable\Lark\lark.exe")),
+        );
+        assert!(with_full.iter().any(|e| e == r"C:\Portable\Lark\lark.exe"));
+        assert!(!with_full.iter().any(|e| e.eq_ignore_ascii_case("lark.exe")));
+        assert!(!with_full.iter().any(|e| e.eq_ignore_ascii_case(r"\lark.exe")));
+
+        let fallback = build_excludes_core(None, pf_exe, &[], true, None);
+        assert!(fallback.iter().any(|e| e.eq_ignore_ascii_case(r"\lark.exe")));
+        assert!(!fallback.iter().any(|e| e.eq_ignore_ascii_case("lark.exe")));
     }
 }
