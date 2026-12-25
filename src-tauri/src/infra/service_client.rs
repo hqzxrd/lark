@@ -9,8 +9,8 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_CANCELLED,
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_NO_DATA, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -675,7 +675,10 @@ impl ServiceClient {
                             {
                                 let gerr = WIN32_ERROR::from_error(&ov_err)
                                     .unwrap_or_else(|| unsafe { GetLastError() });
-                                if gerr == ERROR_BROKEN_PIPE || gerr == ERROR_NO_DATA {
+                                if gerr == ERROR_BROKEN_PIPE
+                                    || gerr == ERROR_NO_DATA
+                                    || gerr == ERROR_PIPE_NOT_CONNECTED
+                                {
                                     deferred_write_err =
                                         Some(format!("Named Pipe write failed: {ov_err}"));
                                     break;
@@ -696,7 +699,10 @@ impl ServiceClient {
                                 format!("Named Pipe write wait failed: 0x{:08X}", wait.0)
                             }));
                         }
-                    } else if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                    } else if err == ERROR_BROKEN_PIPE
+                        || err == ERROR_NO_DATA
+                        || err == ERROR_PIPE_NOT_CONNECTED
+                    {
                         // If the server rejected the caller before reading our request, it may already
                         // have queued an `UNAUTHORIZED_CALLER` JSON response before closing the pipe;
                         // attempt to read that structured error before failing.
@@ -748,7 +754,10 @@ impl ServiceClient {
                                 .unwrap_or_else(|| unsafe { GetLastError() });
                             if gerr == ERROR_MORE_DATA {
                                 (transferred as usize, true)
-                            } else if gerr == ERROR_BROKEN_PIPE || gerr == ERROR_NO_DATA {
+                            } else if gerr == ERROR_BROKEN_PIPE
+                                || gerr == ERROR_NO_DATA
+                                || gerr == ERROR_PIPE_NOT_CONNECTED
+                            {
                                 break;
                             } else {
                                 return Err(AppError::Service(format!(
@@ -775,7 +784,10 @@ impl ServiceClient {
                                         .unwrap_or_else(|| unsafe { GetLastError() });
                                     if gerr == ERROR_MORE_DATA {
                                         (transferred as usize, true)
-                                    } else if gerr == ERROR_BROKEN_PIPE || gerr == ERROR_NO_DATA {
+                                    } else if gerr == ERROR_BROKEN_PIPE
+                                        || gerr == ERROR_NO_DATA
+                                        || gerr == ERROR_PIPE_NOT_CONNECTED
+                                    {
                                         break;
                                     } else {
                                         return Err(AppError::Service(format!(
@@ -800,7 +812,10 @@ impl ServiceClient {
                         let mut transferred: u32 = 0;
                         let _ = unsafe { GetOverlappedResult(pipe.0, &ov, &mut transferred, false) };
                         (transferred as usize, true)
-                    } else if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                    } else if err == ERROR_BROKEN_PIPE
+                        || err == ERROR_NO_DATA
+                        || err == ERROR_PIPE_NOT_CONNECTED
+                    {
                         break;
                     } else {
                         return Err(AppError::Service(format!(
@@ -1052,6 +1067,7 @@ mod tests {
     use super::*;
     use lark_ipc::ServiceHealthPayload;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use windows::Win32::Storage::FileSystem::FlushFileBuffers;
     use std::sync::Arc;
     use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -1118,6 +1134,7 @@ mod tests {
                     if let Ok(bytes) = encode_message(&resp) {
                         let mut written = 0u32;
                         let _ = unsafe { WriteFile(h, Some(&bytes), Some(&mut written), None) };
+                        let _ = unsafe { FlushFileBuffers(h) };
                     }
                     served_srv.fetch_add(1, Ordering::SeqCst);
                 }
