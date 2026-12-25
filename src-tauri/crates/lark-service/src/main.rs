@@ -15,18 +15,24 @@ use lark_ipc::{
 };
 use tracing::{error, info, warn};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HANDLE, HLOCAL, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HANDLE, HLOCAL, LUID, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorGroup,
+    GetSecurityDescriptorOwner, LookupPrivilegeValueW, ACL, DACL_SECURITY_INFORMATION,
+    GROUP_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    PROCESS_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
 };
 use windows_service::service::{
     ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
@@ -52,7 +58,8 @@ use crate::pipe_server::{
 use crate::wfp::WfpManager;
 
 const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROTECTED_HELPER_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
+const PROTECTED_HELPER_SDDL: &str =
+    "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 
 /// Atomic raw HANDLE pointer used solely by the Ctrl+C console handler in `--console` mode.
 static CONSOLE_STOP_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -62,6 +69,16 @@ extern "system" {
     fn SetConsoleCtrlHandler(
         handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
+    ) -> i32;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
     ) -> i32;
 }
 
@@ -525,7 +542,6 @@ impl ServiceRuntime {
                 match proxifyre_mgr::stop_service(proxifyre_config_path.as_deref()) {
                     Ok(msg) => {
                         self.interceptor_active = false;
-                        self.wfp.clear_all_interface_inbound_blocks();
                         if let Some(dirty_path) = read_helper_reg_string(REG_VAL_LAST_DIRTY_PATH) {
                             let _ = update_dirty_state(&dirty_path, |st| {
                                 st.interceptor_active = false;
@@ -547,24 +563,12 @@ impl ServiceRuntime {
                     }
                 }
 
-                let req_persistent: Vec<KillSwitchTarget> = ks_req
+                let next_persistent: Vec<KillSwitchTarget> = ks_req
                     .targets
                     .iter()
                     .filter(|t| t.persistent)
                     .cloned()
                     .collect();
-
-                let next_persistent = if !req_persistent.is_empty() {
-                    req_persistent
-                } else if !ks_req.block_active
-                    && ks_req.targets.is_empty()
-                    && self.interceptor_active
-                    && !self.last_persistent_ks_targets.is_empty()
-                {
-                    self.last_persistent_ks_targets.clone()
-                } else {
-                    Vec::new()
-                };
 
                 if !ks_req.block_active {
                     // Persist `persistent_ks_released = true` to HKLM BEFORE removing persistent
@@ -576,11 +580,7 @@ impl ServiceRuntime {
                     });
                     self.last_persistent_ks_targets = next_persistent.clone();
                     self.persistent_ks_released = released;
-                    if !ks_req.targets.is_empty() {
-                        self.last_session_ks_targets = ks_req.targets.clone();
-                    } else if !self.interceptor_active {
-                        self.last_session_ks_targets.clear();
-                    }
+                    self.last_session_ks_targets = ks_req.targets.clone();
                 }
 
                 match self.wfp.set_kill_switch_state(ks_req) {
@@ -1331,9 +1331,100 @@ fn resolve_protected_helper_paths() -> Result<(PathBuf, PathBuf, PathBuf), Strin
     Ok((lark_dir, helper_dir, helper_exe))
 }
 
-/// Apply protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)` to `path`
-/// using `ConvertStringSecurityDescriptorToSecurityDescriptorW` + `SetNamedSecurityInfoW`
-/// (`DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`).
+fn enable_process_privilege_best_effort(priv_name: &str) {
+    let mut token = HANDLE::default();
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    };
+    if opened.is_err() || token.is_invalid() || token.0.is_null() {
+        return;
+    }
+    let _token_guard = HandleGuard(token);
+
+    let priv_w = to_wide_null(priv_name);
+    let mut luid = LUID::default();
+    if unsafe { LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(priv_w.as_ptr()), &mut luid) }
+        .is_err()
+    {
+        return;
+    }
+
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    let _ = unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) };
+}
+
+fn generate_random_hex_128() -> Result<String, String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(format!(
+            "BCryptGenRandom failed: NTSTATUS 0x{:08X}",
+            status as u32
+        ));
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn move_file_replace_with_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_str = src
+        .to_str()
+        .ok_or_else(|| format!("Staged binary path is not valid UTF-8: '{}'", src.display()))?;
+    let dst_str = dst
+        .to_str()
+        .ok_or_else(|| format!("Target binary path is not valid UTF-8: '{}'", dst.display()))?;
+    let src_wide = to_wide_null(src_str.strip_prefix(r"\\?\").unwrap_or(src_str));
+    let dst_wide = to_wide_null(dst_str.strip_prefix(r"\\?\").unwrap_or(dst_str));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Failed to atomically move '{}' to '{}': {e}",
+                        src.display(),
+                        dst.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+}
+
+/// Apply NTFS owner/group (`O:BAG:BA`) and protected DACL
+/// `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)` to `path` using
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` + `SetNamedSecurityInfoW`.
 fn apply_protected_helper_dacl(path: &Path) -> Result<(), String> {
     if path_has_reparse_point(path)? {
         return Err(format!(
@@ -1341,6 +1432,9 @@ fn apply_protected_helper_dacl(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
+
+    enable_process_privilege_best_effort("SeTakeOwnershipPrivilege");
+    enable_process_privilege_best_effort("SeRestorePrivilege");
 
     let sddl_wide = to_wide_null(PROTECTED_HELPER_SDDL);
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -1354,6 +1448,22 @@ fn apply_protected_helper_dacl(path: &Path) -> Result<(), String> {
     }
     .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"))?;
     let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+
+    let mut p_owner = PSID::default();
+    let mut owner_defaulted = BOOL(0);
+    unsafe { GetSecurityDescriptorOwner(sd, &mut p_owner, &mut owner_defaulted) }
+        .map_err(|e| format!("GetSecurityDescriptorOwner failed: {e}"))?;
+    if p_owner.0.is_null() {
+        return Err("Parsed helper SDDL did not produce a valid owner SID".to_string());
+    }
+
+    let mut p_group = PSID::default();
+    let mut group_defaulted = BOOL(0);
+    unsafe { GetSecurityDescriptorGroup(sd, &mut p_group, &mut group_defaulted) }
+        .map_err(|e| format!("GetSecurityDescriptorGroup failed: {e}"))?;
+    if p_group.0.is_null() {
+        return Err("Parsed helper SDDL did not produce a valid group SID".to_string());
+    }
 
     let mut dacl_present = BOOL(0);
     let mut p_dacl: *mut ACL = std::ptr::null_mut();
@@ -1372,17 +1482,48 @@ fn apply_protected_helper_dacl(path: &Path) -> Result<(), String> {
     let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
     let path_wide = to_wide_null(clean_path);
 
-    let status = unsafe {
+    let full_info = OWNER_SECURITY_INFORMATION
+        | GROUP_SECURITY_INFORMATION
+        | DACL_SECURITY_INFORMATION
+        | PROTECTED_DACL_SECURITY_INFORMATION;
+
+    let mut status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
+            full_info,
+            p_owner,
+            p_group,
             Some(p_dacl.cast_const()),
             None,
         )
     };
+    if status != ERROR_SUCCESS {
+        let owner_status = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                p_owner,
+                None,
+                None,
+                None,
+            )
+        };
+        if owner_status == ERROR_SUCCESS {
+            status = unsafe {
+                SetNamedSecurityInfoW(
+                    PCWSTR(path_wide.as_ptr()),
+                    SE_FILE_OBJECT,
+                    full_info,
+                    p_owner,
+                    p_group,
+                    Some(p_dacl.cast_const()),
+                    None,
+                )
+            };
+        }
+    }
     if status != ERROR_SUCCESS {
         return Err(format!(
             "SetNamedSecurityInfoW('{}') failed: {:?}",
@@ -1422,7 +1563,49 @@ fn stage_protected_helper_binary(src_exe: &Path) -> Result<PathBuf, String> {
 
     reject_reparse_points_in_ancestors(&protected_exe)?;
     if normalize_path_for_cmp(src_exe) != normalize_path_for_cmp(&protected_exe) {
-        copy_staged_binary_with_retry(src_exe, &protected_exe)?;
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let binary_bytes = std::fs::read(src_exe)
+            .map_err(|e| format!("Failed to read source binary '{}': {e}", src_exe.display()))?;
+        let rand_hex = generate_random_hex_128()?;
+        let tmp_exe = helper_dir.join(format!(".lark-service.{rand_hex}.tmp"));
+
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&tmp_exe)
+            .map_err(|e| {
+                format!(
+                    "Failed to create staged temp binary '{}': {e}",
+                    tmp_exe.display()
+                )
+            })?;
+
+        if let Err(e) = tmp_file.write_all(&binary_bytes).and_then(|()| tmp_file.flush()) {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_exe);
+            return Err(format!(
+                "Failed to write staged temp binary '{}': {e}",
+                tmp_exe.display()
+            ));
+        }
+        drop(tmp_file);
+
+        if path_has_reparse_point(&protected_exe)? {
+            let _ = std::fs::remove_file(&tmp_exe);
+            return Err(format!(
+                "Refusing reparse point binary '{}'",
+                protected_exe.display()
+            ));
+        }
+
+        if let Err(e) = move_file_replace_with_retry(&tmp_exe, &protected_exe) {
+            let _ = std::fs::remove_file(&tmp_exe);
+            return Err(e);
+        }
+
         info!(
             "Installed hardened service binary '{}' from '{}'",
             protected_exe.display(),
@@ -1761,7 +1944,23 @@ fn cmd_uninstall() -> Result<(), String> {
             .ok()
             .is_some_and(|cur| normalize_path_for_cmp(&cur) == normalize_path_for_cmp(&protected_exe));
         if !is_self {
-            let _ = std::fs::remove_file(&protected_exe);
+            let rm_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::fs::remove_file(&protected_exe) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        if Instant::now() >= rm_deadline {
+                            warn!(
+                                "Uninstall warning removing '{}': {e}",
+                                protected_exe.display()
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
             let _ = std::fs::remove_dir(&helper_dir);
             let _ = std::fs::remove_dir(&lark_dir);
         }
@@ -2185,5 +2384,43 @@ mod tests {
         assert!(rt.interceptor_active);
         rt.handle_client_crash(2222, 4);
         assert!(rt.interceptor_active);
+    }
+
+    #[test]
+    fn protected_helper_sddl_contains_valid_owner_group_and_dacl() {
+        let sddl_wide = to_wide_null(PROTECTED_HELPER_SDDL);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .expect("PROTECTED_HELPER_SDDL must parse cleanly");
+        let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+
+        let mut p_owner = PSID::default();
+        let mut owner_defaulted = BOOL(0);
+        unsafe { GetSecurityDescriptorOwner(sd, &mut p_owner, &mut owner_defaulted) }
+            .expect("GetSecurityDescriptorOwner must succeed");
+        assert!(!p_owner.0.is_null());
+
+        let mut p_group = PSID::default();
+        let mut group_defaulted = BOOL(0);
+        unsafe { GetSecurityDescriptorGroup(sd, &mut p_group, &mut group_defaulted) }
+            .expect("GetSecurityDescriptorGroup must succeed");
+        assert!(!p_group.0.is_null());
+
+        let mut dacl_present = BOOL(0);
+        let mut p_dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = BOOL(0);
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted) }
+            .expect("GetSecurityDescriptorDacl must succeed");
+        assert!(dacl_present.as_bool() && !p_dacl.is_null());
+
+        let hex = generate_random_hex_128().expect("BCryptGenRandom must produce 128-bit hex");
+        assert_eq!(hex.len(), 32);
     }
 }

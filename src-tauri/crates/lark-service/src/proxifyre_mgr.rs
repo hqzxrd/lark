@@ -419,6 +419,45 @@ fn wait_for_service_state(
     }
 }
 
+fn stop_and_wait_stopped(
+    svc: &windows_service::service::Service,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_stop_sent: Option<Instant> = None;
+    loop {
+        let state = svc
+            .query_status()
+            .map_err(|e| format!("Failed to query ProxiFyreService status: {e}"))?
+            .current_state;
+        match state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::Running | ServiceState::Paused => {
+                if last_stop_sent.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+                    if let Err(e) = svc.stop() {
+                        warn!("ProxiFyreService stop request returned error: {e}");
+                    }
+                    last_stop_sent = Some(Instant::now());
+                }
+            }
+            ServiceState::StartPending
+            | ServiceState::StopPending
+            | ServiceState::ContinuePending
+            | ServiceState::PausePending => {
+                // Wait through pending transitions; if StartPending finishes into Running,
+                // the next iteration issues svc.stop().
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out waiting for ProxiFyreService to reach Stopped (current: {:?})",
+                state
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn write_config_atomic(config_path: &str, cfg: &ProxiFyreAppConfigJson) -> Result<(), String> {
     validate_proxifyre_config_path(config_path)?;
     let target = Path::new(config_path);
@@ -517,19 +556,9 @@ pub fn apply_config(req: &InterceptorApplyRequest) -> Result<String, String> {
         )
         .map_err(|e| format!("Failed to open ProxiFyreService: {e}"))?;
 
-    let current = svc
-        .query_status()
-        .map_err(|e| format!("Failed to query ProxiFyreService status: {e}"))?
-        .current_state;
-
     // Stop ProxiFyreService BEFORE atomically replacing app-config.json so there is never
     // a file-lock conflict or half-reloaded config state.
-    if current != ServiceState::Stopped {
-        if current != ServiceState::StopPending {
-            let _ = svc.stop();
-        }
-        wait_for_service_state(&svc, ServiceState::Stopped, Duration::from_secs(15))?;
-    }
+    stop_and_wait_stopped(&svc, Duration::from_secs(15))?;
 
     write_config_atomic(&config_path, &app_cfg)?;
 
@@ -569,18 +598,7 @@ pub fn stop_service(config_path: Option<&str>) -> Result<String, String> {
             PROXIFYRE_SERVICE_NAME,
             ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
         ) {
-            let current = svc
-                .query_status()
-                .map_err(|e| format!("Failed to query ProxiFyreService status: {e}"))?
-                .current_state;
-            if current != ServiceState::Stopped {
-                if current != ServiceState::StopPending {
-                    if let Err(e) = svc.stop() {
-                        warn!("ProxiFyreService stop request returned error: {e}");
-                    }
-                }
-                wait_for_service_state(&svc, ServiceState::Stopped, Duration::from_secs(15))?;
-            }
+            stop_and_wait_stopped(&svc, Duration::from_secs(15))?;
         }
     }
 

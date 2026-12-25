@@ -712,12 +712,25 @@ impl WfpManager {
         let session = FwComSession::open()?;
         let existing = find_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
         for name in &existing {
-            session.remove_rule(name);
+            let _ = session.remove_rule(name);
         }
 
         let mut added = 0usize;
+        let mut errors = Vec::new();
         for target in persistent_targets {
-            added += add_persistent_ks_rules(&session, target)?;
+            match add_persistent_ks_rules(&session, target) {
+                Ok(n) => added += n,
+                Err(e) => {
+                    warn!(
+                        "Persistent Kill-Switch target '{}' warning during re-engage: {e}; continuing with remaining targets",
+                        target.app_id
+                    );
+                    errors.push(e);
+                }
+            }
+        }
+        if added == 0 && !errors.is_empty() {
+            return Err(errors.join("; "));
         }
         info!("Re-engaged {added} persistent Kill-Switch firewall rule(s)");
         Ok(added)
@@ -725,10 +738,14 @@ impl WfpManager {
 
     /// Handle `ServiceRequest::SetKillSwitchState`.
     pub fn set_kill_switch_state(&mut self, req: &KillSwitchStateRequest) -> Result<String, String> {
-        // Step 1: Always ensure ProxiFyre Inbound Allow & virtual-interface Inbound Block rules first.
-        if let Some(ref exe) = req.proxifyre_exe_path {
-            if !exe.trim().is_empty() {
-                self.ensure_proxifyre_inbound_allow(exe)?;
+        // Step 1: Ensure ProxiFyre Inbound Allow only when releasing blocks for connected
+        // interception (`!block_active`), so fail-closed WFP blocking (`block_active == true`)
+        // is NEVER aborted by a ProxiFyre path or COM Firewall error.
+        if !req.block_active {
+            if let Some(ref exe) = req.proxifyre_exe_path {
+                if !exe.trim().is_empty() {
+                    self.ensure_proxifyre_inbound_allow(exe)?;
+                }
             }
         }
         if !req.block_inbound_interfaces.is_empty() {
@@ -799,19 +816,36 @@ impl WfpManager {
         // Step 3: Reconcile opt-in persistent Windows Firewall rules (`Lark-Managed-KS-*`)
         // via in-process COM `INetFwPolicy2` / `INetFwRule3`.
         let mut persistent_count = 0usize;
+        let mut persistent_errors = Vec::new();
         let has_persistent = req.targets.iter().any(|t| t.persistent);
         if has_persistent {
             let session = FwComSession::open()?;
             for name in find_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX) {
-                session.remove_rule(&name);
+                let _ = session.remove_rule(&name);
             }
             for target in &req.targets {
                 if target.persistent {
-                    persistent_count += add_persistent_ks_rules(&session, target)?;
+                    match add_persistent_ks_rules(&session, target) {
+                        Ok(n) => persistent_count += n,
+                        Err(e) => {
+                            warn!(
+                                "Persistent Kill-Switch target '{}' warning: {e}; continuing with remaining targets",
+                                target.app_id
+                            );
+                            persistent_errors.push(e);
+                        }
+                    }
                 }
             }
         } else {
             delete_firewall_rules_with_prefix(PERSISTENT_KS_PREFIX);
+        }
+
+        if has_persistent && persistent_count == 0 && !persistent_errors.is_empty() {
+            return Err(format!(
+                "Kill-Switch installed {dynamic_count} dynamic WFP filter(s), but 0 persistent firewall rules: {}",
+                persistent_errors.join("; ")
+            ));
         }
 
         info!(
@@ -891,17 +925,20 @@ impl WfpManager {
                 }
                 if target_filters == 0 {
                     if !port53_only {
-                        return Err(format!(
-                            "Kill-Switch target '{}' produced 0 WFP filters (no valid executable or AppContainer SID)",
-                            target.app_id
-                        ));
+                        warn!(
+                            "Kill-Switch target '{}' produced 0 WFP filters (executables={}, pfn={:?}); continuing with remaining targets",
+                            target.app_id,
+                            effective_exes.len(),
+                            target.package_family_name
+                        );
+                    } else {
+                        warn!(
+                            "Port-53 guard target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
+                            target.app_id,
+                            effective_exes.len(),
+                            target.package_family_name
+                        );
                     }
-                    warn!(
-                        "Port-53 guard target '{}' produced 0 WFP filters (executables={}, pfn={:?})",
-                        target.app_id,
-                        effective_exes.len(),
-                        target.package_family_name
-                    );
                 }
                 dynamic_count += target_filters;
             }
@@ -1233,9 +1270,20 @@ impl FwComSession {
         })
     }
 
-    fn remove_rule(&self, rule_name: &str) {
+    fn remove_rule(&self, rule_name: &str) -> bool {
+        const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
+        const HRESULT_NOT_FOUND: u32 = 0x8007_0490;
         let name_bstr = BSTR::from(rule_name);
-        let _ = unsafe { self.rules.Remove(&name_bstr) };
+        match unsafe { self.rules.Remove(&name_bstr) } {
+            Ok(()) => true,
+            Err(e) => {
+                let code = e.code().0 as u32;
+                if code != HRESULT_FILE_NOT_FOUND && code != HRESULT_NOT_FOUND {
+                    warn!("INetFwRules::Remove('{rule_name}') failed: {e}");
+                }
+                false
+            }
+        }
     }
 
     fn remove_all_by_exact_name(&self, rule_name: &str) {
@@ -1244,7 +1292,7 @@ impl FwComSession {
             .filter(|n| n == rule_name)
             .count();
         for _ in 0..count.max(1) {
-            self.remove_rule(rule_name);
+            let _ = self.remove_rule(rule_name);
         }
     }
 
@@ -1647,10 +1695,13 @@ fn delete_firewall_rules_with_prefix(prefix: &str) -> usize {
     }
     match FwComSession::open() {
         Ok(session) => {
+            let mut removed = 0usize;
             for rule_name in &rules {
-                session.remove_rule(rule_name);
+                if session.remove_rule(rule_name) {
+                    removed += 1;
+                }
             }
-            rules.len()
+            removed
         }
         Err(e) => {
             warn!("Failed to open COM firewall policy session for rule cleanup ('{prefix}'): {e}");

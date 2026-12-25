@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use lark_ipc::{KillSwitchStateRequest, KillSwitchTarget, ServiceRequest, ServiceResponse};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::core::error::{AppError, AppResult};
 use crate::core::models::{AppRule, AppSettings, AppTarget};
@@ -35,31 +35,32 @@ fn is_excluded_kill_switch_executable(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
+    let lower_file_name = file_name.to_lowercase();
 
     if OWN_PROTECTED_BINARIES
         .iter()
-        .any(|own| file_name.eq_ignore_ascii_case(own))
+        .any(|own| lower_file_name == *own)
     {
         return true;
     }
 
     if let Ok(cur_exe) = std::env::current_exe() {
         let clean_cur = sanitize_target_path(&cur_exe.to_string_lossy()).replace('/', r"\");
-        if !clean_cur.is_empty() && clean_cur.eq_ignore_ascii_case(&clean_exe) {
+        if !clean_cur.is_empty() && clean_cur.to_lowercase() == lower_exe {
             return true;
         }
     }
 
     if let Some(mihomo) = mihomo_path.map(str::trim).filter(|s| !s.is_empty()) {
         let clean_mihomo = sanitize_target_path(mihomo).replace('/', r"\");
-        if !clean_mihomo.is_empty() && clean_mihomo.eq_ignore_ascii_case(&clean_exe) {
+        if !clean_mihomo.is_empty() && clean_mihomo.to_lowercase() == lower_exe {
             return true;
         }
     }
 
     if let Some(pf) = proxifyre_exe {
         let clean_pf = sanitize_target_path(&pf.to_string_lossy()).replace('/', r"\");
-        if !clean_pf.is_empty() && clean_pf.eq_ignore_ascii_case(&clean_exe) {
+        if !clean_pf.is_empty() && clean_pf.to_lowercase() == lower_exe {
             return true;
         }
     }
@@ -77,16 +78,24 @@ fn is_excluded_kill_switch_executable(
             }
         } else if let Some(bare_after_slash) = lower_pat.strip_prefix('\\') {
             if !bare_after_slash.contains('\\') {
-                if file_name.eq_ignore_ascii_case(bare_after_slash)
-                    || lower_exe.ends_with(&lower_pat)
-                {
+                if lower_file_name == bare_after_slash || lower_exe.ends_with(&lower_pat) {
                     return true;
                 }
             } else if lower_exe.ends_with(&lower_pat) {
                 return true;
             }
         } else if !lower_pat.contains('\\') {
-            if file_name.eq_ignore_ascii_case(&pat) {
+            if lower_file_name == lower_pat {
+                return true;
+            }
+        } else if !Path::new(&lower_pat).is_absolute() {
+            if lower_pat.ends_with('\\') {
+                if lower_exe.contains(&format!(r"\{lower_pat}")) {
+                    return true;
+                }
+            } else if lower_exe.ends_with(&format!(r"\{lower_pat}"))
+                || lower_exe.contains(&format!(r"\{lower_pat}\"))
+            {
                 return true;
             }
         } else if lower_pat.ends_with('\\') {
@@ -230,9 +239,10 @@ impl KillSwitchManager {
         }
     }
 
-    /// Engage fail-closed blocking (non-loopback) for all Kill-Switch targets.
-    /// Fails closed with `AppError::Firewall` if Kill-Switch rules are enabled yet any
-    /// rule resolved neither `executable_paths` nor `package_family_name`.
+    /// Engage fail-closed blocking (non-loopback) for all valid Kill-Switch targets.
+    /// Never fails open on healthy targets if one individual rule has 0 resolved executables;
+    /// logs a warning for skipped unresolved rules and fails before IPC only when Kill-Switch
+    /// rules are enabled yet zero targets resolved overall.
     pub fn engage_block(
         &self,
         rules: &[AppRule],
@@ -243,17 +253,25 @@ impl KillSwitchManager {
         let (targets, unresolved) =
             self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
 
-        if !unresolved.is_empty() {
-            return Err(AppError::Firewall(format!(
-                "Kill-Switch target resolution failed (no valid executables or MSIX package family) for rule(s): {}",
-                unresolved.join(", ")
-            )));
-        }
         if has_ks_rules && targets.is_empty() {
+            if !unresolved.is_empty() {
+                return Err(AppError::Firewall(format!(
+                    "Kill-Switch target resolution failed (no valid executables or MSIX package family) for rule(s): {}",
+                    unresolved.join(", ")
+                )));
+            }
             return Err(AppError::Firewall(
                 "Kill-Switch is enabled, but zero target executables or MSIX packages were resolved"
                     .to_string(),
             ));
+        }
+        if !unresolved.is_empty() {
+            warn!(
+                "Kill-Switch target resolution skipped {} unresolved rule(s) while blocking {} valid target(s): {}",
+                unresolved.len(),
+                targets.len(),
+                unresolved.join(", ")
+            );
         }
 
         let proxifyre_exe = Some(
@@ -417,5 +435,46 @@ mod tests {
             &module_excludes
         )
         .is_none());
+    }
+
+    #[test]
+    fn excludes_unicode_filenames_and_relative_multi_segment_patterns() {
+        let module_excludes = vec![
+            "Тест.exe".to_string(),
+            r"\Туннель.exe".to_string(),
+            r"bin\awg.exe".to_string(),
+            r"Amnezia\Sub\".to_string(),
+        ];
+
+        assert!(is_excluded_kill_switch_executable(
+            r"C:\Apps\ТЕСТ.exe",
+            None,
+            None,
+            &module_excludes
+        ));
+        assert!(is_excluded_kill_switch_executable(
+            r"C:\Apps\туннель.exe",
+            None,
+            None,
+            &module_excludes
+        ));
+        assert!(is_excluded_kill_switch_executable(
+            r"C:\Tools\bin\awg.exe",
+            None,
+            None,
+            &module_excludes
+        ));
+        assert!(!is_excluded_kill_switch_executable(
+            r"C:\Tools\mybin\awg.exe",
+            None,
+            None,
+            &module_excludes
+        ));
+        assert!(is_excluded_kill_switch_executable(
+            r"C:\Modules\amnezia\sub\helper.exe",
+            None,
+            None,
+            &module_excludes
+        ));
     }
 }
