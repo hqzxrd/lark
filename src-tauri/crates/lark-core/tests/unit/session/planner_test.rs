@@ -8,7 +8,9 @@ use crate::session::planner::{
     HotReloadPlan, TransitionPlan, TransitionTrigger,
 };
 use crate::session::signatures::{SessionSignatures, SignatureInput};
-use crate::session::state::{ActiveSession, DegradedReason, ProtectedDnsState, SessionHealth, TunnelPhase};
+use crate::session::state::{
+    ActiveSession, DegradedReason, KillSwitchStatus, ProtectedDnsState, SessionHealth, TunnelPhase,
+};
 
 fn base_profile(id: &str) -> Profile {
     Profile {
@@ -133,8 +135,7 @@ fn cold_restart_from_non_active_degraded_or_dead_mihomo() {
         cold_not_running
     );
     let err_phase: TunnelPhase<()> = TunnelPhase::Error {
-        kill_switch_blocked: false,
-        kill_switch_warning: None,
+        kill_switch: KillSwitchStatus::default(),
         kill_switch_target_warnings: Vec::new(),
         last_error: AppErrorPayload::Technical {
             category: ErrorCategory::Mihomo,

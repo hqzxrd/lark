@@ -1,5 +1,5 @@
 use crate::diagnostics::{AppErrorPayload, ErrorCategory, Warning};
-use crate::session::state::ShieldState;
+use crate::session::state::{KillSwitchStatus, ShieldState};
 use crate::session::teardown::{
     plan_teardown, resolve_session_end, KillSwitchFailurePolicy, KillSwitchOutcome, KillSwitchTeardownAction,
     ProtectionStep, SessionEndCommit, SessionEndTransition, TeardownContext, TeardownTrigger,
@@ -23,6 +23,10 @@ fn bare_ctx(trigger: TeardownTrigger) -> TeardownContext {
 
 fn connect_error() -> AppErrorPayload {
     AppErrorPayload::MihomoNotFound
+}
+
+fn kill_switch(blocked: bool, warning: Option<Warning>) -> KillSwitchStatus {
+    KillSwitchStatus { blocked, warning }
 }
 
 fn connect_rollback(apply_disconnected_kill_switch: bool, shield: ShieldState) -> TeardownTrigger {
@@ -342,8 +346,7 @@ fn app_shutdown_and_mihomo_upgrade_commit_clean_disconnect() {
         resolve_session_end(&ctx(TeardownTrigger::AppShutdown), &applied),
         Some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: false,
-            kill_switch_warning: None,
+            kill_switch: kill_switch(false, None),
             reset_interceptor_state: false,
         })
     );
@@ -356,8 +359,7 @@ fn app_shutdown_and_mihomo_upgrade_commit_clean_disconnect() {
         ),
         Some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: true,
-            kill_switch_warning: None,
+            kill_switch: kill_switch(true, None),
             reset_interceptor_state: false,
         })
     );
@@ -386,8 +388,7 @@ fn user_disconnect_commit_combines_module_reason_and_kill_switch_failure() {
                     detail: "policy (wfp down)".to_string(),
                 }),
             },
-            kill_switch_blocked: false,
-            kill_switch_warning: warning.clone(),
+            kill_switch: kill_switch(false, warning.clone()),
             reset_interceptor_state: true,
         })
     );
@@ -411,8 +412,7 @@ fn user_disconnect_commit_combines_module_reason_and_kill_switch_failure() {
         blocked,
         Some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: true,
-            kill_switch_warning: None,
+            kill_switch: kill_switch(true, None),
             reset_interceptor_state: true,
         })
     );
@@ -426,8 +426,7 @@ fn user_disconnect_commit_combines_module_reason_and_kill_switch_failure() {
         no_rules,
         Some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: false,
-            kill_switch_warning: None,
+            kill_switch: kill_switch(false, None),
             reset_interceptor_state: true,
         })
     );
@@ -449,10 +448,12 @@ fn watchdog_commit_reports_kill_switch_failure() {
                     kill_switch_failed: true,
                 },
             },
-            kill_switch_blocked: false,
-            kill_switch_warning: Some(Warning::KillSwitchEngageFailed {
-                detail: "wfp down".to_string(),
-            }),
+            kill_switch: kill_switch(
+                false,
+                Some(Warning::KillSwitchEngageFailed {
+                    detail: "wfp down".to_string(),
+                }),
+            ),
             reset_interceptor_state: true,
         })
     );
@@ -489,8 +490,7 @@ fn connect_rollback_commit_keeps_pre_connect_shield_when_kill_switch_not_attempt
         not_attempted,
         Some(SessionEndCommit {
             transition: SessionEndTransition::Fail { error: connect_error() },
-            kill_switch_blocked: true,
-            kill_switch_warning: None,
+            kill_switch: kill_switch(true, None),
             reset_interceptor_state: true,
         })
     );
@@ -502,7 +502,7 @@ fn connect_rollback_commit_keeps_pre_connect_shield_when_kill_switch_not_attempt
         },
     );
     assert_eq!(
-        failed.map(|commit| (commit.kill_switch_blocked, commit.kill_switch_warning)),
+        failed.map(|commit| (commit.kill_switch.blocked, commit.kill_switch.warning)),
         Some((
             false,
             Some(Warning::KillSwitchEngageFailed {
@@ -517,7 +517,7 @@ fn connect_rollback_commit_keeps_pre_connect_shield_when_kill_switch_not_attempt
         &KillSwitchOutcome::Applied { blocked: false },
     );
     assert_eq!(
-        unblocked.and_then(|commit| commit.kill_switch_warning),
+        unblocked.and_then(|commit| commit.kill_switch.warning),
         Some(Warning::KillSwitchEngageFailed {
             detail: connect_error().to_string(),
         })

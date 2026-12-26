@@ -6,7 +6,7 @@
 
 use crate::diagnostics::{AppErrorPayload, ErrorCategory, Warning};
 
-use super::state::ShieldState;
+use super::state::{KillSwitchStatus, ShieldState};
 
 /// Lifecycle event requiring partial or full tunnel teardown, with trigger-specific inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,8 +108,7 @@ pub enum SessionEndTransition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEndCommit {
     pub transition: SessionEndTransition,
-    pub kill_switch_blocked: bool,
-    pub kill_switch_warning: Option<Warning>,
+    pub kill_switch: KillSwitchStatus,
     pub reset_interceptor_state: bool,
 }
 
@@ -251,14 +250,15 @@ pub fn resolve_session_end(ctx: &TeardownContext, kill_switch: &KillSwitchOutcom
     match &ctx.trigger {
         TeardownTrigger::AppShutdown => Some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: false,
-            kill_switch_warning: None,
+            kill_switch: KillSwitchStatus::default(),
             reset_interceptor_state: false,
         }),
         TeardownTrigger::UpgradePauseMihomo { session_was_active } => session_was_active.then_some(SessionEndCommit {
             transition: SessionEndTransition::Disconnect { error: None },
-            kill_switch_blocked: has_kill_switch,
-            kill_switch_warning: None,
+            kill_switch: KillSwitchStatus {
+                blocked: has_kill_switch,
+                warning: None,
+            },
             reset_interceptor_state: false,
         }),
         TeardownTrigger::UserDisconnect { module_reason } => {
@@ -275,8 +275,10 @@ pub fn resolve_session_end(ctx: &TeardownContext, kill_switch: &KillSwitchOutcom
             };
             Some(SessionEndCommit {
                 transition: SessionEndTransition::Disconnect { error },
-                kill_switch_blocked: blocked_by_rules,
-                kill_switch_warning: rule_failure_warning,
+                kill_switch: KillSwitchStatus {
+                    blocked: blocked_by_rules,
+                    warning: rule_failure_warning,
+                },
                 reset_interceptor_state: true,
             })
         }
@@ -286,8 +288,10 @@ pub fn resolve_session_end(ctx: &TeardownContext, kill_switch: &KillSwitchOutcom
                     kill_switch_failed: has_kill_switch && !blocked_by_rules,
                 },
             },
-            kill_switch_blocked: blocked_by_rules,
-            kill_switch_warning: rule_failure_warning,
+            kill_switch: KillSwitchStatus {
+                blocked: blocked_by_rules,
+                warning: rule_failure_warning,
+            },
             reset_interceptor_state: true,
         }),
         TeardownTrigger::ConnectErrorRollback { error, shield, .. } => {
@@ -304,8 +308,10 @@ pub fn resolve_session_end(ctx: &TeardownContext, kill_switch: &KillSwitchOutcom
                 });
             Some(SessionEndCommit {
                 transition: SessionEndTransition::Fail { error: error.clone() },
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch: KillSwitchStatus {
+                    blocked: kill_switch_blocked,
+                    warning: kill_switch_warning,
+                },
                 reset_interceptor_state: true,
             })
         }

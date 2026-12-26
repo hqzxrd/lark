@@ -1,13 +1,12 @@
 //! Fail-closed background watchdog monitoring `mihomo` liveness and per-app interceptor health.
 //!
-//! Uses `try_lock()` on `TunnelController`'s lifecycle lock so ticks never race with transitions,
-//! and engages Kill-Switch before releasing NRPT or stopping `ProxiFyre` on unexpected exits.
+//! Uses `try_lock_lifecycle()` so ticks never race with transitions, and engages Kill-Switch
+//! before releasing NRPT or stopping `ProxiFyre` on unexpected exits.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use lark_core::diagnostics::{AppErrorPayload, Warning};
-use lark_core::session::{DegradedReason, TeardownTrigger};
+use lark_core::session::{DegradedReason, KillSwitchStatus, TeardownTrigger};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -29,7 +28,7 @@ pub(super) fn spawn_watchdog(shared: TunnelShared, initially_degraded: bool) -> 
             interval.tick().await;
 
             // Never race concurrently with connect, disconnect, reconcile, or upgrade pause.
-            let Ok(lock) = Arc::clone(&shared.lifecycle_lock).try_lock_owned() else {
+            let Some(lock) = shared.try_lock_lifecycle() else {
                 continue;
             };
 
@@ -71,14 +70,14 @@ pub(super) fn spawn_watchdog(shared: TunnelShared, initially_degraded: bool) -> 
     })
 }
 
-async fn handle_exit(_lock: &LifecycleGuard, shared: &TunnelShared, scope: &ProtectionScope) {
+async fn handle_exit(lock: &LifecycleGuard, shared: &TunnelShared, scope: &ProtectionScope) {
     warn!("Watchdog detected mihomo process exit");
     let had_protected_dns = shared.live.is_protected_dns_active().await;
 
     // Engage Kill-Switch FIRST (before releasing Protected DNS NRPT or stopping
     // ProxiFyre) so protected apps never leak direct packets/DNS after a crash.
     run_teardown(
-        _lock,
+        lock,
         shared,
         TeardownTrigger::WatchdogMihomoExited,
         scope,
@@ -135,8 +134,10 @@ async fn handle_degraded(
         .live
         .degrade(
             reason,
-            kill_switch_blocked,
-            kill_switch_warning,
+            KillSwitchStatus {
+                blocked: kill_switch_blocked,
+                warning: kill_switch_warning,
+            },
             Some(last_error),
             Some(degraded_state),
         )
@@ -145,14 +146,14 @@ async fn handle_degraded(
 }
 
 async fn try_recovery(
-    _lock: &LifecycleGuard,
+    lock: &LifecycleGuard,
     shared: &TunnelShared,
     has_enabled_apps: bool,
     has_kill_switch: bool,
     scope: &ProtectionScope,
 ) -> bool {
     let recovered_state = if has_enabled_apps {
-        let Some(state) = reapply(_lock, shared, scope).await else {
+        let Some(state) = reapply(lock, shared, scope).await else {
             return false;
         };
         Some(state)
@@ -170,8 +171,10 @@ async fn try_recovery(
                     DegradedReason::KillSwitchReleaseFailed {
                         detail: err.to_string(),
                     },
-                    true,
-                    None,
+                    KillSwitchStatus {
+                        blocked: true,
+                        warning: None,
+                    },
                     Some(AppErrorPayload::from_app_error(&err)),
                     recovered_state,
                 )
@@ -216,8 +219,10 @@ async fn reapply(_lock: &LifecycleGuard, shared: &TunnelShared, scope: &Protecti
                 .live
                 .degrade(
                     DegradedReason::InterceptorDown { driver_running },
-                    kill_switch_blocked,
-                    None,
+                    KillSwitchStatus {
+                        blocked: kill_switch_blocked,
+                        warning: None,
+                    },
                     None,
                     Some(state),
                 )
@@ -231,8 +236,10 @@ async fn reapply(_lock: &LifecycleGuard, shared: &TunnelShared, scope: &Protecti
                 .live
                 .degrade(
                     DegradedReason::InterceptorDown { driver_running: false },
-                    kill_switch_blocked,
-                    None,
+                    KillSwitchStatus {
+                        blocked: kill_switch_blocked,
+                        warning: None,
+                    },
                     Some(AppErrorPayload::from_app_error(&err)),
                     None,
                 )

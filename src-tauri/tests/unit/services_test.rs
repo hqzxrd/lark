@@ -22,10 +22,14 @@ use lark_core::models::{
     RuleMatchType, ThemeMode,
 };
 use lark_core::session::{
-    plan_teardown, ColdRestartPlan, DesiredSession, KillSwitchOutcome, KillSwitchTeardownAction, ProtectionStep,
-    SessionSignatures, ShieldState, SignatureInput, TeardownContext, TeardownTrigger, TransitionPlan,
+    plan_teardown, ColdRestartPlan, DesiredSession, KillSwitchOutcome, KillSwitchStatus, KillSwitchTeardownAction,
+    ProtectionStep, SessionSignatures, ShieldState, SignatureInput, TeardownContext, TeardownTrigger, TransitionPlan,
     TransitionTrigger,
 };
+
+fn kill_switch(blocked: bool, warning: Option<Warning>) -> KillSwitchStatus {
+    KillSwitchStatus { blocked, warning }
+}
 
 #[test]
 fn reload_gate_tracks_generations_and_cancels_pending() {
@@ -672,7 +676,7 @@ async fn live_runtime_cold_connect_shield_failure_rolls_back_fail_closed() {
 
     let error = AppErrorPayload::MihomoNotFound;
     let preserved = runtime
-        .rollback_shield(error.clone(), true, Some(shield_warning.clone()))
+        .rollback_shield(error.clone(), kill_switch(true, Some(shield_warning.clone())))
         .await;
     assert!(!preserved);
     assert_eq!(runtime.connection_state().await, ConnectionState::Error);
@@ -697,10 +701,16 @@ async fn live_runtime_clear_idle_error_preserves_kill_switch_state_and_warnings(
         target: r"C:\Program Files\Example\app.exe".to_string(),
     };
     runtime
-        .rollback_shield(AppErrorPayload::MihomoNotFound, true, Some(ks_warning.clone()))
+        .rollback_shield(
+            AppErrorPayload::MihomoNotFound,
+            kill_switch(true, Some(ks_warning.clone())),
+        )
         .await;
     runtime
-        .set_idle_kill_switch(true, Some(ks_warning.clone()), vec![target_warning.clone()])
+        .set_idle_kill_switch(
+            kill_switch(true, Some(ks_warning.clone())),
+            vec![target_warning.clone()],
+        )
         .await;
 
     runtime.clear_idle_error().await;
@@ -727,12 +737,12 @@ async fn live_runtime_updates_target_warnings_and_filters_scm_interceptor_warnin
     };
 
     runtime
-        .set_idle_kill_switch(false, None, vec![first_target.clone()])
+        .set_idle_kill_switch(KillSwitchStatus::default(), vec![first_target.clone()])
         .await;
     assert_eq!(runtime.snapshot_for_status().await.runtime_warnings, vec![first_target]);
 
     runtime
-        .set_idle_kill_switch(false, None, vec![second_target.clone()])
+        .set_idle_kill_switch(KillSwitchStatus::default(), vec![second_target.clone()])
         .await;
     runtime
         .set_interceptor(InterceptorState {
@@ -788,7 +798,7 @@ async fn live_runtime_plan_transition_returns_cold_restart_when_idle_or_connecti
     );
 
     runtime
-        .rollback_shield(AppErrorPayload::MihomoNotFound, false, None)
+        .rollback_shield(AppErrorPayload::MihomoNotFound, KillSwitchStatus::default())
         .await;
     assert_eq!(
         runtime.plan_transition(&desired, TransitionTrigger::Connect).await,
@@ -1116,10 +1126,12 @@ async fn reconcile_after_service_install_clears_stale_kill_switch_warning_and_en
     live.begin_connect().await;
     live.rollback_shield(
         AppErrorPayload::ServiceUnauthorizedCaller,
-        false,
-        Some(Warning::KillSwitchEngageFailed {
-            detail: "unauthorized caller".to_string(),
-        }),
+        kill_switch(
+            false,
+            Some(Warning::KillSwitchEngageFailed {
+                detail: "unauthorized caller".to_string(),
+            }),
+        ),
     )
     .await;
     assert_eq!(live.connection_state().await, ConnectionState::Error);

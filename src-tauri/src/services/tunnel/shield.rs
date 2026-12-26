@@ -3,7 +3,7 @@
 use lark_core::diagnostics::{AppErrorPayload, Warning};
 use lark_core::error::{AppError, AppResult};
 use lark_core::models::{ConnectionState, RuntimeStatus};
-use lark_core::session::{DegradedReason, SessionHealth, ShieldState, TeardownTrigger};
+use lark_core::session::{DegradedReason, KillSwitchStatus, SessionHealth, ShieldState, TeardownTrigger};
 use tracing::warn;
 
 use crate::infra::interceptor::InterceptorState;
@@ -53,6 +53,36 @@ pub(super) struct InterceptorApplyOutcome {
     pub(super) health: SessionHealth,
     pub(super) interceptor_state: InterceptorState,
     pub(super) last_error: Option<AppErrorPayload>,
+    /// `None` preserves the previous interceptor state during hot reload.
+    pub(super) interceptor_state_update: Option<InterceptorState>,
+}
+
+impl InterceptorApplyOutcome {
+    pub(super) fn healthy(state: InterceptorState) -> Self {
+        Self {
+            health: SessionHealth::Healthy,
+            interceptor_state: state,
+            last_error: None,
+            interceptor_state_update: None,
+        }
+    }
+
+    pub(super) fn degraded(
+        reason: DegradedReason,
+        kill_switch_blocked: bool,
+        state: InterceptorState,
+        error: AppErrorPayload,
+    ) -> Self {
+        Self {
+            health: SessionHealth::Degraded {
+                reason,
+                kill_switch_blocked,
+            },
+            interceptor_state: state,
+            last_error: Some(error),
+            interceptor_state_update: None,
+        }
+    }
 }
 
 impl TunnelController {
@@ -63,7 +93,7 @@ impl TunnelController {
 
     pub(super) async fn engage_shield(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         scope: &ProtectionScope,
         begin: BeginConnectOutcome,
         previous_protected_dns: bool,
@@ -116,8 +146,10 @@ impl TunnelController {
                     .live
                     .rollback_shield(
                         AppErrorPayload::from_app_error(&err),
-                        initial_shield.kill_switch_engaged,
-                        kill_switch_warning,
+                        KillSwitchStatus {
+                            blocked: initial_shield.kill_switch_engaged,
+                            warning: kill_switch_warning,
+                        },
                     )
                     .await;
                 if preserved_live {
@@ -125,7 +157,7 @@ impl TunnelController {
                         "Pre-reload Kill-Switch shield failed while active tunnel is still running; preserving live session fail-closed: {err}"
                     );
                     self.respawn_watchdog(
-                        _lock,
+                        lock,
                         has_enabled_apps && begin.previous_state == ConnectionState::Degraded,
                     )
                     .await;
@@ -135,7 +167,7 @@ impl TunnelController {
 
                 warn!("Pre-connect Kill-Switch engagement failed, aborting connect fail-closed: {err}");
                 self.record_error(
-                    _lock,
+                    lock,
                     &err,
                     use_reload_shield && has_kill_switch,
                     previous_protected_dns,
@@ -150,7 +182,7 @@ impl TunnelController {
 
     pub(super) async fn apply_protection(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         scope: &ProtectionScope,
         ports: &SessionPorts,
         shield: ShieldState,
@@ -166,11 +198,7 @@ impl TunnelController {
                     warn!("Could not release Kill-Switch block when no apps are enabled: {err}");
                 }
             }
-            return InterceptorApplyOutcome {
-                health: SessionHealth::Healthy,
-                interceptor_state: InterceptorState::default(),
-                last_error: None,
-            };
+            return InterceptorApplyOutcome::healthy(InterceptorState::default());
         }
 
         let apply_result = self
@@ -187,18 +215,10 @@ impl TunnelController {
         match apply_result {
             Ok(state) if state.active && state.driver_running => {
                 if !mode.release_on_healthy(shield_active) {
-                    return InterceptorApplyOutcome {
-                        health: SessionHealth::Healthy,
-                        interceptor_state: state,
-                        last_error: None,
-                    };
+                    return InterceptorApplyOutcome::healthy(state);
                 }
                 match self.shared.protection.release(scope).await {
-                    Ok(()) => InterceptorApplyOutcome {
-                        health: SessionHealth::Healthy,
-                        interceptor_state: state,
-                        last_error: None,
-                    },
+                    Ok(()) => InterceptorApplyOutcome::healthy(state),
                     Err(err) => {
                         let context = if mode.is_hot_reload() {
                             "after hot-reload"
@@ -206,38 +226,34 @@ impl TunnelController {
                             "after connect"
                         };
                         warn!("Failed to release dynamic Kill-Switch block {context}: {err}");
-                        InterceptorApplyOutcome {
-                            health: SessionHealth::Degraded {
-                                reason: DegradedReason::KillSwitchReleaseFailed {
-                                    detail: err.to_string(),
-                                },
-                                kill_switch_blocked: shield.kill_switch_engaged,
+                        InterceptorApplyOutcome::degraded(
+                            DegradedReason::KillSwitchReleaseFailed {
+                                detail: err.to_string(),
                             },
-                            interceptor_state: state,
-                            last_error: Some(AppErrorPayload::from_app_error(&err)),
-                        }
+                            shield.kill_switch_engaged,
+                            state,
+                            AppErrorPayload::from_app_error(&err),
+                        )
                     }
                 }
             }
             Ok(state) => {
                 if shield.transient_shield_engaged {
-                    self.reconcile_shield(_lock, scope).await;
+                    self.reconcile_shield(lock, scope).await;
                 }
                 let error_payload = if !state.driver_running {
                     AppErrorPayload::NdisrdNotActive
                 } else {
                     AppErrorPayload::ProxifyreNotActive
                 };
-                InterceptorApplyOutcome {
-                    health: SessionHealth::Degraded {
-                        reason: DegradedReason::InterceptorDown {
-                            driver_running: state.driver_running,
-                        },
-                        kill_switch_blocked: shield.kill_switch_engaged,
+                InterceptorApplyOutcome::degraded(
+                    DegradedReason::InterceptorDown {
+                        driver_running: state.driver_running,
                     },
-                    interceptor_state: state,
-                    last_error: Some(error_payload),
-                }
+                    shield.kill_switch_engaged,
+                    state,
+                    error_payload,
+                )
             }
             Err(err) => {
                 if mode.is_hot_reload() {
@@ -246,16 +262,14 @@ impl TunnelController {
                     warn!("Per-app interceptor activation degraded: {err}");
                 }
                 if shield.transient_shield_engaged {
-                    self.reconcile_shield(_lock, scope).await;
+                    self.reconcile_shield(lock, scope).await;
                 }
-                InterceptorApplyOutcome {
-                    health: SessionHealth::Degraded {
-                        reason: DegradedReason::InterceptorDown { driver_running: false },
-                        kill_switch_blocked: shield.kill_switch_engaged,
-                    },
-                    interceptor_state: InterceptorState::default(),
-                    last_error: Some(AppErrorPayload::from_app_error(&err)),
-                }
+                InterceptorApplyOutcome::degraded(
+                    DegradedReason::InterceptorDown { driver_running: false },
+                    shield.kill_switch_engaged,
+                    InterceptorState::default(),
+                    AppErrorPayload::from_app_error(&err),
+                )
             }
         }
     }
@@ -273,7 +287,7 @@ impl TunnelController {
 
     pub(super) async fn teardown_session(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         error_override: Option<String>,
     ) -> AppResult<RuntimeStatus> {
         self.shared.live.abort_watchdog().await;
@@ -283,7 +297,7 @@ impl TunnelController {
 
         // Re-engage fail-closed WFP block BEFORE tearing down Protected DNS, mihomo, or ProxiFyre.
         run_teardown(
-            _lock,
+            lock,
             &self.shared,
             TeardownTrigger::UserDisconnect {
                 module_reason: error_override,
@@ -300,7 +314,7 @@ impl TunnelController {
 
     pub(super) async fn record_error(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         err: &AppError,
         try_engage_kill_switch: bool,
         had_protected_dns: bool,
@@ -308,7 +322,7 @@ impl TunnelController {
         scope: &ProtectionScope,
     ) {
         run_teardown(
-            _lock,
+            lock,
             &self.shared,
             TeardownTrigger::ConnectErrorRollback {
                 error: AppErrorPayload::from_app_error(err),
@@ -347,7 +361,7 @@ impl TunnelController {
                 Ok(blocked) => {
                     self.shared
                         .live
-                        .set_idle_kill_switch(blocked, None, target_warnings)
+                        .set_idle_kill_switch(KillSwitchStatus { blocked, warning: None }, target_warnings)
                         .await;
                 }
                 Err(err) => {
@@ -355,10 +369,12 @@ impl TunnelController {
                     self.shared
                         .live
                         .set_idle_kill_switch(
-                            false,
-                            Some(Warning::KillSwitchEngageFailed {
-                                detail: err.to_string(),
-                            }),
+                            KillSwitchStatus {
+                                blocked: false,
+                                warning: Some(Warning::KillSwitchEngageFailed {
+                                    detail: err.to_string(),
+                                }),
+                            },
                             target_warnings,
                         )
                         .await;
@@ -370,7 +386,7 @@ impl TunnelController {
             }
             self.shared
                 .live
-                .set_idle_kill_switch(false, None, target_warnings)
+                .set_idle_kill_switch(KillSwitchStatus::default(), target_warnings)
                 .await;
         }
     }

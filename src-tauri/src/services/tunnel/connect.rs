@@ -26,7 +26,7 @@ use crate::services::tunnel::{adapters, latency, mihomo_session, protected_dns};
 impl TunnelController {
     pub(super) async fn connect_cold(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         inputs: SessionInputs,
         initial_shield: ShieldState,
     ) -> AppResult<RuntimeStatus> {
@@ -43,21 +43,21 @@ impl TunnelController {
             let previous_protected_dns = self.shared.live.is_protected_dns_active().await;
             let hooks = self.shared.collect_hooks().await;
             let scope = ProtectionScope::from_inputs(&inputs, &hooks);
-            self.record_error(_lock, &err, true, previous_protected_dns, initial_shield, &scope)
+            self.record_error(lock, &err, true, previous_protected_dns, initial_shield, &scope)
                 .await;
             return Err(err);
         }
 
         let resolved_hooks = adapters::resolve_hooks(&self.shared.modules, &inputs).await;
         let scope = ProtectionScope::from_inputs(&inputs, &resolved_hooks.module_hooks);
-        self.restart_cold(_lock, inputs, resolved_hooks, scope, initial_shield)
+        self.restart_cold(lock, inputs, resolved_hooks, scope, initial_shield)
             .await
     }
 
     // Cold transitions reuse hooks and adapters captured at the start under the same lifecycle lock.
     pub(super) async fn restart_cold(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         inputs: SessionInputs,
         resolved_hooks: ResolvedSessionHooks,
         scope: ProtectionScope,
@@ -72,13 +72,13 @@ impl TunnelController {
         self.shared.status.emit_transition_status().await;
 
         let shield = self
-            .engage_shield(_lock, &scope, begin, previous_protected_dns, initial_shield)
+            .engage_shield(lock, &scope, begin, previous_protected_dns, initial_shield)
             .await?;
 
         // Keep the new shield engaged while previous session handles are torn down.
         let detached_previous = self.shared.live.detach_previous().await;
         run_teardown(
-            _lock,
+            lock,
             &self.shared,
             TeardownTrigger::ColdRestartPrevious,
             &scope,
@@ -87,12 +87,12 @@ impl TunnelController {
         )
         .await;
 
-        match self.launch_cold(_lock, inputs, resolved_hooks, &scope, shield).await {
+        match self.launch_cold(lock, inputs, resolved_hooks, &scope, shield).await {
             Ok(status) => Ok(status),
             Err(err) => {
                 // Every pre-launch/spawn failure crosses one fail-closed rollback boundary;
                 // `previous_protected_dns` is already cleared by the teardown above.
-                self.record_error(_lock, &err, true, false, shield, &scope).await;
+                self.record_error(lock, &err, true, false, shield, &scope).await;
                 Err(err)
             }
         }
@@ -100,7 +100,7 @@ impl TunnelController {
 
     async fn launch_cold(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         inputs: SessionInputs,
         resolved_hooks: ResolvedSessionHooks,
         scope: &ProtectionScope,
@@ -161,7 +161,7 @@ impl TunnelController {
         };
 
         let apply_outcome = self
-            .apply_protection(_lock, scope, &ports, shield, InterceptorApplyMode::Connect)
+            .apply_protection(lock, scope, &ports, shield, InterceptorApplyMode::Connect)
             .await;
 
         self.shared.live.set_traffic(TrafficSample::default()).await;
@@ -211,7 +211,7 @@ impl TunnelController {
         };
         Ok(self
             .commit_cold(
-                _lock,
+                lock,
                 probed_version,
                 session,
                 apply_outcome.interceptor_state,
@@ -232,7 +232,7 @@ impl TunnelController {
 
     async fn commit_cold(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         probed_version: Option<MihomoVersionSnapshot>,
         session: ActiveSession<ActiveSessionHandles>,
         interceptor_state: InterceptorState,
@@ -251,7 +251,7 @@ impl TunnelController {
             mihomo_session::stop(old_handles).await;
         }
 
-        self.respawn_watchdog(_lock, has_enabled_apps && is_degraded).await;
+        self.respawn_watchdog(lock, has_enabled_apps && is_degraded).await;
         let poller = latency::spawn_poller(self.shared.clone(), profile_id, sibling_profile_ids);
         self.shared.live.replace_poller(poller).await;
         self.shared.status.emit_status().await

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use lark_core::models::TrafficSample;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::AbortHandle;
 use tracing::warn;
 
@@ -18,7 +18,9 @@ use crate::services::tunnel::protection::{ProtectionOps, ProtectionScope};
 use crate::services::tunnel::state::LiveRuntime;
 use crate::sync::MutexExt;
 
-pub(super) type LifecycleGuard = tokio::sync::OwnedMutexGuard<()>;
+#[derive(Debug)]
+#[expect(dead_code, reason = "the owned guard releases the lifecycle lock on drop")]
+pub(super) struct LifecycleGuard(OwnedMutexGuard<()>);
 
 #[derive(Clone)]
 pub(super) struct TunnelShared {
@@ -30,7 +32,7 @@ pub(super) struct TunnelShared {
     pub(super) status: Arc<StatusService>,
     pub(super) event_sink: Arc<EventSinkSlot>,
     pub(super) protection: ProtectionOps,
-    pub(super) lifecycle_lock: Arc<AsyncMutex<()>>,
+    lifecycle_lock: Arc<AsyncMutex<()>>,
     runtime_handle: Arc<StdMutex<Option<tokio::runtime::Handle>>>,
     background_tasks: Arc<StdMutex<Vec<AbortHandle>>>,
 }
@@ -54,7 +56,14 @@ impl TunnelShared {
     }
 
     pub(super) async fn lock_lifecycle(&self) -> LifecycleGuard {
-        Arc::clone(&self.lifecycle_lock).lock_owned().await
+        LifecycleGuard(Arc::clone(&self.lifecycle_lock).lock_owned().await)
+    }
+
+    pub(super) fn try_lock_lifecycle(&self) -> Option<LifecycleGuard> {
+        Arc::clone(&self.lifecycle_lock)
+            .try_lock_owned()
+            .ok()
+            .map(LifecycleGuard)
     }
 
     pub(super) fn dirty_state_path(&self) -> String {

@@ -25,6 +25,14 @@ impl ShieldState {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KillSwitchStatus {
+    /// Protected targets are currently blocked.
+    pub blocked: bool,
+    /// `None` means the latest engage/release attempt succeeded or was not attempted.
+    pub warning: Option<Warning>,
+}
+
 /// Explicit Protected DNS state for an active session.
 ///
 /// Upstream outage tracking is only representable while [`ProtectedDnsState::Active`].
@@ -97,14 +105,12 @@ pub struct ActiveSession<S> {
 #[derive(Debug)]
 pub enum TunnelPhase<S> {
     Disconnected {
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         kill_switch_target_warnings: Vec<Warning>,
         last_error: Option<AppErrorPayload>,
     },
     Error {
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         kill_switch_target_warnings: Vec<Warning>,
         last_error: AppErrorPayload,
     },
@@ -119,8 +125,7 @@ pub enum TunnelPhase<S> {
 impl<S> Default for TunnelPhase<S> {
     fn default() -> Self {
         Self::Disconnected {
-            kill_switch_blocked: false,
-            kill_switch_warning: None,
+            kill_switch: KillSwitchStatus::default(),
             kill_switch_target_warnings: Vec::new(),
             last_error: None,
         }
@@ -142,12 +147,7 @@ impl<S> TunnelPhase<S> {
 
     pub fn is_kill_switch_blocked(&self) -> bool {
         match self {
-            Self::Disconnected {
-                kill_switch_blocked, ..
-            }
-            | Self::Error {
-                kill_switch_blocked, ..
-            } => *kill_switch_blocked,
+            Self::Disconnected { kill_switch, .. } | Self::Error { kill_switch, .. } => kill_switch.blocked,
             Self::Connecting { shield, .. } => shield.kill_switch_engaged,
             Self::Active(session) => session_kill_switch_blocked(&session.health),
         }
@@ -251,23 +251,14 @@ impl<S> TunnelPhase<S> {
                     was_already_active,
                 )
             }
-            Self::Disconnected {
-                kill_switch_blocked,
-                kill_switch_warning,
-                ..
-            }
-            | Self::Error {
-                kill_switch_blocked,
-                kill_switch_warning,
-                ..
-            } => (
+            Self::Disconnected { kill_switch, .. } | Self::Error { kill_switch, .. } => (
                 Self::Connecting {
                     previous: None,
                     shield: ShieldState {
-                        kill_switch_engaged: kill_switch_blocked,
+                        kill_switch_engaged: kill_switch.blocked,
                         transient_shield_engaged: false,
                     },
-                    kill_switch_warning,
+                    kill_switch_warning: kill_switch.warning,
                 },
                 false,
             ),
@@ -277,14 +268,14 @@ impl<S> TunnelPhase<S> {
     /// Handles a pre-connect/reload shield failure fail-closed.
     ///
     /// When reconnecting over a live tunnel that is still running, restores the previous
-    /// [`ActiveSession`] while preserving `error` and any `kill_switch_warning` regardless
-    /// of whether the previous session was `Healthy` or `Degraded`. When the previous session
-    /// is no longer alive, transitions to [`TunnelPhase::Error`] and returns it for cleanup.
+    /// [`ActiveSession`] while preserving `error` and any new Kill-Switch warning regardless
+    /// of whether the previous session was `Healthy` or `Degraded`. A `kill_switch.warning` of
+    /// `None` preserves the previous warning. When the previous session is no longer alive,
+    /// transitions to [`TunnelPhase::Error`] and returns it for cleanup.
     pub fn rollback_shield_failure(
         self,
         error: AppErrorPayload,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         previous_still_alive: bool,
     ) -> (Self, Option<ActiveSession<S>>) {
         match self {
@@ -293,15 +284,15 @@ impl<S> TunnelPhase<S> {
                 ..
             } if previous_still_alive => {
                 previous.last_error = Some(error);
-                if kill_switch_warning.is_some() {
-                    previous.kill_switch_warning = kill_switch_warning;
+                if kill_switch.warning.is_some() {
+                    previous.kill_switch_warning = kill_switch.warning;
                 }
                 match &mut previous.health {
                     SessionHealth::Degraded {
                         kill_switch_blocked: previous_blocked,
                         ..
                     } => {
-                        *previous_blocked = kill_switch_blocked;
+                        *previous_blocked = kill_switch.blocked;
                     }
                     SessionHealth::Healthy => {}
                 }
@@ -311,8 +302,7 @@ impl<S> TunnelPhase<S> {
                 let (detached, kill_switch_target_warnings) = detach_session_and_target_warnings(other);
                 (
                     Self::Error {
-                        kill_switch_blocked,
-                        kill_switch_warning,
+                        kill_switch,
                         kill_switch_target_warnings,
                         last_error: error,
                     },
@@ -329,13 +319,13 @@ impl<S> TunnelPhase<S> {
     }
 
     /// Marks the active session degraded and updates its canonical Kill-Switch warning and error.
-    /// Passing `None` preserves any existing warning or error so subsequent recovery probes never
-    /// wipe out an earlier `KillSwitchEngageFailed` diagnostic. Returns `false` when no session is active.
+    /// A `kill_switch.warning` of `None` preserves any existing warning, just as a `None` error
+    /// preserves the previous error, so recovery probes never wipe an earlier diagnostic.
+    /// Returns `false` when no session is active.
     pub fn mark_degraded(
         &mut self,
         reason: DegradedReason,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         last_error: Option<AppErrorPayload>,
     ) -> bool {
         let Self::Active(session) = self else {
@@ -343,10 +333,10 @@ impl<S> TunnelPhase<S> {
         };
         session.health = SessionHealth::Degraded {
             reason,
-            kill_switch_blocked,
+            kill_switch_blocked: kill_switch.blocked,
         };
-        if kill_switch_warning.is_some() {
-            session.kill_switch_warning = kill_switch_warning;
+        if kill_switch.warning.is_some() {
+            session.kill_switch_warning = kill_switch.warning;
         }
         if last_error.is_some() {
             session.last_error = last_error;
@@ -386,17 +376,11 @@ impl<S> TunnelPhase<S> {
     }
 
     /// Transitions to [`TunnelPhase::Error`], returning any detached session for cleanup.
-    pub fn fail(
-        self,
-        error: AppErrorPayload,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
-    ) -> (Self, Option<ActiveSession<S>>) {
+    pub fn fail(self, error: AppErrorPayload, kill_switch: KillSwitchStatus) -> (Self, Option<ActiveSession<S>>) {
         let (detached, kill_switch_target_warnings) = detach_session_and_target_warnings(self);
         (
             Self::Error {
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch,
                 kill_switch_target_warnings,
                 last_error: error,
             },
@@ -408,15 +392,13 @@ impl<S> TunnelPhase<S> {
     /// returning any detached session for cleanup.
     pub fn disconnect(
         self,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         error_override: Option<AppErrorPayload>,
     ) -> (Self, Option<ActiveSession<S>>) {
         let (detached, kill_switch_target_warnings) = detach_session_and_target_warnings(self);
         (
             Self::Disconnected {
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch,
                 kill_switch_target_warnings,
                 last_error: error_override,
             },
@@ -429,16 +411,16 @@ impl<S> TunnelPhase<S> {
         let mut warnings = Vec::new();
         match self {
             Self::Disconnected {
-                kill_switch_warning,
+                kill_switch,
                 kill_switch_target_warnings,
                 ..
             }
             | Self::Error {
-                kill_switch_warning,
+                kill_switch,
                 kill_switch_target_warnings,
                 ..
             } => {
-                push_optional(&mut warnings, kill_switch_warning);
+                push_optional(&mut warnings, &kill_switch.warning);
                 warnings.extend(kill_switch_target_warnings.iter().cloned());
             }
             Self::Connecting {

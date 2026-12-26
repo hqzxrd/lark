@@ -6,7 +6,7 @@ use crate::models::ids::ProfileId;
 use crate::models::{AppSettings, ConnectionState, HealthSeverity, Profile};
 use crate::session::signatures::{SessionSignatures, SignatureInput};
 use crate::session::state::{
-    ActiveSession, DegradedReason, ProtectedDnsState, SessionHealth, ShieldState, TunnelPhase,
+    ActiveSession, DegradedReason, KillSwitchStatus, ProtectedDnsState, SessionHealth, ShieldState, TunnelPhase,
 };
 
 fn sample_signatures(profile_id: &str) -> SessionSignatures {
@@ -69,6 +69,10 @@ fn sample_target_warning(app_name: &str) -> Warning {
     }
 }
 
+fn kill_switch(blocked: bool, warning: Option<Warning>) -> KillSwitchStatus {
+    KillSwitchStatus { blocked, warning }
+}
+
 #[test]
 fn shield_state_reports_any_engaged() {
     assert!(!ShieldState::default().is_any_engaged());
@@ -115,8 +119,7 @@ fn begin_connect_from_error_and_connecting_preserves_fail_closed_state() {
     };
     let error = sample_error("startup failed");
     let phase: TunnelPhase<()> = TunnelPhase::Error {
-        kill_switch_blocked: true,
-        kill_switch_warning: Some(warning.clone()),
+        kill_switch: kill_switch(true, Some(warning.clone())),
         kill_switch_target_warnings: Vec::new(),
         last_error: error.clone(),
     };
@@ -157,8 +160,11 @@ fn reconnect_rollback_on_shield_failure_preserves_live_healthy_tunnel_warning_an
     let shield_warning = Warning::KillSwitchEngageFailed {
         detail: "shield error".to_string(),
     };
-    let (restored, detached) =
-        connecting.rollback_shield_failure(shield_error.clone(), true, Some(shield_warning.clone()), true);
+    let (restored, detached) = connecting.rollback_shield_failure(
+        shield_error.clone(),
+        kill_switch(true, Some(shield_warning.clone())),
+        true,
+    );
     assert!(detached.is_none());
     assert_eq!(restored.connection_state(), ConnectionState::Connected);
     assert_eq!(restored.active_session().map(|s| s.profile_id.as_str()), Some("p1"));
@@ -183,7 +189,7 @@ fn reconnect_rollback_updates_degraded_previous_warning_and_blocked_when_alive()
         detail: "still blocked".to_string(),
     };
     let (restored, detached) =
-        connecting.rollback_shield_failure(shield_error.clone(), true, Some(new_warning.clone()), true);
+        connecting.rollback_shield_failure(shield_error.clone(), kill_switch(true, Some(new_warning.clone())), true);
     assert!(detached.is_none());
     assert_eq!(restored.connection_state(), ConnectionState::Degraded);
     assert!(restored.is_kill_switch_blocked());
@@ -212,8 +218,11 @@ fn reconnect_rollback_preserves_warning_and_error_on_release_failed_session() {
     let shield_warning = Warning::KillSwitchEngageFailed {
         detail: "re-engage failed".to_string(),
     };
-    let (restored, detached) =
-        connecting.rollback_shield_failure(shield_error.clone(), true, Some(shield_warning.clone()), true);
+    let (restored, detached) = connecting.rollback_shield_failure(
+        shield_error.clone(),
+        kill_switch(true, Some(shield_warning.clone())),
+        true,
+    );
     assert!(detached.is_none());
     assert_eq!(restored.connection_state(), ConnectionState::Degraded);
     assert!(restored.is_kill_switch_blocked());
@@ -233,7 +242,8 @@ fn reconnect_rollback_on_shield_failure_transitions_to_error_when_previous_dead(
         detail: "engage failed".to_string(),
     };
     let error = sample_error("shield failed");
-    let (failed, detached) = connecting.rollback_shield_failure(error.clone(), true, Some(warning.clone()), false);
+    let (failed, detached) =
+        connecting.rollback_shield_failure(error.clone(), kill_switch(true, Some(warning.clone())), false);
     assert_eq!(detached.map(|s| s.profile_id.into_inner()), Some("p1".to_string()));
     assert_eq!(failed.connection_state(), ConnectionState::Error);
     assert!(failed.is_kill_switch_blocked());
@@ -246,12 +256,12 @@ fn reconnect_rollback_on_shield_failure_transitions_to_error_when_previous_dead(
     match failed {
         TunnelPhase::Error {
             last_error,
-            kill_switch_warning,
+            kill_switch,
             kill_switch_target_warnings,
             ..
         } => {
             assert_eq!(last_error, error);
-            assert_eq!(kill_switch_warning, Some(warning));
+            assert_eq!(kill_switch.warning, Some(warning));
             assert_eq!(kill_switch_target_warnings, vec![target_warning]);
         }
         other => panic!("expected Error phase, got {other:?}"),
@@ -271,8 +281,7 @@ fn degraded_interceptor_and_release_failed_recover_healthy_and_clear_errors() {
     let mut disconnected: TunnelPhase<()> = TunnelPhase::default();
     assert!(!disconnected.mark_degraded(
         DegradedReason::InterceptorDown { driver_running: false },
-        false,
-        None,
+        kill_switch(false, None),
         None,
     ));
     assert!(!disconnected.recover_healthy());
@@ -286,8 +295,7 @@ fn degraded_interceptor_and_release_failed_recover_healthy_and_clear_errors() {
     let degraded_error = sample_error("interceptor stopped");
     assert!(active.mark_degraded(
         DegradedReason::InterceptorDown { driver_running: true },
-        true,
-        Some(ks_warning.clone()),
+        kill_switch(true, Some(ks_warning.clone())),
         Some(degraded_error.clone()),
     ));
     assert_eq!(active.connection_state(), ConnectionState::Degraded);
@@ -309,8 +317,7 @@ fn degraded_interceptor_and_release_failed_recover_healthy_and_clear_errors() {
         DegradedReason::KillSwitchReleaseFailed {
             detail: "pipe timeout".to_string(),
         },
-        true,
-        None,
+        kill_switch(true, None),
         Some(release_error.clone()),
     ));
     assert_eq!(active.connection_state(), ConnectionState::Degraded);
@@ -332,16 +339,14 @@ fn mark_degraded_preserves_existing_kill_switch_warning_and_error_when_none() {
     let initial_error = sample_error("initial degraded error");
     assert!(active.mark_degraded(
         DegradedReason::InterceptorDown { driver_running: false },
-        false,
-        Some(ks_warning.clone()),
+        kill_switch(false, Some(ks_warning.clone())),
         Some(initial_error.clone()),
     ));
 
     // A follow-up degraded update with None warning/error must keep the prior diagnostics.
     assert!(active.mark_degraded(
         DegradedReason::InterceptorDown { driver_running: true },
-        false,
-        None,
+        kill_switch(false, None),
         None,
     ));
     assert_eq!(active.last_error(), Some(&initial_error));
@@ -432,7 +437,7 @@ fn fail_and_disconnect_detach_session_and_preserve_target_warnings() {
     session.kill_switch_target_warnings = vec![target_warning.clone()];
     let active = TunnelPhase::Active(Box::new(session));
     let err = sample_error("mihomo exited");
-    let (failed, detached) = active.fail(err.clone(), true, None);
+    let (failed, detached) = active.fail(err.clone(), kill_switch(true, None));
     assert_eq!(detached.map(|s| s.profile_id.into_inner()), Some("p1".to_string()));
     assert_eq!(failed.connection_state(), ConnectionState::Error);
     assert!(failed.is_kill_switch_blocked());
@@ -441,7 +446,7 @@ fn fail_and_disconnect_detach_session_and_preserve_target_warnings() {
 
     let (connecting, _) = TunnelPhase::Active(Box::new(sample_session("p2", SessionHealth::Healthy))).begin_connect();
     let disconnect_err = sample_error("cleanup failed");
-    let (mut disconnected, detached) = connecting.disconnect(true, None, Some(disconnect_err.clone()));
+    let (mut disconnected, detached) = connecting.disconnect(kill_switch(true, None), Some(disconnect_err.clone()));
     assert_eq!(detached.map(|s| s.profile_id.into_inner()), Some("p2".to_string()));
     assert_eq!(disconnected.connection_state(), ConnectionState::Disconnected);
     assert!(disconnected.is_kill_switch_blocked());
@@ -503,7 +508,7 @@ fn collect_session_warnings_is_deterministic_across_all_phases() {
     disconnected.set_kill_switch_target_warnings(vec![target_warning.clone()]);
     assert_eq!(disconnected.collect_session_warnings(), vec![target_warning.clone()]);
 
-    let (error_phase, _) = disconnected.fail(sample_error("boom"), false, None);
+    let (error_phase, _) = disconnected.fail(sample_error("boom"), kill_switch(false, None));
     assert_eq!(error_phase.collect_session_warnings(), vec![target_warning]);
 }
 
@@ -512,7 +517,7 @@ fn needs_service_recovery_detects_degraded_kill_switch_warning_and_dns_service_o
     let disconnected: TunnelPhase<()> = TunnelPhase::default();
     assert!(!disconnected.needs_service_recovery());
 
-    let (error_phase, _) = TunnelPhase::<()>::default().fail(sample_error("boom"), false, None);
+    let (error_phase, _) = TunnelPhase::<()>::default().fail(sample_error("boom"), kill_switch(false, None));
     assert!(!error_phase.needs_service_recovery());
 
     let (connecting, _) = TunnelPhase::<()>::default().begin_connect();

@@ -17,7 +17,9 @@ pub use signatures::{
     KillSwitchRuleSignature, KillSwitchSignature, NetworkRuleSignature, ProfileSignature, ProxifyreAppSignature,
     ProxifyreSignature, RoutingSignature, SessionSignatures, SignatureInput,
 };
-pub use state::{ActiveSession, DegradedReason, ProtectedDnsState, SessionHealth, ShieldState, TunnelPhase};
+pub use state::{
+    ActiveSession, DegradedReason, KillSwitchStatus, ProtectedDnsState, SessionHealth, ShieldState, TunnelPhase,
+};
 pub use teardown::{
     plan_teardown, resolve_session_end, KillSwitchFailurePolicy, KillSwitchOutcome, KillSwitchTeardownAction,
     ProtectionStep, SessionEndCommit, SessionEndTransition, TeardownContext, TeardownPlan, TeardownTrigger,

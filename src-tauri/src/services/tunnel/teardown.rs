@@ -17,7 +17,7 @@ use crate::infra::interceptor::InterceptorState;
 use crate::services::blocking::run_blocking_logged;
 use crate::services::tunnel::protection::{DisconnectedKillSwitchMode, ProtectionScope};
 use crate::services::tunnel::shared::{LifecycleGuard, TunnelShared};
-use crate::services::tunnel::state::{ActiveSessionHandles, DisconnectOutcome};
+use crate::services::tunnel::state::ActiveSessionHandles;
 use crate::services::tunnel::{mihomo_session, protected_dns};
 
 /// Result of [`execute_plan`].
@@ -154,18 +154,8 @@ impl TeardownExecutor for LiveTeardownExecutor<'_> {
         };
         let live = &self.shared.live;
         let detached = match commit.transition {
-            SessionEndTransition::Disconnect { error } => {
-                live.disconnect(DisconnectOutcome {
-                    kill_switch_blocked: commit.kill_switch_blocked,
-                    kill_switch_warning: commit.kill_switch_warning,
-                    error_override: error,
-                })
-                .await
-            }
-            SessionEndTransition::Fail { error } => {
-                live.fail(error, commit.kill_switch_blocked, commit.kill_switch_warning)
-                    .await
-            }
+            SessionEndTransition::Disconnect { error } => live.disconnect(commit.kill_switch, error).await,
+            SessionEndTransition::Fail { error } => live.fail(error, commit.kill_switch).await,
         };
         if commit.reset_interceptor_state {
             live.set_interceptor(InterceptorState::default()).await;

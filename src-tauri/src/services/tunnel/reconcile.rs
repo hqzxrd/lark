@@ -1,8 +1,9 @@
 //! Hot reload preserves the active session and falls back to cold connect under `lifecycle_lock`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use lark_core::config_generator::ProtectedDnsMode;
+use lark_core::config_generator::{GeneratedMihomoConfig, ProtectedDnsMode};
 use lark_core::diagnostics::{AppErrorPayload, Warning};
 use lark_core::error::{AppError, AppResult};
 use lark_core::models::ids::ProfileId;
@@ -21,13 +22,13 @@ use crate::services::tunnel::controller::TunnelController;
 use crate::services::tunnel::protection::ProtectionScope;
 use crate::services::tunnel::shared::LifecycleGuard;
 use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome};
-use crate::services::tunnel::state::SessionCommit;
+use crate::services::tunnel::state::{ActiveSessionContext, SessionCommit};
 use crate::services::tunnel::{adapters, connect, latency, mihomo_session};
 
 impl TunnelController {
     pub(super) async fn change_profile(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         profile_id: &ProfileId,
     ) -> AppResult<RuntimeStatus> {
         let (target_profile, all_profiles) = {
@@ -59,7 +60,7 @@ impl TunnelController {
         self.shared.config.set_active_profile(profile_id).await?;
 
         if is_active {
-            self.reconcile(_lock, TransitionTrigger::ProfileSwitched).await
+            self.reconcile(lock, TransitionTrigger::ProfileSwitched).await
         } else {
             self.shared.live.clear_idle_error().await;
             Ok(self.shared.status.emit_status().await)
@@ -68,17 +69,17 @@ impl TunnelController {
 
     pub(super) async fn reconcile(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         trigger: TransitionTrigger,
     ) -> AppResult<RuntimeStatus> {
         if trigger == TransitionTrigger::Connect {
             let inputs = self.shared.config.resolve_connect_inputs().await?;
-            return self.connect_cold(_lock, inputs, ShieldState::default()).await;
+            return self.connect_cold(lock, inputs, ShieldState::default()).await;
         }
 
         let Some(inputs) = self.shared.config.load_session_inputs().await else {
             let inputs = self.shared.config.resolve_connect_inputs().await?;
-            return self.connect_cold(_lock, inputs, ShieldState::default()).await;
+            return self.connect_cold(lock, inputs, ShieldState::default()).await;
         };
 
         // Pre-validate before disturbing the live tunnel.
@@ -93,7 +94,7 @@ impl TunnelController {
         let binary_path = match mihomo_session::resolve_binary(&inputs.settings, self.shared.config.storage()).await {
             Ok(path) => path,
             Err(_) => {
-                return self.connect_cold(_lock, inputs, ShieldState::default()).await;
+                return self.connect_cold(lock, inputs, ShieldState::default()).await;
             }
         };
 
@@ -116,11 +117,11 @@ impl TunnelController {
         match self.shared.live.plan_transition(&desired, trigger).await {
             TransitionPlan::NoOp => Ok(self.shared.status.get_status().await),
             TransitionPlan::ColdRestart(_) => {
-                self.restart_cold(_lock, inputs, resolved_hooks, scope, ShieldState::default())
+                self.restart_cold(lock, inputs, resolved_hooks, scope, ShieldState::default())
                     .await
             }
             TransitionPlan::HotReload(plan) => {
-                self.reload_hot(_lock, inputs, resolved_hooks, scope, plan, desired.mihomo_binary_path)
+                self.reload_hot(lock, inputs, resolved_hooks, scope, plan, desired.mihomo_binary_path)
                     .await
             }
         }
@@ -128,7 +129,7 @@ impl TunnelController {
 
     async fn reload_hot(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         inputs: SessionInputs,
         resolved_hooks: ResolvedSessionHooks,
         scope: ProtectionScope,
@@ -137,12 +138,10 @@ impl TunnelController {
     ) -> AppResult<RuntimeStatus> {
         let Some(active) = self.shared.live.session_context().await else {
             return self
-                .restart_cold(_lock, inputs, resolved_hooks, scope, ShieldState::default())
+                .restart_cold(lock, inputs, resolved_hooks, scope, ShieldState::default())
                 .await;
         };
         let geo_db_status = mihomo_session::sync_geodb(self.shared.config.storage(), &binary_path).await;
-        let has_enabled_apps = scope.has_enabled_apps();
-        let has_kill_switch = scope.has_kill_switch();
         let protected_dns_mode = ProtectedDnsMode::from_enabled(active.protected_dns_active);
         let generate = |external_profiles| {
             mihomo_session::generate_config(
@@ -161,27 +160,7 @@ impl TunnelController {
         };
 
         let shield = if plan.engage_reload_shield {
-            let was_degraded = self.shared.live.connection_state().await == ConnectionState::Degraded;
-            self.shared.live.abort_watchdog().await;
-            match self.shared.protection.engage_shield(&scope).await {
-                Ok(transient_shield_engaged) => ShieldState {
-                    kill_switch_engaged: has_kill_switch,
-                    transient_shield_engaged,
-                },
-                Err(err) => {
-                    warn!("Hot-reload WFP shield failed, preserving active session fail-closed: {err}");
-                    let kill_switch_warning = has_kill_switch.then(|| Warning::KillSwitchEngageFailed {
-                        detail: err.to_string(),
-                    });
-                    self.shared
-                        .live
-                        .record_shield_error(AppErrorPayload::from_app_error(&err), kill_switch_warning)
-                        .await;
-                    self.respawn_watchdog(_lock, has_enabled_apps && was_degraded).await;
-                    self.shared.status.emit_status().await;
-                    return Err(err);
-                }
-            }
+            self.engage_hot_shield(lock, &scope).await?
         } else {
             ShieldState::default()
         };
@@ -190,54 +169,14 @@ impl TunnelController {
         let applied_config = if let Some(generated) = generated {
             let Some(applied) = mihomo_session::reload_config(&active.client, generated, || generate(&[]).ok()).await
             else {
-                return self.restart_cold(_lock, inputs, resolved_hooks, scope, shield).await;
+                return self.restart_cold(lock, inputs, resolved_hooks, scope, shield).await;
             };
             Some(applied)
         } else {
             None
         };
 
-        let (apply_outcome, interceptor_state) = if plan.restart_interceptor {
-            let outcome = self
-                .apply_protection(
-                    _lock,
-                    &scope,
-                    &active.ports,
-                    shield,
-                    InterceptorApplyMode::HotReload {
-                        previous_kill_switch_blocked: active.kill_switch_blocked,
-                        kill_switch_changed: plan.kill_switch_changed,
-                    },
-                )
-                .await;
-            let updated_state = Some(outcome.interceptor_state.clone());
-            (outcome, updated_state)
-        } else if plan.sync_kill_switch_in_place {
-            let last_error = match self.shared.protection.release(&scope).await {
-                Ok(()) => None,
-                Err(err) => {
-                    warn!("Could not synchronize Kill-Switch policy during hot-reload: {err}");
-                    Some(AppErrorPayload::from_app_error(&err))
-                }
-            };
-            (
-                InterceptorApplyOutcome {
-                    health: SessionHealth::Healthy,
-                    interceptor_state: InterceptorState::default(),
-                    last_error,
-                },
-                None,
-            )
-        } else {
-            (
-                InterceptorApplyOutcome {
-                    health: SessionHealth::Healthy,
-                    interceptor_state: InterceptorState::default(),
-                    last_error: None,
-                },
-                None,
-            )
-        };
+        let apply_outcome = self.apply_hot_protection(lock, &scope, &active, shield, &plan).await;
 
         if plan.close_connections {
             if let Err(err) = active.client.close_all_connections().await {
@@ -245,20 +184,9 @@ impl TunnelController {
             }
         }
 
-        let proxy_name_map = if let Some(applied_config) = applied_config {
-            let storage = self.shared.config.storage().clone();
-            let yaml_to_write = applied_config.yaml;
-            if let Err(err) = run_blocking(
-                |err| AppError::Storage(format!("runtime/mihomo.yaml writer worker failed: {err}")),
-                move || storage.write_runtime_mihomo_yaml(&yaml_to_write),
-            )
-            .await
-            {
-                warn!("Hot-reload succeeded in mihomo, but could not persist runtime/mihomo.yaml: {err}");
-            }
-            Some(applied_config.profile_proxy_names)
-        } else {
-            None
+        let proxy_name_map = match applied_config {
+            Some(applied) => Some(self.persist_runtime_config(applied).await),
+            None => None,
         };
 
         let profile_name = inputs.profile.name.clone();
@@ -284,9 +212,9 @@ impl TunnelController {
             health: apply_outcome.health,
             last_error: apply_outcome.last_error,
             restart_latency_poller: plan.restart_latency_poller,
-            interceptor_state,
+            interceptor_state: apply_outcome.interceptor_state_update,
         };
-        let status = self.commit_hot(_lock, &scope, plan.restart_watchdog, commit).await;
+        let status = self.commit_hot(lock, &scope, plan.restart_watchdog, commit).await;
 
         info!(
             "Hot-reloaded mihomo config seamlessly (profile='{}', proxifyre_restarted={}, profile_changed={})",
@@ -295,9 +223,88 @@ impl TunnelController {
         Ok(status)
     }
 
+    async fn engage_hot_shield(&self, lock: &LifecycleGuard, scope: &ProtectionScope) -> AppResult<ShieldState> {
+        let has_enabled_apps = scope.has_enabled_apps();
+        let has_kill_switch = scope.has_kill_switch();
+        let was_degraded = self.shared.live.connection_state().await == ConnectionState::Degraded;
+        self.shared.live.abort_watchdog().await;
+        match self.shared.protection.engage_shield(scope).await {
+            Ok(transient_shield_engaged) => Ok(ShieldState {
+                kill_switch_engaged: has_kill_switch,
+                transient_shield_engaged,
+            }),
+            Err(err) => {
+                warn!("Hot-reload WFP shield failed, preserving active session fail-closed: {err}");
+                let kill_switch_warning = has_kill_switch.then(|| Warning::KillSwitchEngageFailed {
+                    detail: err.to_string(),
+                });
+                self.shared
+                    .live
+                    .record_shield_error(AppErrorPayload::from_app_error(&err), kill_switch_warning)
+                    .await;
+                self.respawn_watchdog(lock, has_enabled_apps && was_degraded).await;
+                self.shared.status.emit_status().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn apply_hot_protection(
+        &self,
+        lock: &LifecycleGuard,
+        scope: &ProtectionScope,
+        active: &ActiveSessionContext,
+        shield: ShieldState,
+        plan: &HotReloadPlan,
+    ) -> InterceptorApplyOutcome {
+        if plan.restart_interceptor {
+            let mut outcome = self
+                .apply_protection(
+                    lock,
+                    scope,
+                    &active.ports,
+                    shield,
+                    InterceptorApplyMode::HotReload {
+                        previous_kill_switch_blocked: active.kill_switch_blocked,
+                        kill_switch_changed: plan.kill_switch_changed,
+                    },
+                )
+                .await;
+            outcome.interceptor_state_update = Some(outcome.interceptor_state.clone());
+            return outcome;
+        }
+        if plan.sync_kill_switch_in_place {
+            let last_error = match self.shared.protection.release(scope).await {
+                Ok(()) => None,
+                Err(err) => {
+                    warn!("Could not synchronize Kill-Switch policy during hot-reload: {err}");
+                    Some(AppErrorPayload::from_app_error(&err))
+                }
+            };
+            let mut outcome = InterceptorApplyOutcome::healthy(InterceptorState::default());
+            outcome.last_error = last_error;
+            return outcome;
+        }
+        InterceptorApplyOutcome::healthy(InterceptorState::default())
+    }
+
+    async fn persist_runtime_config(&self, applied_config: GeneratedMihomoConfig) -> HashMap<String, String> {
+        let storage = self.shared.config.storage().clone();
+        let yaml_to_write = applied_config.yaml;
+        if let Err(err) = run_blocking(
+            |err| AppError::Storage(format!("runtime/mihomo.yaml writer worker failed: {err}")),
+            move || storage.write_runtime_mihomo_yaml(&yaml_to_write),
+        )
+        .await
+        {
+            warn!("Hot-reload succeeded in mihomo, but could not persist runtime/mihomo.yaml: {err}");
+        }
+        applied_config.profile_proxy_names
+    }
+
     async fn commit_hot(
         &self,
-        _lock: &LifecycleGuard,
+        lock: &LifecycleGuard,
         scope: &ProtectionScope,
         restart_watchdog: bool,
         commit: SessionCommit,
@@ -309,7 +316,7 @@ impl TunnelController {
         self.shared.live.commit_hot(commit).await;
 
         if restart_watchdog {
-            self.respawn_watchdog(_lock, scope.has_enabled_apps() && is_degraded)
+            self.respawn_watchdog(lock, scope.has_enabled_apps() && is_degraded)
                 .await;
         }
         if restart_latency_poller {

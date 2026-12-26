@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use lark_core::diagnostics::{AppErrorPayload, Warning};
 use lark_core::models::{ConnectionState, ProfileId, TrafficSample};
 use lark_core::session::{
-    plan_transition, ActiveSession, DegradedReason, DesiredSession, ProtectedDnsState, SessionHealth,
+    plan_transition, ActiveSession, DegradedReason, DesiredSession, KillSwitchStatus, ProtectedDnsState, SessionHealth,
     SessionSignatures, ShieldState, TransitionPlan, TransitionTrigger, TunnelPhase,
 };
 use tokio::sync::RwLock;
@@ -78,13 +78,6 @@ pub(crate) struct ActiveSessionContext {
     pub ports: SessionPorts,
     pub protected_dns_active: bool,
     pub kill_switch_blocked: bool,
-}
-
-/// Explicit state recorded when transitioning [`LiveRuntime`] to `Disconnected`.
-pub(crate) struct DisconnectOutcome {
-    pub kill_switch_blocked: bool,
-    pub kill_switch_warning: Option<Warning>,
-    pub error_override: Option<AppErrorPayload>,
 }
 
 /// Domain fields applied atomically to the active session after a hot reload succeeds.
@@ -242,15 +235,13 @@ impl LiveRuntime {
         if matches!(inner.phase, TunnelPhase::Error { .. }) {
             let previous_phase = std::mem::take(&mut inner.phase);
             if let TunnelPhase::Error {
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch,
                 kill_switch_target_warnings,
                 ..
             } = previous_phase
             {
                 inner.phase = TunnelPhase::Disconnected {
-                    kill_switch_blocked,
-                    kill_switch_warning,
+                    kill_switch,
                     kill_switch_target_warnings,
                     last_error: None,
                 };
@@ -283,12 +274,7 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn rollback_shield(
-        &self,
-        error: AppErrorPayload,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
-    ) -> bool {
+    pub(crate) async fn rollback_shield(&self, error: AppErrorPayload, kill_switch: KillSwitchStatus) -> bool {
         let mut inner = self.inner.write().await;
         let previous_still_alive = match &mut inner.phase {
             TunnelPhase::Connecting {
@@ -298,8 +284,7 @@ impl LiveRuntime {
             _ => false,
         };
         let phase = std::mem::take(&mut inner.phase);
-        let (next_phase, detached) =
-            phase.rollback_shield_failure(error, kill_switch_blocked, kill_switch_warning, previous_still_alive);
+        let (next_phase, detached) = phase.rollback_shield_failure(error, kill_switch, previous_still_alive);
         let preserved_live_session = matches!(next_phase, TunnelPhase::Active(_));
         if let Some(ref dead_previous) = detached {
             record_detached(&mut inner, dead_previous);
@@ -385,8 +370,7 @@ impl LiveRuntime {
     pub(crate) async fn degrade(
         &self,
         reason: DegradedReason,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
         last_error: Option<AppErrorPayload>,
         interceptor_state: Option<InterceptorState>,
     ) -> bool {
@@ -394,9 +378,7 @@ impl LiveRuntime {
         if let Some(state) = interceptor_state {
             inner.interceptor_state = state;
         }
-        inner
-            .phase
-            .mark_degraded(reason, kill_switch_blocked, kill_switch_warning, last_error)
+        inner.phase.mark_degraded(reason, kill_switch, last_error)
     }
 
     pub(crate) async fn recover(&self, interceptor_state: Option<InterceptorState>) -> bool {
@@ -411,28 +393,20 @@ impl LiveRuntime {
         self.inner.write().await.phase.set_protected_dns_upstream_down(down)
     }
 
-    pub(crate) async fn set_idle_kill_switch(
-        &self,
-        blocked: bool,
-        warning: Option<Warning>,
-        target_warnings: Vec<Warning>,
-    ) {
+    pub(crate) async fn set_idle_kill_switch(&self, kill_switch: KillSwitchStatus, target_warnings: Vec<Warning>) {
         let mut inner = self.inner.write().await;
         match &mut inner.phase {
             TunnelPhase::Disconnected {
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch: current,
                 kill_switch_target_warnings,
                 ..
             }
             | TunnelPhase::Error {
-                kill_switch_blocked,
-                kill_switch_warning,
+                kill_switch: current,
                 kill_switch_target_warnings,
                 ..
             } => {
-                *kill_switch_blocked = blocked;
-                *kill_switch_warning = warning;
+                *current = kill_switch;
                 *kill_switch_target_warnings = target_warnings;
             }
             TunnelPhase::Active(_) | TunnelPhase::Connecting { .. } => {
@@ -444,12 +418,11 @@ impl LiveRuntime {
     pub(crate) async fn fail(
         &self,
         error: AppErrorPayload,
-        kill_switch_blocked: bool,
-        kill_switch_warning: Option<Warning>,
+        kill_switch: KillSwitchStatus,
     ) -> Option<ActiveSessionHandles> {
         let mut inner = self.inner.write().await;
         let phase = std::mem::take(&mut inner.phase);
-        let (next_phase, detached) = phase.fail(error, kill_switch_blocked, kill_switch_warning);
+        let (next_phase, detached) = phase.fail(error, kill_switch);
         inner.phase = next_phase;
         if let Some(session) = detached {
             record_detached(&mut inner, &session);
@@ -458,14 +431,14 @@ impl LiveRuntime {
         None
     }
 
-    pub(crate) async fn disconnect(&self, outcome: DisconnectOutcome) -> Option<ActiveSessionHandles> {
+    pub(crate) async fn disconnect(
+        &self,
+        kill_switch: KillSwitchStatus,
+        error_override: Option<AppErrorPayload>,
+    ) -> Option<ActiveSessionHandles> {
         let mut inner = self.inner.write().await;
         let phase = std::mem::take(&mut inner.phase);
-        let (next_phase, detached) = phase.disconnect(
-            outcome.kill_switch_blocked,
-            outcome.kill_switch_warning,
-            outcome.error_override,
-        );
+        let (next_phase, detached) = phase.disconnect(kill_switch, error_override);
         inner.phase = next_phase;
         if let Some(session) = detached {
             record_detached(&mut inner, &session);
