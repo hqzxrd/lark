@@ -8,6 +8,16 @@ import { Tooltip } from "@/shared/ui/Tooltip";
 
 const MAX_COLLAPSED_WARNINGS = 2;
 
+export function selectCollapsedWarnings(warnings: FormattedWarning[]): FormattedWarning[] {
+  if (warnings.length <= MAX_COLLAPSED_WARNINGS) return warnings;
+  const visible = warnings.slice(0, MAX_COLLAPSED_WARNINGS);
+  const sysProxy = warnings.find((w) => w.code === WARNING_CODES.WINDOWS_SYSTEM_PROXY_ACTIVE);
+  if (sysProxy && !visible.includes(sysProxy)) {
+    visible.push(sysProxy);
+  }
+  return visible;
+}
+
 interface WarningItemProps {
   warning: FormattedWarning;
   disablingSysProxy: boolean;
@@ -79,7 +89,9 @@ export function WarningsBar({
 
   if (warnings.length === 0) return null;
 
-  const visibleWarnings = showAllWarnings ? warnings : warnings.slice(0, MAX_COLLAPSED_WARNINGS);
+  const collapsedWarnings = selectCollapsedWarnings(warnings);
+  const visibleWarnings = showAllWarnings ? warnings : collapsedWarnings;
+  const hiddenCount = warnings.length - collapsedWarnings.length;
 
   return (
     <div className="space-y-1.5">
@@ -94,16 +106,14 @@ export function WarningsBar({
         />
       ))}
 
-      {warnings.length > MAX_COLLAPSED_WARNINGS && (
+      {hiddenCount > 0 && (
         <div className="flex justify-end">
           <button
             type="button"
             onClick={() => setShowAllWarnings((v) => !v)}
             className="text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
           >
-            {showAllWarnings
-              ? "Свернуть предупреждения"
-              : `Ещё предупреждений: +${warnings.length - MAX_COLLAPSED_WARNINGS}`}
+            {showAllWarnings ? "Свернуть предупреждения" : `Ещё предупреждений: +${hiddenCount}`}
           </button>
         </div>
       )}

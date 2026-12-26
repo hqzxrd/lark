@@ -180,6 +180,23 @@ impl<S> TunnelPhase<S> {
         }
     }
 
+    /// Returns `true` when an active session is degraded or missing service-backed protection
+    /// (Kill-Switch warning or Protected DNS unavailable) and should recover once `lark-service`
+    /// reconnects.
+    pub fn needs_service_recovery(&self) -> bool {
+        let Some(session) = self.active_session() else {
+            return false;
+        };
+        !matches!(session.health, SessionHealth::Healthy)
+            || session.kill_switch_warning.is_some()
+            || matches!(
+                session.protected_dns,
+                ProtectedDnsState::FailedToStart {
+                    warning: Some(Warning::ProtectedDnsServiceUnavailable)
+                }
+            )
+    }
+
     /// Updates Kill-Switch target diagnostics on the current phase or active session.
     pub fn set_kill_switch_target_warnings(&mut self, warnings: Vec<Warning>) {
         match self {

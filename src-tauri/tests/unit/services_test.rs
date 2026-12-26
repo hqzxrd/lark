@@ -1032,3 +1032,162 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
         .iter()
         .any(|step| matches!(step, ProtectionStep::ApplyKillSwitch(_))));
 }
+
+#[tokio::test]
+async fn reconcile_after_service_install_clears_stale_kill_switch_warning_and_engages_block() {
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    use lark_ipc::{encode_message, ServiceResponse};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    use crate::infra::service_client::ServiceClient;
+    use crate::infra::win32::handles::HandleGuard;
+    use crate::infra::win32::strings::to_wide_null;
+    use crate::modules::ModuleRegistry;
+    use crate::services::events::EventSinkSlot;
+    use crate::services::service::ServiceSupervisor;
+    use crate::services::status::StatusService;
+    use crate::services::tunnel::{ProtectionOps, TunnelController, TunnelDeps};
+
+    let temp = TempDirGuard::new("lark-ks-reinstall");
+    let dummy_exe = temp.path.join("example.exe");
+    std::fs::write(&dummy_exe, b"MZ").unwrap();
+
+    let storage = PortableStorage::from_dir(temp.path.clone());
+    storage
+        .save_app_rules(&[make_app_rule(
+            "ks-app",
+            &dummy_exe.to_string_lossy(),
+            true,
+            true,
+            false,
+            false,
+        )])
+        .unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\lark-test-ks-reinstall-{}", Uuid::new_v4());
+    let service_client = ServiceClient::with_pipe_name(pipe_name.clone());
+    let (config_store, warnings) = ConfigStore::new(storage);
+    assert!(warnings.is_empty());
+    let config_store = Arc::new(config_store);
+    let live = Arc::new(LiveRuntime::new(Vec::new()));
+    let mihomo_version_cache = Arc::new(MihomoVersionCache::new());
+    let service_supervisor = Arc::new(ServiceSupervisor::new(service_client.clone()));
+    let modules = Arc::new(ModuleRegistry::new());
+    let event_sink = Arc::new(EventSinkSlot::new());
+    let status = Arc::new(StatusService::new(
+        Arc::clone(&config_store),
+        Arc::clone(&live),
+        Arc::clone(&mihomo_version_cache),
+        Arc::clone(&service_supervisor),
+        Arc::clone(&modules),
+        Arc::clone(&event_sink),
+    ));
+    let protection = ProtectionOps::new(service_client);
+    let controller = TunnelController::new(TunnelDeps {
+        config: Arc::clone(&config_store),
+        live: Arc::clone(&live),
+        mihomo_version_cache,
+        service_supervisor,
+        modules,
+        status,
+        event_sink,
+        protection,
+    });
+
+    // No pipe server running yet: disconnected reconcile records a Kill-Switch failure warning.
+    controller.reconcile_disconnected_kill_switch().await;
+    let initial = live.snapshot_for_status().await;
+    assert_eq!(initial.connection_state, ConnectionState::Disconnected);
+    assert!(!initial.kill_switch_blocked);
+    assert!(initial
+        .runtime_warnings
+        .iter()
+        .any(|w| matches!(w, Warning::KillSwitchEngageFailed { .. })));
+
+    // Also simulate a stale idle Error phase (e.g. unauthorized caller from a prior service bind).
+    live.begin_connect().await;
+    live.rollback_shield_failure(
+        AppErrorPayload::ServiceUnauthorizedCaller,
+        false,
+        Some(Warning::KillSwitchEngageFailed {
+            detail: "unauthorized caller".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(live.connection_state().await, ConnectionState::Error);
+
+    let pipe_w = to_wide_null(&pipe_name);
+    // SAFETY: `pipe_w` is NUL-terminated UTF-16 and all parameters match Win32 docs.
+    let pipe_handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            65536,
+            65536,
+            0,
+            None,
+        )
+    };
+    assert!(
+        pipe_handle != INVALID_HANDLE_VALUE && !pipe_handle.is_invalid(),
+        "CreateNamedPipeW failed"
+    );
+    let raw_handle = pipe_handle.0 as usize;
+    let server = std::thread::spawn(move || {
+        let h = HANDLE(raw_handle as *mut c_void);
+        let _guard = HandleGuard(h);
+        // SAFETY: `h` is a valid pipe handle owned by `_guard`.
+        let connected = match unsafe { ConnectNamedPipe(h, None) } {
+            Ok(()) => true,
+            Err(_) => {
+                // SAFETY: Retrieving thread-local last error immediately after failure.
+                unsafe { GetLastError() == ERROR_PIPE_CONNECTED }
+            }
+        };
+        if !connected {
+            return false;
+        }
+        let mut buf = [0u8; 65536];
+        let mut read = 0u32;
+        // SAFETY: `h` is connected and `buf` is valid writable memory.
+        let _ = unsafe { ReadFile(h, Some(&mut buf), Some(&mut read), None) };
+        let req_text = String::from_utf8_lossy(&buf[..read as usize]).into_owned();
+        let resp = ServiceResponse::Ok {
+            message: "engaged".to_string(),
+        };
+        if let Ok(bytes) = encode_message(&resp) {
+            let mut written = 0u32;
+            // SAFETY: `h` is connected and `bytes` is a valid readable slice.
+            let _ = unsafe { WriteFile(h, Some(&bytes), Some(&mut written), None) };
+            // SAFETY: `h` is a valid pipe handle.
+            let _ = unsafe { FlushFileBuffers(h) };
+        }
+        // SAFETY: `h` is a valid pipe handle.
+        let _ = unsafe { DisconnectNamedPipe(h) };
+        read > 0 && req_text.contains("setKillSwitchState")
+    });
+
+    controller.reconcile_after_service_install(true).await;
+
+    let handled = server.join().expect("pipe server thread panicked");
+    assert!(handled, "expected SetKillSwitchState request on test pipe");
+
+    let recovered = live.snapshot_for_status().await;
+    assert_eq!(recovered.connection_state, ConnectionState::Disconnected);
+    assert!(recovered.kill_switch_blocked);
+    assert_eq!(recovered.last_error, None);
+    assert!(!recovered
+        .runtime_warnings
+        .iter()
+        .any(|w| matches!(w, Warning::KillSwitchEngageFailed { .. })));
+}

@@ -506,3 +506,52 @@ fn collect_session_warnings_is_deterministic_across_all_phases() {
     let (error_phase, _) = disconnected.fail(sample_error("boom"), false, None);
     assert_eq!(error_phase.collect_session_warnings(), vec![target_warning]);
 }
+
+#[test]
+fn needs_service_recovery_detects_degraded_kill_switch_warning_and_dns_service_outage() {
+    let disconnected: TunnelPhase<()> = TunnelPhase::default();
+    assert!(!disconnected.needs_service_recovery());
+
+    let (error_phase, _) = TunnelPhase::<()>::default().fail(sample_error("boom"), false, None);
+    assert!(!error_phase.needs_service_recovery());
+
+    let (connecting, _) = TunnelPhase::<()>::default().begin_connect();
+    assert!(!connecting.needs_service_recovery());
+
+    let healthy_disabled = TunnelPhase::Active(Box::new(sample_session("p1", SessionHealth::Healthy)));
+    assert!(!healthy_disabled.needs_service_recovery());
+
+    let mut upstream_down = sample_session("p1", SessionHealth::Healthy);
+    upstream_down.protected_dns = ProtectedDnsState::Active { upstream_down: true };
+    assert!(!TunnelPhase::Active(Box::new(upstream_down)).needs_service_recovery());
+
+    let mut port_busy = sample_session("p1", SessionHealth::Healthy);
+    port_busy.protected_dns = ProtectedDnsState::FailedToStart {
+        warning: Some(Warning::ProtectedDnsPortBusy {
+            protocol: "UDP".to_string(),
+            owner: None,
+        }),
+    };
+    assert!(!TunnelPhase::Active(Box::new(port_busy)).needs_service_recovery());
+
+    let degraded = TunnelPhase::Active(Box::new(sample_session(
+        "p1",
+        SessionHealth::Degraded {
+            reason: DegradedReason::InterceptorDown { driver_running: false },
+            kill_switch_blocked: true,
+        },
+    )));
+    assert!(degraded.needs_service_recovery());
+
+    let mut ks_warning = sample_session("p1", SessionHealth::Healthy);
+    ks_warning.kill_switch_warning = Some(Warning::KillSwitchEngageFailed {
+        detail: "service unavailable".to_string(),
+    });
+    assert!(TunnelPhase::Active(Box::new(ks_warning)).needs_service_recovery());
+
+    let mut dns_unavailable = sample_session("p1", SessionHealth::Healthy);
+    dns_unavailable.protected_dns = ProtectedDnsState::FailedToStart {
+        warning: Some(Warning::ProtectedDnsServiceUnavailable),
+    };
+    assert!(TunnelPhase::Active(Box::new(dns_unavailable)).needs_service_recovery());
+}

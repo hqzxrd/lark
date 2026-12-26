@@ -217,6 +217,28 @@ impl TunnelController {
         self.shield.reconcile_disconnected_locked().await;
     }
 
+    /// Reconciles disconnected Kill-Switch state (clearing stale startup/service warnings
+    /// and re-engaging fail-closed rules) or recovers a degraded/service-blocked active session
+    /// after `lark-service` is installed or reinstalled.
+    pub async fn reconcile_after_service_install(&self, service_connected: bool) {
+        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
+        if !self.shared.live.is_active().await {
+            self.reload_gate.cancel_pending();
+            self.shield.reconcile_disconnected_locked().await;
+            if service_connected {
+                self.shared.live.clear_idle_error().await;
+            }
+            return;
+        }
+        if service_connected && self.shared.live.needs_service_recovery().await {
+            self.reload_gate.cancel_pending();
+            if let Err(err) = self.reconciler.reconcile_locked(TransitionTrigger::Connect).await {
+                warn!("Post-service-install tunnel recovery warning: {err}");
+            }
+            self.shared.status.emit_applying(false).await;
+        }
+    }
+
     pub async fn pause_for_component_upgrade(&self, kind: UpgradePauseKind) -> AppResult<UpgradeSessionPause> {
         self.upgrader.pause_for_component_upgrade(kind).await
     }

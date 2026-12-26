@@ -154,6 +154,10 @@ impl LiveRuntime {
         self.connection_state().await.is_active()
     }
 
+    pub(crate) async fn needs_service_recovery(&self) -> bool {
+        self.inner.read().await.phase.needs_service_recovery()
+    }
+
     pub(crate) async fn is_active_session_for(&self, profile_id: &ProfileId) -> bool {
         let inner = self.inner.read().await;
         inner.phase.connection_state().is_active()

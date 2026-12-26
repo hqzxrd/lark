@@ -29,6 +29,7 @@ export interface UiSnapshot {
 }
 
 const SERVERS_LATENCY_STALE_MS = 30_000;
+const STATUS_FOCUS_REFRESH_MIN_INTERVAL_MS = 5_000;
 
 function resolveThemeMode(theme: ThemeMode): "dark" | "light" {
   if (theme !== "system") return theme;
@@ -121,6 +122,7 @@ export class AppRuntime {
 
     const stopTheme = this.attachThemeSync();
     const stopServiceSync = this.attachServiceStatusSync();
+    const stopFocusRefresh = this.attachWindowFocusStatusRefresh(isActive);
     const stopEvents = this.subscribeEvents(isActive);
 
     this.service.startPolling(() => {
@@ -133,6 +135,7 @@ export class AppRuntime {
     return () => {
       stopped = true;
       stopEvents();
+      stopFocusRefresh();
       stopServiceSync();
       stopTheme();
       this.service.stopPolling();
@@ -238,6 +241,38 @@ export class AppRuntime {
     return () => {
       unsubscribeStatus();
       unsubscribeUi();
+    };
+  }
+
+  private attachWindowFocusStatusRefresh(isActive: () => boolean): () => void {
+    if (typeof window === "undefined" || typeof document === "undefined") {
+      return () => {};
+    }
+    let lastRefreshedAt = 0;
+    const refreshIfReady = () => {
+      if (!isActive() || document.visibilityState === "hidden") return;
+      const snap = this.status.getSnapshot();
+      if (
+        this.ui.getSnapshot().loading ||
+        snap.togglingVpn ||
+        snap.vpnAction !== null ||
+        snap.switchingProfileId !== null ||
+        snap.status.state === "connecting"
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastRefreshedAt < STATUS_FOCUS_REFRESH_MIN_INTERVAL_MS) return;
+      lastRefreshedAt = now;
+      void this.status.refresh().catch(() => {
+        // Non-critical background sync.
+      });
+    };
+    window.addEventListener("focus", refreshIfReady);
+    document.addEventListener("visibilitychange", refreshIfReady);
+    return () => {
+      window.removeEventListener("focus", refreshIfReady);
+      document.removeEventListener("visibilitychange", refreshIfReady);
     };
   }
 

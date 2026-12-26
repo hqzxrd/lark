@@ -82,7 +82,7 @@ export function formatWarning(warning: Warning): FormattedWarning {
         severity,
         title: `Включён системный прокси Windows (${warning.proxyServer})`,
         detail:
-          "Глобальный системный прокси (например, от v2rayN) перехватывает браузеры и Electron-приложения в обход per-app режима Lark и может конфликтовать с портом 10808.",
+          "Глобальный системный прокси (например, от v2rayN) перехватывает браузеры и Electron-приложения в обход per-app режима Lark. Для приложений с Kill-Switch порт 10808 намеренно блокируется WFP — отключите системный прокси или используйте строгий порт 10809.",
       };
     case "WINDOWS_UDP_OFFLOAD_ENABLED":
       return {

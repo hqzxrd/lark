@@ -15,6 +15,10 @@ pub async fn get_service_status(state: State<'_, AppState>) -> AppResult<Service
 pub async fn install_service(state: State<'_, AppState>) -> AppResult<ServiceStatus> {
     let settings = state.config.store().settings().await;
     let status = state.service.install_service(&settings).await?;
+    state
+        .tunnel
+        .reconcile_after_service_install(status.pipe_connected)
+        .await;
     let _ = state.status.emit_status().await;
     Ok(status)
 }
@@ -23,6 +27,7 @@ pub async fn install_service(state: State<'_, AppState>) -> AppResult<ServiceSta
 pub async fn uninstall_service(state: State<'_, AppState>) -> AppResult<ServiceStatus> {
     let settings = state.config.store().settings().await;
     let status = state.service.uninstall_service(&settings).await?;
+    state.tunnel.reconcile_disconnected_kill_switch().await;
     let _ = state.status.emit_status().await;
     Ok(status)
 }
