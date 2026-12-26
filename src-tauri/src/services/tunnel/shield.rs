@@ -1,19 +1,16 @@
-//! Fail-closed Kill-Switch shield engagement, interceptor apply, disconnect, and error rollback.
-//!
-//! Keeps dynamic WFP protection, interceptor activation/degradation, and handle teardown ordering
-//! (Protected DNS NRPT released before stopping `mihomo`) in one cohesive module.
+//! Kill-Switch stays fail-closed across shield failures and interceptor degradation.
 
 use lark_core::diagnostics::{AppErrorPayload, Warning};
 use lark_core::error::{AppError, AppResult};
-use lark_core::models::{AppRule, AppSettings, ConnectionState, RuntimeStatus};
+use lark_core::models::{ConnectionState, RuntimeStatus};
 use lark_core::session::{DegradedReason, SessionHealth, ShieldState, TeardownTrigger};
 use tracing::warn;
 
 use crate::infra::interceptor::InterceptorState;
 use crate::modules::ModuleHooksSnapshot;
 use crate::services::config::SessionInputs;
+use crate::services::tunnel::controller::TunnelController;
 use crate::services::tunnel::protection::{DisconnectedKillSwitchMode, ProtectionOps};
-use crate::services::tunnel::shared::TunnelShared;
 use crate::services::tunnel::state::{BeginConnectOutcome, SessionPorts};
 use crate::services::tunnel::teardown::run_teardown;
 use crate::services::tunnel::watchdog;
@@ -59,17 +56,7 @@ pub(super) struct InterceptorApplyOutcome {
     pub(super) last_error: Option<AppErrorPayload>,
 }
 
-/// Coordinates fail-closed Kill-Switch shielding, interceptor apply, disconnect, and teardown.
-#[derive(Clone)]
-pub(super) struct ShieldCoordinator {
-    shared: TunnelShared,
-}
-
-impl ShieldCoordinator {
-    pub(super) fn new(shared: TunnelShared) -> Self {
-        Self { shared }
-    }
-
+impl TunnelController {
     pub(super) async fn respawn_watchdog(&self, initially_degraded: bool) {
         let handle = watchdog::spawn_watchdog(self.shared.clone(), initially_degraded);
         self.shared.live.replace_watchdog(handle).await;
@@ -173,13 +160,14 @@ impl ShieldCoordinator {
 
     pub(super) async fn apply_and_reconcile(
         &self,
-        app_rules: &[AppRule],
-        settings: &AppSettings,
+        inputs: &SessionInputs,
         module_hooks: &ModuleHooksSnapshot,
         ports: &SessionPorts,
         shield: ShieldState,
         mode: InterceptorApplyMode,
     ) -> InterceptorApplyOutcome {
+        let app_rules = &inputs.app_rules;
+        let settings = &inputs.settings;
         let has_enabled_apps = app_rules.iter().any(|rule| rule.enabled);
         let shield_active = shield.is_any_engaged();
 
@@ -257,14 +245,7 @@ impl ShieldCoordinator {
             }
             Ok(state) => {
                 if shield.transient_shield_engaged {
-                    let has_kill_switch = ProtectionOps::has_kill_switch_rules(app_rules);
-                    self.drop_transient_shield_preserving_kill_switch(
-                        has_kill_switch,
-                        app_rules,
-                        settings,
-                        module_hooks,
-                    )
-                    .await;
+                    self.reconcile_transient_shield(inputs, module_hooks).await;
                 }
                 let error_payload = if !state.driver_running {
                     AppErrorPayload::NdisrdNotActive
@@ -289,14 +270,7 @@ impl ShieldCoordinator {
                     warn!("Per-app interceptor activation degraded: {err}");
                 }
                 if shield.transient_shield_engaged {
-                    let has_kill_switch = ProtectionOps::has_kill_switch_rules(app_rules);
-                    self.drop_transient_shield_preserving_kill_switch(
-                        has_kill_switch,
-                        app_rules,
-                        settings,
-                        module_hooks,
-                    )
-                    .await;
+                    self.reconcile_transient_shield(inputs, module_hooks).await;
                 }
                 InterceptorApplyOutcome {
                     health: SessionHealth::Degraded {
@@ -310,14 +284,10 @@ impl ShieldCoordinator {
         }
     }
 
-    async fn drop_transient_shield_preserving_kill_switch(
-        &self,
-        has_kill_switch: bool,
-        app_rules: &[AppRule],
-        settings: &AppSettings,
-        module_hooks: &ModuleHooksSnapshot,
-    ) {
-        let result = if has_kill_switch {
+    async fn reconcile_transient_shield(&self, inputs: &SessionInputs, module_hooks: &ModuleHooksSnapshot) {
+        let app_rules = &inputs.app_rules;
+        let settings = &inputs.settings;
+        let result = if ProtectionOps::has_kill_switch_rules(app_rules) {
             self.shared
                 .protection
                 .engage_block(app_rules, settings, module_hooks)

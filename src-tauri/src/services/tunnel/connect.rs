@@ -1,13 +1,8 @@
-//! Cold tunnel launch and shared session commit tail (`finalize_session_tail`).
-//!
-//! Resolves `mihomo`, allocates ports, spawns live streams, engages pre-connect protection,
-//! and commits both cold connects and hot-reloads into `LiveRuntime`.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lark_core::config_generator::{GeneratedMihomoConfig, ProtectedDnsMode};
+use lark_core::config_generator::ProtectedDnsMode;
 use lark_core::diagnostics::Warning;
 use lark_core::error::{AppError, AppResult};
 use lark_core::models::ids::ProfileId;
@@ -19,36 +14,24 @@ use lark_core::session::{
 use tracing::{info, warn};
 
 use crate::infra::interceptor::InterceptorState;
-use crate::infra::mihomo::{MihomoClient, MihomoProcess};
 use crate::services::blocking::run_blocking;
 use crate::services::config::{probe_mihomo_binary_version, SessionInputs};
 use crate::services::tunnel::adapters::{
     collect_hooks_and_adapters, compute_signatures, validate_profile_with_modules, PhysicalBindingLogMode,
     ResolvedSessionHooks,
 };
+use crate::services::tunnel::controller::TunnelController;
 use crate::services::tunnel::latency;
 use crate::services::tunnel::mihomo_session::{
     allocate_session_ports, clear_stale_loopback_system_proxy, generate_session_config, launch_mihomo,
     resolve_mihomo_binary_async, spawn_live_streams, stop_mihomo_handles, sync_and_detect_runtime_geodb,
-    verify_connect_proxy_ports_free, MihomoLaunchSpec,
+    verify_connect_proxy_ports_free,
 };
 use crate::services::tunnel::protected_dns::{activate_protected_dns_nrpt, preflight_protected_dns};
 use crate::services::tunnel::protection::ProtectionOps;
-use crate::services::tunnel::shared::TunnelShared;
-use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome, ShieldCoordinator};
+use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome};
 use crate::services::tunnel::state::{ActiveSessionHandles, HotReloadCommit, SessionPorts};
 use crate::services::tunnel::teardown::run_teardown;
-
-struct LaunchedColdSession {
-    binary_path: PathBuf,
-    probed_version: Option<(String, bool)>,
-    ports: SessionPorts,
-    process: MihomoProcess,
-    client: MihomoClient,
-    applied_config: GeneratedMihomoConfig,
-    enable_protected_dns: bool,
-    initial_dns_warning: Option<Warning>,
-}
 
 pub(super) enum SessionCommitKind {
     ColdConnect {
@@ -64,18 +47,7 @@ pub(super) enum SessionCommitKind {
     },
 }
 
-/// Coordinates cold `mihomo` tunnel launches and the shared post-apply commit tail.
-#[derive(Clone)]
-pub(super) struct SessionLauncher {
-    shared: TunnelShared,
-    shield: ShieldCoordinator,
-}
-
-impl SessionLauncher {
-    pub(super) fn new(shared: TunnelShared, shield: ShieldCoordinator) -> Self {
-        Self { shared, shield }
-    }
-
+impl TunnelController {
     pub(super) async fn cold_connect_locked(
         &self,
         inputs: SessionInputs,
@@ -92,26 +64,18 @@ impl SessionLauncher {
         )
         .await
         {
-            self.shield
-                .record_connect_error(&err, true, previous_protected_dns, initial_shield)
+            self.record_connect_error(&err, true, previous_protected_dns, initial_shield)
                 .await;
             return Err(err);
         }
 
-        let resolved_hooks = collect_hooks_and_adapters(
-            &self.shared.modules,
-            &inputs.settings,
-            &inputs.profile,
-            &inputs.app_rules,
-            PhysicalBindingLogMode::LogSummary,
-        )
-        .await;
+        let resolved_hooks =
+            collect_hooks_and_adapters(&self.shared.modules, &inputs, PhysicalBindingLogMode::LogSummary).await;
 
         let begin = self.shared.live.begin_connect().await;
         self.shared.status.emit_transition_status().await;
 
         let shield = self
-            .shield
             .engage_pre_connect(
                 &inputs,
                 begin,
@@ -121,7 +85,7 @@ impl SessionLauncher {
             )
             .await?;
 
-        // Detach and tear down any prior active session cleanly before launching a fresh instance.
+        // Keep the new shield engaged while previous session handles are torn down.
         let detached_previous = self.shared.live.detach_previous_for_restart().await;
         run_teardown(
             &self.shared,
@@ -134,26 +98,57 @@ impl SessionLauncher {
         )
         .await;
 
-        let launched = match self.launch_cold_session(&inputs, &resolved_hooks).await {
-            Ok(launched) => launched,
+        match self.launch_cold_session(inputs, resolved_hooks, shield).await {
+            Ok(status) => Ok(status),
             Err(err) => {
-                // Single fail-closed rollback boundary for every pre-launch/spawn failure;
+                // Every pre-launch/spawn failure crosses one fail-closed rollback boundary;
                 // `previous_protected_dns` is already cleared by the teardown above.
-                self.shield.record_connect_error(&err, true, false, shield).await;
-                return Err(err);
+                self.record_connect_error(&err, true, false, shield).await;
+                Err(err)
             }
-        };
+        }
+    }
 
-        let LaunchedColdSession {
-            binary_path,
-            probed_version,
-            ports,
-            process,
-            client,
-            applied_config,
-            enable_protected_dns,
-            initial_dns_warning,
-        } = launched;
+    async fn launch_cold_session(
+        &self,
+        inputs: SessionInputs,
+        resolved_hooks: ResolvedSessionHooks,
+        shield: ShieldState,
+    ) -> AppResult<RuntimeStatus> {
+        verify_connect_proxy_ports_free(&inputs.settings).await?;
+
+        let (enable_protected_dns, initial_dns_warning) =
+            preflight_protected_dns(self.shared.service_supervisor.client(), inputs.settings.protected_dns).await;
+        clear_stale_loopback_system_proxy().await;
+
+        let binary_path = resolve_mihomo_binary_async(&inputs.settings, self.shared.config.storage()).await?;
+        let probed_version = self.resolve_mihomo_version_cached(&binary_path).await;
+        let ports = self.allocate_ports(&inputs.settings).await?;
+
+        let geo_db_status = sync_and_detect_runtime_geodb(self.shared.config.storage(), &binary_path).await;
+        let protected_dns_mode = ProtectedDnsMode::from_enabled(enable_protected_dns);
+        let generated = generate_session_config(
+            &inputs,
+            &resolved_hooks.module_hooks,
+            &ports,
+            geo_db_status,
+            protected_dns_mode,
+            &inputs.profiles,
+        )?;
+
+        let (process, client, applied_config) =
+            launch_mihomo(self.shared.config.storage(), &binary_path, &ports, generated, || {
+                generate_session_config(
+                    &inputs,
+                    &resolved_hooks.module_hooks,
+                    &ports,
+                    geo_db_status,
+                    protected_dns_mode,
+                    &[],
+                )
+                .ok()
+            })
+            .await?;
 
         info!(
             "mihomo core ready (version {}, profile '{}', API port {})",
@@ -187,10 +182,8 @@ impl SessionLauncher {
         };
 
         let apply_outcome = self
-            .shield
             .apply_and_reconcile(
-                &inputs.app_rules,
-                &inputs.settings,
+                &inputs,
                 &resolved_hooks.module_hooks,
                 &ports,
                 shield,
@@ -236,59 +229,6 @@ impl SessionLauncher {
         Ok(status)
     }
 
-    async fn launch_cold_session(
-        &self,
-        inputs: &SessionInputs,
-        resolved_hooks: &ResolvedSessionHooks,
-    ) -> AppResult<LaunchedColdSession> {
-        verify_connect_proxy_ports_free(&inputs.settings).await?;
-
-        let (enable_protected_dns, initial_dns_warning) =
-            preflight_protected_dns(self.shared.service_supervisor.client(), inputs.settings.protected_dns).await;
-        clear_stale_loopback_system_proxy().await;
-
-        let binary_path = resolve_mihomo_binary_async(&inputs.settings, self.shared.config.storage()).await?;
-        let probed_version = self.resolve_mihomo_version_cached(&binary_path).await;
-        let ports = self.allocate_ports(&inputs.settings).await?;
-
-        let geo_db_status = sync_and_detect_runtime_geodb(self.shared.config.storage(), &binary_path).await;
-        let protected_dns_mode = ProtectedDnsMode::from_enabled(enable_protected_dns);
-        let generated = generate_session_config(
-            inputs,
-            &resolved_hooks.module_hooks,
-            &ports,
-            geo_db_status,
-            protected_dns_mode,
-            &inputs.profiles,
-        )?;
-
-        let (process, client, applied_config) = launch_mihomo(
-            MihomoLaunchSpec {
-                storage: self.shared.config.storage(),
-                inputs,
-                module_hooks: &resolved_hooks.module_hooks,
-                binary_path: &binary_path,
-                ports: &ports,
-                geo_db_status,
-                protected_dns_mode,
-            },
-            generated,
-        )
-        .await?;
-
-        Ok(LaunchedColdSession {
-            binary_path,
-            probed_version,
-            ports,
-            process,
-            client,
-            applied_config,
-            enable_protected_dns,
-            initial_dns_warning,
-        })
-    }
-
-    /// Unified post-apply commit step shared by cold connect and hot-reload.
     pub(super) async fn finalize_session_tail(
         &self,
         inputs: SessionInputs,
@@ -405,7 +345,7 @@ impl SessionLauncher {
         };
 
         if spawn_watchdog_flag {
-            self.shield.respawn_watchdog(has_enabled_apps && is_degraded).await;
+            self.respawn_watchdog(has_enabled_apps && is_degraded).await;
         }
         if spawn_poller_flag {
             let poller = latency::spawn_latency_poller(self.shared.clone(), profile_id, sibling_profile_ids);

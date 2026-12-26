@@ -1,7 +1,5 @@
-//! Transactional pause and resume helpers for in-place component binary upgrades.
-//!
-//! Holds `TunnelController::lifecycle_lock` across `mihomo` or `ProxiFyre` binary swaps and
-//! engages Kill-Switch fail-closed before stopping the targeted component.
+//! The pause token holds `lifecycle_lock` across component binary swaps so no transition can
+//! interleave with teardown and resume.
 
 use std::sync::Arc;
 
@@ -10,14 +8,10 @@ use lark_core::models::{AppSettings, ConnectionState};
 use lark_core::session::{ShieldState, TeardownTrigger};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::services::tunnel::connect::SessionLauncher;
+use crate::services::tunnel::controller::TunnelController;
 use crate::services::tunnel::protection::ProtectionOps;
-use crate::services::tunnel::reload_gate::ReloadGate;
-use crate::services::tunnel::shared::TunnelShared;
-use crate::services::tunnel::shield::ShieldCoordinator;
 use crate::services::tunnel::teardown::{run_teardown, TeardownResult};
 
-/// Component whose upgrade requires pausing live tunnel supervision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradePauseKind {
     Mihomo,
@@ -36,33 +30,9 @@ pub struct UpgradeSessionPause {
     _lifecycle_guard: OwnedMutexGuard<()>,
 }
 
-/// Coordinates transactional pause and resume around in-place binary upgrades.
-#[derive(Clone)]
-pub(super) struct UpgradeCoordinator {
-    shared: TunnelShared,
-    shield: ShieldCoordinator,
-    launcher: SessionLauncher,
-    reload_gate: ReloadGate,
-}
-
-impl UpgradeCoordinator {
-    pub(super) fn new(
-        shared: TunnelShared,
-        shield: ShieldCoordinator,
-        launcher: SessionLauncher,
-        reload_gate: ReloadGate,
-    ) -> Self {
-        Self {
-            shared,
-            shield,
-            launcher,
-            reload_gate,
-        }
-    }
-
-    /// Acquires `lifecycle_lock`, pauses watchdog, engages Kill-Switch fail-closed, and stops
-    /// the targeted component before an in-place upgrade runs.
-    pub(super) async fn pause_for_component_upgrade(&self, kind: UpgradePauseKind) -> AppResult<UpgradeSessionPause> {
+impl TunnelController {
+    /// Kill-Switch is engaged before stopping the targeted component; a failure aborts the pause.
+    pub async fn pause_for_component_upgrade(&self, kind: UpgradePauseKind) -> AppResult<UpgradeSessionPause> {
         self.reload_gate.cancel_pending();
         let lifecycle_guard = Arc::clone(&self.shared.lifecycle_lock).lock_owned().await;
         self.shared.live.abort_watchdog().await;
@@ -100,7 +70,7 @@ impl UpgradeCoordinator {
         .await
         {
             if was_active {
-                self.shield.respawn_watchdog(has_enabled_apps && was_degraded).await;
+                self.respawn_watchdog(has_enabled_apps && was_degraded).await;
             }
             return Err(err);
         }
@@ -116,9 +86,8 @@ impl UpgradeCoordinator {
         })
     }
 
-    /// Completes a transactional component upgrade pause, reconnecting active sessions or
-    /// reconciling disconnected Kill-Switch state before releasing `lifecycle_lock`.
-    pub(super) async fn resume_after_component_upgrade(&self, pause: UpgradeSessionPause) -> AppResult<bool> {
+    /// Reconnects or reconciles Kill-Switch before releasing the pause token's `lifecycle_lock`.
+    pub async fn resume_after_component_upgrade(&self, pause: UpgradeSessionPause) -> AppResult<bool> {
         let UpgradeSessionPause {
             kind,
             was_active,
@@ -138,13 +107,11 @@ impl UpgradeCoordinator {
             UpgradePauseKind::Mihomo => {
                 if was_active {
                     let inputs = self.shared.config.resolve_connect_inputs().await?;
-                    self.launcher
-                        .cold_connect_locked(inputs, ShieldState::default())
-                        .await?;
+                    self.cold_connect_locked(inputs, ShieldState::default()).await?;
                     true
                 } else {
                     if !had_kill_switch {
-                        self.shield.reconcile_disconnected_locked().await;
+                        self.reconcile_disconnected_locked().await;
                     }
                     self.shared.status.emit_status().await;
                     false
@@ -153,17 +120,15 @@ impl UpgradeCoordinator {
             UpgradePauseKind::Proxifyre => {
                 if was_active && (has_enabled_apps || !self.shared.live.is_running_and_alive().await) {
                     let inputs = self.shared.config.resolve_connect_inputs().await?;
-                    self.launcher
-                        .cold_connect_locked(inputs, ShieldState::default())
-                        .await?;
+                    self.cold_connect_locked(inputs, ShieldState::default()).await?;
                     true
                 } else if was_active {
-                    self.shield.respawn_watchdog(was_degraded).await;
+                    self.respawn_watchdog(was_degraded).await;
                     self.shared.status.emit_status().await;
                     false
                 } else {
                     if !had_kill_switch {
-                        self.shield.reconcile_disconnected_locked().await;
+                        self.reconcile_disconnected_locked().await;
                     }
                     self.shared.status.emit_status().await;
                     false

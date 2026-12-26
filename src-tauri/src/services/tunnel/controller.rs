@@ -1,9 +1,4 @@
-//! Serialized VPN tunnel lifecycle controller driven by `lark_core::session::plan_transition`.
-//!
-//! Owns the public lifecycle API, background reload debouncing, and the network adapter watcher;
-//! delegates fail-closed shielding, cold launch, transition planning, and transactional upgrade
-//! pauses to dedicated coordinator structs (`ShieldCoordinator`, `SessionLauncher`,
-//! `ReconcileCoordinator`, `UpgradeCoordinator`).
+//! Serialized tunnel lifecycle driven by `lark_core::session::plan_transition`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -23,21 +18,16 @@ use crate::services::events::{EventSinkSlot, RuntimeEventSink};
 use crate::services::service::ServiceSupervisor;
 use crate::services::status::StatusService;
 use crate::services::tunnel::adapters::probe_network_adapters;
-use crate::services::tunnel::connect::SessionLauncher;
 use crate::services::tunnel::latency;
 use crate::services::tunnel::protection::ProtectionOps;
-use crate::services::tunnel::reconcile::ReconcileCoordinator;
 use crate::services::tunnel::reload_gate::ReloadGate;
 use crate::services::tunnel::shared::TunnelShared;
-use crate::services::tunnel::shield::ShieldCoordinator;
 use crate::services::tunnel::state::LiveRuntime;
 use crate::services::tunnel::teardown::run_teardown;
-use crate::services::tunnel::upgrade::{UpgradeCoordinator, UpgradePauseKind, UpgradeSessionPause};
 use crate::sync::{MutexExt, RwLockExt};
 
 const DEBOUNCE_HOT_RELOAD_MS: u64 = 150;
 
-/// Dependencies injected into [`TunnelController::new`].
 pub(crate) struct TunnelDeps {
     pub config: Arc<ConfigStore>,
     pub live: Arc<LiveRuntime>,
@@ -56,38 +46,23 @@ pub enum IdleKillSwitchPolicy {
     Skip,
 }
 
-/// Orchestrates all VPN tunnel transitions under a single async lifecycle mutex.
 pub struct TunnelController {
     weak_self: Weak<Self>,
-    shared: TunnelShared,
-    shield: ShieldCoordinator,
-    reconciler: ReconcileCoordinator,
-    upgrader: UpgradeCoordinator,
-    reload_gate: ReloadGate,
+    pub(super) shared: TunnelShared,
+    pub(super) reload_gate: ReloadGate,
     network_watcher: StdMutex<Option<NetworkChangeWatcher>>,
 }
 
 impl TunnelController {
     pub(crate) fn new(deps: TunnelDeps) -> Arc<Self> {
-        let shared = TunnelShared::new(deps);
-        let shield = ShieldCoordinator::new(shared.clone());
-        let launcher = SessionLauncher::new(shared.clone(), shield.clone());
-        let reconciler = ReconcileCoordinator::new(shared.clone(), shield.clone(), launcher.clone());
-        let reload_gate = ReloadGate::new();
-        let upgrader = UpgradeCoordinator::new(shared.clone(), shield.clone(), launcher, reload_gate.clone());
         Arc::new_cyclic(|weak| Self {
             weak_self: weak.clone(),
-            shared,
-            shield,
-            reconciler,
-            upgrader,
-            reload_gate,
+            shared: TunnelShared::new(deps),
+            reload_gate: ReloadGate::new(),
             network_watcher: StdMutex::new(None),
         })
     }
 
-    /// Registers the shell event sink, starts the network adapter watcher, probes the initial
-    /// `mihomo` version, reconciles startup Kill-Switch rules, and emits initial status.
     pub async fn attach_event_sink(self: &Arc<Self>, sink: Arc<dyn RuntimeEventSink>) {
         self.shared.capture_current_runtime_handle();
         self.shared.event_sink.set(sink).await;
@@ -104,7 +79,7 @@ impl TunnelController {
     pub async fn connect(self: &Arc<Self>) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
         let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        let result = self.reconciler.reconcile_locked(TransitionTrigger::Connect).await;
+        let result = self.reconcile_locked(TransitionTrigger::Connect).await;
         self.shared.status.emit_applying(false).await;
         result
     }
@@ -112,13 +87,13 @@ impl TunnelController {
     pub async fn disconnect(&self) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
         let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        self.shield.disconnect_locked(None).await
+        self.disconnect_locked(None).await
     }
 
     pub async fn switch_profile(self: &Arc<Self>, profile_id: &ProfileId) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
         let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        let result = self.reconciler.switch_profile_locked(profile_id).await;
+        let result = self.switch_profile_locked(profile_id).await;
         self.shared.status.emit_applying(false).await;
         result
     }
@@ -188,7 +163,7 @@ impl TunnelController {
         if !self.shared.live.is_active().await {
             return Ok(false);
         }
-        self.reconciler.reconcile_locked(trigger).await?;
+        self.reconcile_locked(trigger).await?;
         Ok(true)
     }
 
@@ -202,7 +177,7 @@ impl TunnelController {
                 return;
             }
             warn!("Module triggered safety disconnect: {reason}");
-            if let Err(err) = this.shield.disconnect_locked(Some(reason)).await {
+            if let Err(err) = this.disconnect_locked(Some(reason)).await {
                 warn!("Module safety disconnect error: {err}");
             }
         });
@@ -214,7 +189,7 @@ impl TunnelController {
 
     pub async fn reconcile_disconnected_kill_switch(&self) {
         let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        self.shield.reconcile_disconnected_locked().await;
+        self.reconcile_disconnected_locked().await;
     }
 
     /// Reconciles disconnected Kill-Switch state (clearing stale startup/service warnings
@@ -224,7 +199,7 @@ impl TunnelController {
         let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
         if !self.shared.live.is_active().await {
             self.reload_gate.cancel_pending();
-            self.shield.reconcile_disconnected_locked().await;
+            self.reconcile_disconnected_locked().await;
             if service_connected {
                 self.shared.live.clear_idle_error().await;
             }
@@ -232,19 +207,11 @@ impl TunnelController {
         }
         if service_connected && self.shared.live.needs_service_recovery().await {
             self.reload_gate.cancel_pending();
-            if let Err(err) = self.reconciler.reconcile_locked(TransitionTrigger::Connect).await {
+            if let Err(err) = self.reconcile_locked(TransitionTrigger::Connect).await {
                 warn!("Post-service-install tunnel recovery warning: {err}");
             }
             self.shared.status.emit_applying(false).await;
         }
-    }
-
-    pub async fn pause_for_component_upgrade(&self, kind: UpgradePauseKind) -> AppResult<UpgradeSessionPause> {
-        self.upgrader.pause_for_component_upgrade(kind).await
-    }
-
-    pub async fn resume_after_component_upgrade(&self, pause: UpgradeSessionPause) -> AppResult<bool> {
-        self.upgrader.resume_after_component_upgrade(pause).await
     }
 
     pub async fn test_profile_delay(&self, profile_id: &ProfileId) -> AppResult<Option<u32>> {

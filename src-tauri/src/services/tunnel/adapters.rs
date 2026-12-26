@@ -1,7 +1,4 @@
-//! Shared module-hook resolution and network adapter probing for VPN sessions.
-//!
-//! Consolidates physical/virtual adapter detection (preserving PPPoE-safe heuristics,
-//! sorting, and deduplication) so session launch and network-change checks never diverge.
+//! Adapter probing preserves PPPoE-safe detection and deterministic interface bindings.
 
 use std::sync::Arc;
 
@@ -13,17 +10,15 @@ use crate::services::blocking::run_blocking;
 use crate::services::config::SessionInputs;
 use lark_core::config_generator::is_loopback_server;
 use lark_core::error::{AppError, AppResult};
-use lark_core::models::{AppRule, AppSettings, Profile};
+use lark_core::models::Profile;
 use lark_core::session::{SessionSignatures, SignatureInput};
 
-/// Controls whether resolved physical adapter binding is logged during hook collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PhysicalBindingLogMode {
     LogSummary,
     Silent,
 }
 
-/// Module hooks together with the resolved physical and virtual adapter bindings.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedSessionHooks {
     pub module_hooks: ModuleHooksSnapshot,
@@ -31,7 +26,6 @@ pub(crate) struct ResolvedSessionHooks {
     pub virtual_interface_aliases: Vec<String>,
 }
 
-/// Computes deterministic session signatures for comparing active and desired state.
 pub(super) fn compute_signatures(inputs: &SessionInputs, resolved_hooks: &ResolvedSessionHooks) -> SessionSignatures {
     SessionSignatures::compute(&SignatureInput {
         settings: &inputs.settings,
@@ -44,7 +38,6 @@ pub(super) fn compute_signatures(inputs: &SessionInputs, resolved_hooks: &Resolv
     })
 }
 
-/// Current network adapter probe result consumed by `lark_core::session::evaluate_adapter_drift`.
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkAdapterProbe {
     pub module_owns_interface: bool,
@@ -52,7 +45,6 @@ pub(crate) struct NetworkAdapterProbe {
     pub desired_virtual: Vec<String>,
 }
 
-/// Runs optional module validation before connecting or switching to `profile`.
 pub(crate) async fn validate_profile_with_modules(
     modules: &Arc<ModuleRegistry>,
     profile: &Profile,
@@ -69,17 +61,14 @@ pub(crate) async fn validate_profile_with_modules(
     .await
 }
 
-/// Collects module hooks and probes physical/virtual adapters needed for a session launch or reload.
 pub(crate) async fn collect_hooks_and_adapters(
     modules: &Arc<ModuleRegistry>,
-    settings: &AppSettings,
-    profile: &Profile,
-    app_rules: &[AppRule],
+    inputs: &SessionInputs,
     log_mode: PhysicalBindingLogMode,
 ) -> ResolvedSessionHooks {
-    let server_is_loopback = is_loopback_server(&profile.server);
-    let bind_physical_interface = settings.bind_physical_interface;
-    let need_virtual = app_rules.iter().any(|rule| rule.enabled);
+    let server_is_loopback = is_loopback_server(&inputs.profile.server);
+    let bind_physical_interface = inputs.settings.bind_physical_interface;
+    let need_virtual = inputs.app_rules.iter().any(|rule| rule.enabled);
     let modules_ref = Arc::clone(modules);
 
     let probed = tokio::task::spawn_blocking(move || {
@@ -122,10 +111,7 @@ pub(crate) async fn collect_hooks_and_adapters(
     }
 }
 
-/// Probes current network adapters to detect drift while a VPN session is active.
-///
-/// Returns `None` when neither physical binding nor per-app interception is active, or if
-/// the blocking probe task fails.
+/// Returns `None` when no adapter-dependent feature is active or the blocking probe fails.
 pub(crate) async fn probe_network_adapters(
     modules: &Arc<ModuleRegistry>,
     bind_physical_interface: bool,

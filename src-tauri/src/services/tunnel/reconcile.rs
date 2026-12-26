@@ -1,7 +1,4 @@
-//! Transition planning, profile switching, and hot-reload execution under `lifecycle_lock`.
-//!
-//! Evaluates `lark_core::session::plan_transition` and either applies an in-memory `mihomo`
-//! config reload (falling back seamlessly to cold connect on failure) or triggers a cold restart.
+//! Hot reload preserves the active session and falls back to cold connect under `lifecycle_lock`.
 
 use lark_core::config_generator::{GeoDbStatus, ProtectedDnsMode};
 use lark_core::diagnostics::{AppErrorPayload, Warning};
@@ -20,40 +17,16 @@ use crate::services::tunnel::adapters::{
     collect_hooks_and_adapters, compute_signatures, validate_profile_with_modules, PhysicalBindingLogMode,
     ResolvedSessionHooks,
 };
-use crate::services::tunnel::connect::{SessionCommitKind, SessionLauncher};
+use crate::services::tunnel::connect::SessionCommitKind;
+use crate::services::tunnel::controller::TunnelController;
 use crate::services::tunnel::mihomo_session::{
     generate_session_config, reload_mihomo_with_fallback, resolve_mihomo_binary_async, sync_and_detect_runtime_geodb,
 };
 use crate::services::tunnel::protection::ProtectionOps;
-use crate::services::tunnel::shared::TunnelShared;
-use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome, ShieldCoordinator};
+use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome};
 use crate::services::tunnel::state::ActiveSessionContext;
 
-enum HotReloadOutcome {
-    Applied(Box<RuntimeStatus>),
-    FallbackToCold {
-        inputs: Box<SessionInputs>,
-        shield: ShieldState,
-    },
-}
-
-/// Coordinates transition planning, profile switching, and hot-reloads under `lifecycle_lock`.
-#[derive(Clone)]
-pub(super) struct ReconcileCoordinator {
-    shared: TunnelShared,
-    shield: ShieldCoordinator,
-    launcher: SessionLauncher,
-}
-
-impl ReconcileCoordinator {
-    pub(super) fn new(shared: TunnelShared, shield: ShieldCoordinator, launcher: SessionLauncher) -> Self {
-        Self {
-            shared,
-            shield,
-            launcher,
-        }
-    }
-
+impl TunnelController {
     pub(super) async fn switch_profile_locked(&self, profile_id: &ProfileId) -> AppResult<RuntimeStatus> {
         let (target_profile, all_profiles) = {
             let data = self.shared.config.read().await;
@@ -94,12 +67,12 @@ impl ReconcileCoordinator {
     pub(super) async fn reconcile_locked(&self, trigger: TransitionTrigger) -> AppResult<RuntimeStatus> {
         if trigger == TransitionTrigger::Connect {
             let inputs = self.shared.config.resolve_connect_inputs().await?;
-            return self.launcher.cold_connect_locked(inputs, ShieldState::default()).await;
+            return self.cold_connect_locked(inputs, ShieldState::default()).await;
         }
 
         let Some(inputs) = self.shared.config.load_session_inputs().await else {
             let inputs = self.shared.config.resolve_connect_inputs().await?;
-            return self.launcher.cold_connect_locked(inputs, ShieldState::default()).await;
+            return self.cold_connect_locked(inputs, ShieldState::default()).await;
         };
 
         // Pre-validate before disturbing the live tunnel.
@@ -114,18 +87,12 @@ impl ReconcileCoordinator {
         let binary_path = match resolve_mihomo_binary_async(&inputs.settings, self.shared.config.storage()).await {
             Ok(path) => path,
             Err(_) => {
-                return self.launcher.cold_connect_locked(inputs, ShieldState::default()).await;
+                return self.cold_connect_locked(inputs, ShieldState::default()).await;
             }
         };
 
-        let resolved_hooks = collect_hooks_and_adapters(
-            &self.shared.modules,
-            &inputs.settings,
-            &inputs.profile,
-            &inputs.app_rules,
-            PhysicalBindingLogMode::Silent,
-        )
-        .await;
+        let resolved_hooks =
+            collect_hooks_and_adapters(&self.shared.modules, &inputs, PhysicalBindingLogMode::Silent).await;
         let has_enabled_apps = inputs.app_rules.iter().any(|rule| rule.enabled);
         let has_kill_switch = ProtectionOps::has_kill_switch_rules(&inputs.app_rules);
         let signatures = compute_signatures(&inputs, &resolved_hooks);
@@ -142,22 +109,15 @@ impl ReconcileCoordinator {
 
         match self.shared.live.plan_transition(&desired, trigger).await {
             TransitionPlan::NoOp => Ok(self.shared.status.get_status().await),
-            TransitionPlan::ColdRestart(_) => self.launcher.cold_connect_locked(inputs, ShieldState::default()).await,
+            TransitionPlan::ColdRestart(_) => self.cold_connect_locked(inputs, ShieldState::default()).await,
             TransitionPlan::HotReload(plan) => {
                 let Some(active) = self.shared.live.active_session_context().await else {
-                    return self.launcher.cold_connect_locked(inputs, ShieldState::default()).await;
+                    return self.cold_connect_locked(inputs, ShieldState::default()).await;
                 };
                 let geo_db_status =
                     sync_and_detect_runtime_geodb(self.shared.config.storage(), &desired.mihomo_binary_path).await;
-                match self
-                    .execute_hot_reload_locked(inputs, resolved_hooks, signatures, plan, geo_db_status, active)
-                    .await?
-                {
-                    HotReloadOutcome::Applied(status) => Ok(*status),
-                    HotReloadOutcome::FallbackToCold { inputs, shield } => {
-                        self.launcher.cold_connect_locked(*inputs, shield).await
-                    }
-                }
+                self.execute_hot_reload_locked(inputs, resolved_hooks, signatures, plan, geo_db_status, active)
+                    .await
             }
         }
     }
@@ -170,7 +130,7 @@ impl ReconcileCoordinator {
         plan: HotReloadPlan,
         geo_db_status: GeoDbStatus,
         active: ActiveSessionContext,
-    ) -> AppResult<HotReloadOutcome> {
+    ) -> AppResult<RuntimeStatus> {
         let has_enabled_apps = inputs.app_rules.iter().any(|rule| rule.enabled);
         let has_kill_switch = ProtectionOps::has_kill_switch_rules(&inputs.app_rules);
         let protected_dns_mode = ProtectedDnsMode::from_enabled(active.protected_dns_active);
@@ -209,7 +169,7 @@ impl ReconcileCoordinator {
                         .live
                         .record_reload_shield_failure(AppErrorPayload::from_app_error(&err), kill_switch_warning)
                         .await;
-                    self.shield.respawn_watchdog(has_enabled_apps && was_degraded).await;
+                    self.respawn_watchdog(has_enabled_apps && was_degraded).await;
                     self.shared.status.emit_status().await;
                     return Err(err);
                 }
@@ -220,21 +180,20 @@ impl ReconcileCoordinator {
 
         // Apply updated YAML in-memory via `PUT /configs?force=true` BEFORE writing disk snapshot.
         let applied_config = if let Some(generated) = generated {
-            let Some(applied) = reload_mihomo_with_fallback(
-                &active.client,
-                &inputs,
-                &resolved_hooks.module_hooks,
-                &active.ports,
-                geo_db_status,
-                protected_dns_mode,
-                generated,
-            )
+            let Some(applied) = reload_mihomo_with_fallback(&active.client, generated, || {
+                generate_session_config(
+                    &inputs,
+                    &resolved_hooks.module_hooks,
+                    &active.ports,
+                    geo_db_status,
+                    protected_dns_mode,
+                    &[],
+                )
+                .ok()
+            })
             .await
             else {
-                return Ok(HotReloadOutcome::FallbackToCold {
-                    inputs: Box::new(inputs),
-                    shield,
-                });
+                return self.cold_connect_locked(inputs, shield).await;
             };
             Some(applied)
         } else {
@@ -243,10 +202,8 @@ impl ReconcileCoordinator {
 
         let (apply_outcome, interceptor_state) = if plan.restart_interceptor {
             let outcome = self
-                .shield
                 .apply_and_reconcile(
-                    &inputs.app_rules,
-                    &inputs.settings,
+                    &inputs,
                     &resolved_hooks.module_hooks,
                     &active.ports,
                     shield,
@@ -316,7 +273,6 @@ impl ReconcileCoordinator {
         let restarted_interceptor = plan.restart_interceptor;
         let restarted_poller = plan.restart_latency_poller;
         let status = self
-            .launcher
             .finalize_session_tail(
                 inputs,
                 resolved_hooks,
@@ -334,6 +290,6 @@ impl ReconcileCoordinator {
             "Hot-reloaded mihomo config seamlessly (profile='{}', proxifyre_restarted={}, profile_changed={})",
             profile_name, restarted_interceptor, restarted_poller
         );
-        Ok(HotReloadOutcome::Applied(Box::new(status)))
+        Ok(status)
     }
 }

@@ -1,7 +1,4 @@
-//! Shared handles and runtime helpers injected into tunnel coordinator structs.
-//!
-//! Centralizes tracked background task spawning, module hook collection, Kill-Switch engagement
-//! with current hooks, and best-effort cleanup notifications without duplicating `Arc` fields.
+//! Cloneable handle for teardown and tracked tasks without a cyclic `Arc<TunnelController>`.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -21,7 +18,6 @@ use crate::services::tunnel::protection::ProtectionOps;
 use crate::services::tunnel::state::LiveRuntime;
 use crate::sync::MutexExt;
 
-/// Cheaply cloneable bag of shared services and runtime tracking owned by tunnel coordinators.
 #[derive(Clone)]
 pub(super) struct TunnelShared {
     pub(super) config: Arc<ConfigStore>,

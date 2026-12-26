@@ -1,8 +1,4 @@
-//! Linear `mihomo` session lifecycle helpers: binary lookup, ports, GeoDB sync, launch, hot-reload, and streams.
-//!
-//! [`MihomoLaunchSpec`] bundles the borrowed inputs needed to spawn `mihomo` and regenerate a
-//! minimal active-profile fallback config; callers always release Protected DNS NRPT before
-//! invoking [`stop_mihomo_handles`].
+//! Callers release Protected DNS NRPT before invoking [`stop_mihomo_handles`].
 
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -45,17 +41,6 @@ const MIHOMO_ERROR_LOG_MARKERS: &[&str] = &["level=error", "level=fatal", "[stde
 /// Case-insensitive loopback host markers used when matching Windows system proxy settings.
 const LOOPBACK_HOST_MARKERS: &[&str] = &["127.0.0.1", "localhost"];
 
-/// Parameters needed to spawn `mihomo` and regenerate a minimal fallback config if needed.
-pub(crate) struct MihomoLaunchSpec<'a> {
-    pub storage: &'a PortableStorage,
-    pub inputs: &'a SessionInputs,
-    pub module_hooks: &'a ModuleHooksSnapshot,
-    pub binary_path: &'a Path,
-    pub ports: &'a SessionPorts,
-    pub geo_db_status: GeoDbStatus,
-    pub protected_dns_mode: ProtectedDnsMode,
-}
-
 struct BusyLocalPort {
     role: PortRole,
     port: u16,
@@ -72,7 +57,6 @@ enum SpawnAttemptFailure {
     },
 }
 
-/// Resolves the `mihomo` binary path on Tokio's blocking pool.
 pub(crate) async fn resolve_mihomo_binary_async(
     settings: &AppSettings,
     storage: &PortableStorage,
@@ -86,7 +70,6 @@ pub(crate) async fn resolve_mihomo_binary_async(
     .await
 }
 
-/// Allocates ephemeral local API and per-app listener ports plus session credentials.
 pub(crate) fn allocate_session_ports(settings: &AppSettings) -> AppResult<SessionPorts> {
     let api_port = pick_free_local_port()?;
     let app_standard_port = pick_distinct_free_port(&[settings.standard_port, settings.strict_port, api_port])?;
@@ -105,7 +88,6 @@ pub(crate) fn allocate_session_ports(settings: &AppSettings) -> AppResult<Sessio
     })
 }
 
-/// Verifies that both configured local proxy ports are free on TCP and UDP before launch.
 pub(crate) async fn verify_connect_proxy_ports_free(settings: &AppSettings) -> AppResult<()> {
     let standard_port = settings.standard_port;
     let strict_port = settings.strict_port;
@@ -128,7 +110,7 @@ pub(crate) async fn verify_connect_proxy_ports_free(settings: &AppSettings) -> A
     .await
 }
 
-/// Clears a stale loopback Windows system proxy so per-app interception starts cleanly.
+/// A stale loopback system proxy would bypass per-app interception after connect.
 pub(crate) async fn clear_stale_loopback_system_proxy() {
     if is_isolated_test_mode() {
         return;
@@ -153,7 +135,6 @@ pub(crate) async fn clear_stale_loopback_system_proxy() {
     }
 }
 
-/// Syncs GeoDB files from `bin/` and the `mihomo` binary directory into `runtime/` and reports availability.
 pub(crate) async fn sync_and_detect_runtime_geodb(storage: &PortableStorage, mihomo_bin: &Path) -> GeoDbStatus {
     let bin_for_geo = mihomo_bin.to_path_buf();
     let storage_for_geo = storage.clone();
@@ -171,7 +152,6 @@ pub(crate) async fn sync_and_detect_runtime_geodb(storage: &PortableStorage, mih
     }
 }
 
-/// Generates `mihomo.yaml` and proxy name mappings for the given session inputs.
 pub(crate) fn generate_session_config(
     inputs: &SessionInputs,
     module_hooks: &ModuleHooksSnapshot,
@@ -199,46 +179,42 @@ pub(crate) fn generate_session_config(
     )
 }
 
-/// Writes config, launches `mihomo`, waits for readiness, and rejects async listener bind errors.
-///
 /// Retries once without embedded sibling profiles so one malformed unused profile never breaks connect.
-pub(crate) async fn launch_mihomo(
-    spec: MihomoLaunchSpec<'_>,
+pub(crate) async fn launch_mihomo<F>(
+    storage: &PortableStorage,
+    binary_path: &Path,
+    ports: &SessionPorts,
     mut generated: GeneratedMihomoConfig,
-) -> AppResult<(MihomoProcess, MihomoClient, GeneratedMihomoConfig)> {
+    generate_minimal: F,
+) -> AppResult<(MihomoProcess, MihomoClient, GeneratedMihomoConfig)>
+where
+    F: Fn() -> Option<GeneratedMihomoConfig>,
+{
     let mut attempt_with_externals = true;
 
     loop {
-        let (process, client) =
-            match try_spawn_mihomo_once(spec.storage, spec.binary_path, spec.ports, &generated.yaml).await {
-                Ok(pair) => pair,
-                Err(SpawnAttemptFailure::HardError(err)) => return Err(err),
-                Err(SpawnAttemptFailure::WaitFailed {
-                    wait_error,
-                    exit_status,
-                    recent_logs,
-                }) => {
-                    if attempt_with_externals && generated.profile_proxy_names.len() > 1 {
-                        warn!(
-                            "mihomo startup failed with {} embedded profiles; retrying with active profile only",
-                            generated.profile_proxy_names.len()
-                        );
-                        attempt_with_externals = false;
-                        if let Ok(minimal_config) = generate_session_config(
-                            spec.inputs,
-                            spec.module_hooks,
-                            spec.ports,
-                            spec.geo_db_status,
-                            spec.protected_dns_mode,
-                            &[],
-                        ) {
-                            generated = minimal_config;
-                            continue;
-                        }
+        let (process, client) = match try_spawn_mihomo_once(storage, binary_path, ports, &generated.yaml).await {
+            Ok(pair) => pair,
+            Err(SpawnAttemptFailure::HardError(err)) => return Err(err),
+            Err(SpawnAttemptFailure::WaitFailed {
+                wait_error,
+                exit_status,
+                recent_logs,
+            }) => {
+                if attempt_with_externals && generated.profile_proxy_names.len() > 1 {
+                    warn!(
+                        "mihomo startup failed with {} embedded profiles; retrying with active profile only",
+                        generated.profile_proxy_names.len()
+                    );
+                    attempt_with_externals = false;
+                    if let Some(minimal_config) = generate_minimal() {
+                        generated = minimal_config;
+                        continue;
                     }
-                    return Err(build_mihomo_startup_error(&wait_error, exit_status, &recent_logs));
                 }
-            };
+                return Err(build_mihomo_startup_error(&wait_error, exit_status, &recent_logs));
+            }
+        };
 
         let startup_logs = process.recent_logs();
         if let Some(bind_error_line) = startup_logs
@@ -256,19 +232,15 @@ pub(crate) async fn launch_mihomo(
     }
 }
 
-/// Applies updated YAML in-memory via `PUT /configs?force=true` before disk persistence.
-///
-/// Retries once with only the active profile if sibling profiles fail reload; returns `None`
-/// when a full cold restart is required.
-pub(crate) async fn reload_mihomo_with_fallback(
+/// Retries with only the active profile before asking the caller to cold-restart.
+pub(crate) async fn reload_mihomo_with_fallback<F>(
     client: &MihomoClient,
-    inputs: &SessionInputs,
-    module_hooks: &ModuleHooksSnapshot,
-    ports: &SessionPorts,
-    geo_db_status: GeoDbStatus,
-    protected_dns_mode: ProtectedDnsMode,
     mut generated: GeneratedMihomoConfig,
-) -> Option<GeneratedMihomoConfig> {
+    generate_minimal: F,
+) -> Option<GeneratedMihomoConfig>
+where
+    F: Fn() -> Option<GeneratedMihomoConfig>,
+{
     let mut attempt_with_externals = true;
     loop {
         let err = match client.reload_config_payload(&generated.yaml).await {
@@ -281,9 +253,7 @@ pub(crate) async fn reload_mihomo_with_fallback(
                 generated.profile_proxy_names.len()
             );
             attempt_with_externals = false;
-            if let Ok(minimal_config) =
-                generate_session_config(inputs, module_hooks, ports, geo_db_status, protected_dns_mode, &[])
-            {
+            if let Some(minimal_config) = generate_minimal() {
                 generated = minimal_config;
                 continue;
             }
@@ -362,7 +332,6 @@ pub(crate) fn spawn_live_streams(
     (Some(traffic_stream), Some(connections_stream))
 }
 
-/// Aborts session pollers/streams and terminates the `mihomo` process on a blocking worker.
 pub(crate) async fn stop_mihomo_handles(mut handles: ActiveSessionHandles) {
     handles.stop_handles();
     // Move the whole `ActiveSessionHandles` into the closure because it implements `Drop`.
