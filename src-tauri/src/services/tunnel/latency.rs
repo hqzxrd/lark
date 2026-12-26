@@ -19,6 +19,7 @@ use tracing::warn;
 use crate::infra::network::{
     detect_physical_adapter, is_usable_unicast_ipv4, list_adapters, resolve_hostname_via_doh_async,
 };
+use crate::services::blocking::run_blocking_logged;
 use crate::services::tunnel::protected_dns::PROTECTED_DNS_FAILURE_THRESHOLD;
 use crate::services::tunnel::shared::TunnelShared;
 
@@ -31,7 +32,7 @@ const AUTO_PING_CONCURRENCY: usize = 4;
 const MANUAL_PING_CONCURRENCY: usize = 6;
 
 /// Spawns periodic latency polling for the active profile and one-shot probing of sibling profiles.
-pub(super) fn spawn_latency_poller(
+pub(super) fn spawn_poller(
     shared: TunnelShared,
     active_profile_id: ProfileId,
     sibling_profile_ids: Vec<ProfileId>,
@@ -40,16 +41,16 @@ pub(super) fn spawn_latency_poller(
         tokio::time::sleep(AUTO_PING_INITIAL_DELAY).await;
         let mut consecutive_active_failures: u32 = 0;
 
-        let Some(initial_latency) = probe_loaded_profile_delay(&shared, &active_profile_id).await else {
+        let Some(initial_latency) = probe_loaded(&shared, &active_profile_id).await else {
             return;
         };
-        update_protected_dns_upstream_health(&shared, initial_latency, &mut consecutive_active_failures).await;
+        update_upstream(&shared, initial_latency, &mut consecutive_active_failures).await;
 
         if !sibling_profile_ids.is_empty() && sibling_profile_ids.len() <= AUTO_PING_MAX_SIBLINGS_ON_CONNECT {
             let shared_ref = &shared;
             stream::iter(sibling_profile_ids)
                 .map(|id| async move {
-                    let _ = probe_loaded_profile_delay(shared_ref, &id).await;
+                    let _ = probe_loaded(shared_ref, &id).await;
                 })
                 .buffer_unordered(AUTO_PING_CONCURRENCY)
                 .collect::<Vec<()>>()
@@ -62,10 +63,10 @@ pub(super) fn spawn_latency_poller(
 
         loop {
             interval.tick().await;
-            let Some(latency) = probe_loaded_profile_delay(&shared, &active_profile_id).await else {
+            let Some(latency) = probe_loaded(&shared, &active_profile_id).await else {
                 break;
             };
-            update_protected_dns_upstream_health(&shared, latency, &mut consecutive_active_failures).await;
+            update_upstream(&shared, latency, &mut consecutive_active_failures).await;
         }
     })
 }
@@ -85,9 +86,9 @@ pub(super) async fn test_profile_delay(shared: &TunnelShared, profile_id: &Profi
             })?
     };
 
-    let latency = if let Some(target) = shared.live.live_proxy_target(&profile.id).await {
+    let latency = if let Some(target) = shared.live.proxy_target(&profile.id).await {
         if let Some(proxy_name) = target.proxy_name {
-            let delay_url = effective_delay_test_url();
+            let delay_url = delay_url();
             // Never mask a failed proxy handshake/timeout (`Ok(None)`) with a raw TCP ping.
             match target
                 .client
@@ -95,17 +96,17 @@ pub(super) async fn test_profile_delay(shared: &TunnelShared, profile_id: &Profi
                 .await
             {
                 Ok(ms) => ms,
-                Err(AppError::NotFound(_)) => probe_server_tcp_safely(shared, &profile).await,
+                Err(AppError::NotFound(_)) => probe_server(shared, &profile).await,
                 Err(_) => None,
             }
         } else {
-            probe_server_tcp_safely(shared, &profile).await
+            probe_server(shared, &profile).await
         }
     } else {
-        probe_server_tcp_safely(shared, &profile).await
+        probe_server(shared, &profile).await
     };
 
-    record_profile_latency(shared, profile_id, latency).await;
+    record_latency(shared, profile_id, latency).await;
     Ok(latency)
 }
 
@@ -132,13 +133,13 @@ pub(super) async fn test_all_delays(shared: &TunnelShared) -> AppResult<HashMap<
     Ok(results.into_iter().collect())
 }
 
-async fn probe_loaded_profile_delay(shared: &TunnelShared, profile_id: &ProfileId) -> Option<Option<u32>> {
-    let target = shared.live.live_proxy_target(profile_id).await?;
+async fn probe_loaded(shared: &TunnelShared, profile_id: &ProfileId) -> Option<Option<u32>> {
+    let target = shared.live.proxy_target(profile_id).await?;
     let Some(proxy_name) = target.proxy_name else {
         return Some(None);
     };
 
-    let delay_url = effective_delay_test_url();
+    let delay_url = delay_url();
     let latency = target
         .client
         .test_proxy_delay(&proxy_name, &delay_url, DELAY_TEST_TIMEOUT_MS)
@@ -146,20 +147,16 @@ async fn probe_loaded_profile_delay(shared: &TunnelShared, profile_id: &ProfileI
         .unwrap_or_default();
 
     // Confirm the session was not disconnected while the HTTP probe was in flight.
-    shared.live.live_proxy_target(profile_id).await?;
+    shared.live.proxy_target(profile_id).await?;
 
-    record_profile_latency(shared, profile_id, latency).await;
+    record_latency(shared, profile_id, latency).await;
     Some(latency)
 }
 
-async fn update_protected_dns_upstream_health(
-    shared: &TunnelShared,
-    probe_latency: Option<u32>,
-    consecutive_failures: &mut u32,
-) {
+async fn update_upstream(shared: &TunnelShared, probe_latency: Option<u32>, consecutive_failures: &mut u32) {
     if probe_latency.is_some() {
         *consecutive_failures = 0;
-        if shared.live.set_protected_dns_upstream_down(false).await {
+        if shared.live.set_upstream_down(false).await {
             shared.status.emit_status().await;
         }
         return;
@@ -170,14 +167,14 @@ async fn update_protected_dns_upstream_health(
         return;
     }
 
-    if shared.live.set_protected_dns_upstream_down(true).await {
+    if shared.live.set_upstream_down(true).await {
         shared.status.emit_status().await;
     }
 }
 
-async fn probe_server_tcp_safely(shared: &TunnelShared, profile: &Profile) -> Option<u32> {
+async fn probe_server(shared: &TunnelShared, profile: &Profile) -> Option<u32> {
     if is_loopback_server(&profile.server) {
-        return tcp_ping_server(&profile.server, profile.port, None).await;
+        return tcp_ping(&profile.server, profile.port, None).await;
     }
 
     let (bind_physical_setting, all_profiles) = {
@@ -187,7 +184,7 @@ async fn probe_server_tcp_safely(shared: &TunnelShared, profile: &Profile) -> Op
     let modules_ref = Arc::clone(&shared.modules);
     let profile_clone = profile.clone();
 
-    let precheck = match tokio::task::spawn_blocking(move || {
+    let precheck = run_blocking_logged("TCP delay probe precheck", move || {
         if let Err(err) = modules_ref.validate_before_connect_with_profiles(&profile_clone, &all_profiles) {
             warn!(
                 "Skipping raw TCP delay probe for '{}' ({}): blocked by module guard ({err})",
@@ -228,13 +225,7 @@ async fn probe_server_tcp_safely(shared: &TunnelShared, profile: &Profile) -> Op
         Some((true, physical_ipv4, has_virtual))
     })
     .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            warn!("TCP delay probe precheck worker failed: {err}");
-            None
-        }
-    };
+    .flatten();
 
     let (wants_physical, physical_ipv4, has_virtual) = precheck?;
     if wants_physical && physical_ipv4.is_none() && has_virtual {
@@ -245,10 +236,10 @@ async fn probe_server_tcp_safely(shared: &TunnelShared, profile: &Profile) -> Op
         return None;
     }
 
-    tcp_ping_server(&profile.server, profile.port, physical_ipv4).await
+    tcp_ping(&profile.server, profile.port, physical_ipv4).await
 }
 
-async fn record_profile_latency(shared: &TunnelShared, profile_id: &ProfileId, latency: Option<u32>) {
+async fn record_latency(shared: &TunnelShared, profile_id: &ProfileId, latency: Option<u32>) {
     if shared.config.record_profile_latency(profile_id, latency).await {
         let mut updates = HashMap::with_capacity(1);
         updates.insert(profile_id.clone(), latency);
@@ -256,7 +247,7 @@ async fn record_profile_latency(shared: &TunnelShared, profile_id: &ProfileId, l
     }
 }
 
-fn effective_delay_test_url() -> String {
+fn delay_url() -> String {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Ok(custom) = std::env::var("LARK_TEST_DELAY_URL") {
         let trimmed = custom.trim();
@@ -267,7 +258,7 @@ fn effective_delay_test_url() -> String {
     DELAY_TEST_URL.to_string()
 }
 
-async fn tcp_ping_server(server: &str, port: u16, bind_ipv4: Option<Ipv4Addr>) -> Option<u32> {
+async fn tcp_ping(server: &str, port: u16, bind_ipv4: Option<Ipv4Addr>) -> Option<u32> {
     let trimmed = server.trim().trim_matches(['[', ']']);
     if trimmed.is_empty() {
         return None;
@@ -294,7 +285,7 @@ async fn tcp_ping_server(server: &str, port: u16, bind_ipv4: Option<Ipv4Addr>) -
         })?;
         let socket = tokio::net::TcpSocket::new_v4().ok()?;
         socket.bind(SocketAddr::new(IpAddr::V4(local_ipv4), 0)).ok()?;
-        return measure_tcp_rtt(deadline, socket.connect(SocketAddr::new(IpAddr::V4(target_ipv4), port))).await;
+        return measure_rtt(deadline, socket.connect(SocketAddr::new(IpAddr::V4(target_ipv4), port))).await;
     }
 
     let target_ip = target_ips
@@ -302,14 +293,14 @@ async fn tcp_ping_server(server: &str, port: u16, bind_ipv4: Option<Ipv4Addr>) -
         .copied()
         .find(IpAddr::is_ipv4)
         .or_else(|| target_ips.first().copied())?;
-    measure_tcp_rtt(
+    measure_rtt(
         deadline,
         tokio::net::TcpStream::connect(SocketAddr::new(target_ip, port)),
     )
     .await
 }
 
-async fn measure_tcp_rtt<F>(deadline: Duration, connect: F) -> Option<u32>
+async fn measure_rtt<F>(deadline: Duration, connect: F) -> Option<u32>
 where
     F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
 {

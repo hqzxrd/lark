@@ -7,7 +7,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use lark_core::error::{AppError, AppResult};
-use lark_core::models::{AppRule, AppSettings};
 use lark_core::session::{
     plan_teardown, resolve_session_end, KillSwitchFailurePolicy, KillSwitchOutcome, KillSwitchTeardownAction,
     ProtectionStep, SessionEndTransition, TeardownContext, TeardownPlan, TeardownTrigger,
@@ -15,14 +14,13 @@ use lark_core::session::{
 use tracing::warn;
 
 use crate::infra::interceptor::InterceptorState;
-use crate::modules::ModuleHooksSnapshot;
-use crate::services::tunnel::mihomo_session::stop_mihomo_handles;
-use crate::services::tunnel::protected_dns::clear_protected_dns_nrpt_best_effort;
-use crate::services::tunnel::protection::{DisconnectedKillSwitchMode, ProtectionOps};
-use crate::services::tunnel::shared::TunnelShared;
+use crate::services::blocking::run_blocking_logged;
+use crate::services::tunnel::protection::{DisconnectedKillSwitchMode, ProtectionScope};
+use crate::services::tunnel::shared::{LifecycleGuard, TunnelShared};
 use crate::services::tunnel::state::{ActiveSessionHandles, DisconnectOutcome};
+use crate::services::tunnel::{mihomo_session, protected_dns};
 
-/// Result of [`execute_teardown_plan`].
+/// Result of [`execute_plan`].
 #[derive(Debug)]
 pub(crate) enum TeardownResult {
     Completed,
@@ -30,31 +28,28 @@ pub(crate) enum TeardownResult {
     AbortedOnKillSwitch(AppError),
 }
 
-/// Side-effect boundary executed sequentially by [`execute_teardown_plan`].
+/// Side-effect boundary executed sequentially by [`execute_plan`].
 pub(crate) trait TeardownExecutor {
     /// Applies the Kill-Switch action and reports whether protected targets are now blocked.
     fn apply_kill_switch(&mut self, action: KillSwitchTeardownAction) -> impl Future<Output = AppResult<bool>> + Send;
 
-    fn clear_protected_dns_nrpt(&mut self) -> impl Future<Output = ()> + Send;
+    fn clear_dns(&mut self) -> impl Future<Output = ()> + Send;
 
-    fn commit_session_end(&mut self, kill_switch: &KillSwitchOutcome) -> impl Future<Output = ()> + Send;
+    fn commit_end(&mut self, kill_switch: &KillSwitchOutcome) -> impl Future<Output = ()> + Send;
 
-    fn stop_mihomo_handles(&mut self) -> impl Future<Output = ()> + Send;
+    fn stop_mihomo(&mut self) -> impl Future<Output = ()> + Send;
 
     fn stop_interceptor(&mut self) -> impl Future<Output = ()> + Send;
 
-    fn notify_modules_disconnected(&mut self) -> impl Future<Output = ()> + Send;
+    fn notify_disconnect(&mut self) -> impl Future<Output = ()> + Send;
 
-    fn notify_modules_shutdown(&mut self) -> impl Future<Output = ()> + Send;
+    fn notify_shutdown(&mut self) -> impl Future<Output = ()> + Send;
 
-    fn emit_cleared_streams(&mut self) -> impl Future<Output = ()> + Send;
+    fn clear_streams(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// Executes `plan.steps` strictly in order, tracking the Kill-Switch outcome for the commit step.
-pub(crate) async fn execute_teardown_plan<E: TeardownExecutor>(
-    plan: &TeardownPlan,
-    executor: &mut E,
-) -> TeardownResult {
+pub(crate) async fn execute_plan<E: TeardownExecutor>(plan: &TeardownPlan, executor: &mut E) -> TeardownResult {
     let mut kill_switch = KillSwitchOutcome::NotAttempted;
 
     for step in &plan.steps {
@@ -70,13 +65,13 @@ pub(crate) async fn execute_teardown_plan<E: TeardownExecutor>(
                     };
                 }
             },
-            ProtectionStep::ClearProtectedDnsNrpt => executor.clear_protected_dns_nrpt().await,
-            ProtectionStep::CommitSessionEnd => executor.commit_session_end(&kill_switch).await,
-            ProtectionStep::StopMihomoHandles => executor.stop_mihomo_handles().await,
+            ProtectionStep::ClearProtectedDnsNrpt => executor.clear_dns().await,
+            ProtectionStep::CommitSessionEnd => executor.commit_end(&kill_switch).await,
+            ProtectionStep::StopMihomoHandles => executor.stop_mihomo().await,
             ProtectionStep::StopInterceptor => executor.stop_interceptor().await,
-            ProtectionStep::NotifyModulesDisconnected => executor.notify_modules_disconnected().await,
-            ProtectionStep::NotifyModulesShutdown => executor.notify_modules_shutdown().await,
-            ProtectionStep::EmitClearedStreams => executor.emit_cleared_streams().await,
+            ProtectionStep::NotifyModulesDisconnected => executor.notify_disconnect().await,
+            ProtectionStep::NotifyModulesShutdown => executor.notify_shutdown().await,
+            ProtectionStep::EmitClearedStreams => executor.clear_streams().await,
         }
     }
 
@@ -87,38 +82,33 @@ pub(crate) async fn execute_teardown_plan<E: TeardownExecutor>(
 ///
 /// `detached_handles` carries a session already detached from `LiveRuntime` (cold restart).
 pub(super) async fn run_teardown(
+    _lock: &LifecycleGuard,
     shared: &TunnelShared,
     trigger: TeardownTrigger,
-    settings: &AppSettings,
-    app_rules: &[AppRule],
-    module_hooks: &ModuleHooksSnapshot,
+    scope: &ProtectionScope,
     had_protected_dns: bool,
     detached_handles: Option<ActiveSessionHandles>,
 ) -> TeardownResult {
     let context = TeardownContext {
         trigger,
         had_protected_dns,
-        has_kill_switch_rules: ProtectionOps::has_kill_switch_rules(app_rules),
+        has_kill_switch_rules: scope.has_kill_switch(),
     };
     let plan = plan_teardown(&context);
     let mut executor = LiveTeardownExecutor {
         shared,
         context: &context,
-        settings,
-        app_rules,
-        module_hooks,
+        scope,
         detached_handles,
     };
-    execute_teardown_plan(&plan, &mut executor).await
+    execute_plan(&plan, &mut executor).await
 }
 
 /// Live [`TeardownExecutor`] backed by [`TunnelShared`] and live service handles.
 struct LiveTeardownExecutor<'a> {
     shared: &'a TunnelShared,
     context: &'a TeardownContext,
-    settings: &'a AppSettings,
-    app_rules: &'a [AppRule],
-    module_hooks: &'a ModuleHooksSnapshot,
+    scope: &'a ProtectionScope,
     detached_handles: Option<ActiveSessionHandles>,
 }
 
@@ -126,28 +116,15 @@ impl TeardownExecutor for LiveTeardownExecutor<'_> {
     async fn apply_kill_switch(&mut self, action: KillSwitchTeardownAction) -> AppResult<bool> {
         let protection = &self.shared.protection;
         let result = match action {
-            KillSwitchTeardownAction::EngageBlock => protection
-                .engage_block(self.app_rules, self.settings, self.module_hooks)
-                .await
-                .map(|()| true),
+            KillSwitchTeardownAction::EngageBlock => protection.engage(self.scope).await.map(|()| true),
             KillSwitchTeardownAction::ReconcileUserDisconnect => {
                 protection
-                    .reconcile_disconnected(
-                        self.app_rules,
-                        self.settings,
-                        self.module_hooks,
-                        DisconnectedKillSwitchMode::RuntimeActive,
-                    )
+                    .reconcile_idle(self.scope, DisconnectedKillSwitchMode::RuntimeActive)
                     .await
             }
             KillSwitchTeardownAction::ReconcileAppShutdown => {
                 protection
-                    .reconcile_disconnected(
-                        self.app_rules,
-                        self.settings,
-                        self.module_hooks,
-                        DisconnectedKillSwitchMode::AppShutdown,
-                    )
+                    .reconcile_idle(self.scope, DisconnectedKillSwitchMode::AppShutdown)
                     .await
             }
         };
@@ -167,19 +144,18 @@ impl TeardownExecutor for LiveTeardownExecutor<'_> {
         result
     }
 
-    async fn clear_protected_dns_nrpt(&mut self) {
-        clear_protected_dns_nrpt_best_effort(self.shared.service_supervisor.client(), self.shared.dirty_state_path())
-            .await;
+    async fn clear_dns(&mut self) {
+        protected_dns::clear_nrpt(self.shared.service_supervisor.client(), self.shared.dirty_state_path()).await;
     }
 
-    async fn commit_session_end(&mut self, kill_switch: &KillSwitchOutcome) {
+    async fn commit_end(&mut self, kill_switch: &KillSwitchOutcome) {
         let Some(commit) = resolve_session_end(self.context, kill_switch) else {
             return;
         };
         let live = &self.shared.live;
         let detached = match commit.transition {
             SessionEndTransition::Disconnect { error } => {
-                live.disconnect_session(DisconnectOutcome {
+                live.disconnect(DisconnectOutcome {
                     kill_switch_blocked: commit.kill_switch_blocked,
                     kill_switch_warning: commit.kill_switch_warning,
                     error_override: error,
@@ -187,39 +163,37 @@ impl TeardownExecutor for LiveTeardownExecutor<'_> {
                 .await
             }
             SessionEndTransition::Fail { error } => {
-                live.fail_session(error, commit.kill_switch_blocked, commit.kill_switch_warning)
+                live.fail(error, commit.kill_switch_blocked, commit.kill_switch_warning)
                     .await
             }
         };
         if commit.reset_interceptor_state {
-            live.set_interceptor_state(InterceptorState::default()).await;
+            live.set_interceptor(InterceptorState::default()).await;
         }
         self.detached_handles = self.detached_handles.take().or(detached);
     }
 
-    async fn stop_mihomo_handles(&mut self) {
+    async fn stop_mihomo(&mut self) {
         if let Some(mut handles) = self.detached_handles.take() {
-            handles.stop_handles();
-            stop_mihomo_handles(handles).await;
+            handles.stop();
+            mihomo_session::stop(handles).await;
         }
     }
 
     async fn stop_interceptor(&mut self) {
-        self.shared.protection.stop_interceptor(self.settings).await;
+        self.shared.protection.stop_interceptor(self.scope.settings()).await;
     }
 
-    async fn notify_modules_disconnected(&mut self) {
-        self.shared.notify_modules_disconnected().await;
+    async fn notify_disconnect(&mut self) {
+        self.shared.notify_disconnect().await;
     }
 
-    async fn notify_modules_shutdown(&mut self) {
-        let modules_shutdown = Arc::clone(&self.shared.modules);
-        if let Err(err) = tokio::task::spawn_blocking(move || modules_shutdown.notify_shutdown()).await {
-            warn!("Module shutdown notification worker failed: {err}");
-        }
+    async fn notify_shutdown(&mut self) {
+        let modules = Arc::clone(&self.shared.modules);
+        let _ = run_blocking_logged("Module shutdown notification", move || modules.notify_shutdown()).await;
     }
 
-    async fn emit_cleared_streams(&mut self) {
-        self.shared.emit_cleared_streams().await;
+    async fn clear_streams(&mut self) {
+        self.shared.clear_streams().await;
     }
 }

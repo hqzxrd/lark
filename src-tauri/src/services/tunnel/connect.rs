@@ -1,62 +1,38 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use lark_core::config_generator::ProtectedDnsMode;
-use lark_core::diagnostics::Warning;
 use lark_core::error::{AppError, AppResult};
-use lark_core::models::ids::ProfileId;
-use lark_core::models::{AppSettings, RuntimeStatus, TrafficSample};
+use lark_core::models::{AppSettings, Profile, ProfileId, RuntimeStatus, TrafficSample};
 use lark_core::session::{
-    physical_binding_warning, ActiveSession, HotReloadPlan, ProtectedDnsState, SessionHealth, SessionSignatures,
-    ShieldState, TeardownTrigger,
+    physical_binding_warning, ActiveSession, ProtectedDnsState, SessionHealth, ShieldState, TeardownTrigger,
 };
 use tracing::{info, warn};
 
 use crate::infra::interceptor::InterceptorState;
-use crate::services::blocking::run_blocking;
+use crate::services::blocking::{run_blocking, run_blocking_logged};
+use crate::services::config::mihomo_probe::MihomoVersionSnapshot;
 use crate::services::config::{probe_mihomo_binary_version, SessionInputs};
-use crate::services::tunnel::adapters::{
-    collect_hooks_and_adapters, compute_signatures, validate_profile_with_modules, PhysicalBindingLogMode,
-    ResolvedSessionHooks,
-};
+use crate::services::tunnel::adapters::ResolvedSessionHooks;
 use crate::services::tunnel::controller::TunnelController;
-use crate::services::tunnel::latency;
-use crate::services::tunnel::mihomo_session::{
-    allocate_session_ports, clear_stale_loopback_system_proxy, generate_session_config, launch_mihomo,
-    resolve_mihomo_binary_async, spawn_live_streams, stop_mihomo_handles, sync_and_detect_runtime_geodb,
-    verify_connect_proxy_ports_free,
-};
-use crate::services::tunnel::protected_dns::{activate_protected_dns_nrpt, preflight_protected_dns};
-use crate::services::tunnel::protection::ProtectionOps;
-use crate::services::tunnel::shield::{InterceptorApplyMode, InterceptorApplyOutcome};
-use crate::services::tunnel::state::{ActiveSessionHandles, HotReloadCommit, SessionPorts};
+use crate::services::tunnel::protection::ProtectionScope;
+use crate::services::tunnel::shared::LifecycleGuard;
+use crate::services::tunnel::shield::InterceptorApplyMode;
+use crate::services::tunnel::state::{ActiveSessionHandles, SessionPorts};
 use crate::services::tunnel::teardown::run_teardown;
-
-pub(super) enum SessionCommitKind {
-    ColdConnect {
-        binary_path: PathBuf,
-        probed_version: Option<(String, bool)>,
-        handles: Box<ActiveSessionHandles>,
-        protected_dns: ProtectedDnsState,
-    },
-    HotReload {
-        hot_plan: HotReloadPlan,
-        proxy_name_map: Option<HashMap<String, String>>,
-        interceptor_state: Option<InterceptorState>,
-    },
-}
+use crate::services::tunnel::{adapters, latency, mihomo_session, protected_dns};
 
 impl TunnelController {
-    pub(super) async fn cold_connect_locked(
+    pub(super) async fn connect_cold(
         &self,
+        _lock: &LifecycleGuard,
         inputs: SessionInputs,
         initial_shield: ShieldState,
     ) -> AppResult<RuntimeStatus> {
         self.shared.live.abort_watchdog().await;
-        let previous_protected_dns = self.shared.live.is_protected_dns_active().await;
 
-        if let Err(err) = validate_profile_with_modules(
+        if let Err(err) = adapters::validate_profile(
             &self.shared.modules,
             &inputs.profile,
             &inputs.profiles,
@@ -64,89 +40,99 @@ impl TunnelController {
         )
         .await
         {
-            self.record_connect_error(&err, true, previous_protected_dns, initial_shield)
+            let previous_protected_dns = self.shared.live.is_protected_dns_active().await;
+            let hooks = self.shared.collect_hooks().await;
+            let scope = ProtectionScope::from_inputs(&inputs, &hooks);
+            self.record_error(_lock, &err, true, previous_protected_dns, initial_shield, &scope)
                 .await;
             return Err(err);
         }
 
-        let resolved_hooks =
-            collect_hooks_and_adapters(&self.shared.modules, &inputs, PhysicalBindingLogMode::LogSummary).await;
+        let resolved_hooks = adapters::resolve_hooks(&self.shared.modules, &inputs).await;
+        let scope = ProtectionScope::from_inputs(&inputs, &resolved_hooks.module_hooks);
+        self.restart_cold(_lock, inputs, resolved_hooks, scope, initial_shield)
+            .await
+    }
 
+    // Cold transitions reuse hooks and adapters captured at the start under the same lifecycle lock.
+    pub(super) async fn restart_cold(
+        &self,
+        _lock: &LifecycleGuard,
+        inputs: SessionInputs,
+        resolved_hooks: ResolvedSessionHooks,
+        scope: ProtectionScope,
+        initial_shield: ShieldState,
+    ) -> AppResult<RuntimeStatus> {
+        self.shared.live.abort_watchdog().await;
+        if let Some(physical_alias) = resolved_hooks.binding.physical.as_deref() {
+            info!("Binding mihomo outbound & DIRECT-PHYS to physical adapter '{physical_alias}'");
+        }
+        let previous_protected_dns = self.shared.live.is_protected_dns_active().await;
         let begin = self.shared.live.begin_connect().await;
         self.shared.status.emit_transition_status().await;
 
         let shield = self
-            .engage_pre_connect(
-                &inputs,
-                begin,
-                previous_protected_dns,
-                initial_shield,
-                &resolved_hooks.module_hooks,
-            )
+            .engage_shield(_lock, &scope, begin, previous_protected_dns, initial_shield)
             .await?;
 
         // Keep the new shield engaged while previous session handles are torn down.
-        let detached_previous = self.shared.live.detach_previous_for_restart().await;
+        let detached_previous = self.shared.live.detach_previous().await;
         run_teardown(
+            _lock,
             &self.shared,
             TeardownTrigger::ColdRestartPrevious,
-            &inputs.settings,
-            &inputs.app_rules,
-            &resolved_hooks.module_hooks,
+            &scope,
             previous_protected_dns,
             detached_previous,
         )
         .await;
 
-        match self.launch_cold_session(inputs, resolved_hooks, shield).await {
+        match self.launch_cold(_lock, inputs, resolved_hooks, &scope, shield).await {
             Ok(status) => Ok(status),
             Err(err) => {
                 // Every pre-launch/spawn failure crosses one fail-closed rollback boundary;
                 // `previous_protected_dns` is already cleared by the teardown above.
-                self.record_connect_error(&err, true, false, shield).await;
+                self.record_error(_lock, &err, true, false, shield, &scope).await;
                 Err(err)
             }
         }
     }
 
-    async fn launch_cold_session(
+    async fn launch_cold(
         &self,
+        _lock: &LifecycleGuard,
         inputs: SessionInputs,
         resolved_hooks: ResolvedSessionHooks,
+        scope: &ProtectionScope,
         shield: ShieldState,
     ) -> AppResult<RuntimeStatus> {
-        verify_connect_proxy_ports_free(&inputs.settings).await?;
+        mihomo_session::verify_ports(&inputs.settings).await?;
 
         let (enable_protected_dns, initial_dns_warning) =
-            preflight_protected_dns(self.shared.service_supervisor.client(), inputs.settings.protected_dns).await;
-        clear_stale_loopback_system_proxy().await;
+            protected_dns::preflight(self.shared.service_supervisor.client(), inputs.settings.protected_dns).await;
+        mihomo_session::clear_stale_proxy().await;
 
-        let binary_path = resolve_mihomo_binary_async(&inputs.settings, self.shared.config.storage()).await?;
-        let probed_version = self.resolve_mihomo_version_cached(&binary_path).await;
+        let binary_path = mihomo_session::resolve_binary(&inputs.settings, self.shared.config.storage()).await?;
+        let probed_version = self.resolve_version(&binary_path).await;
         let ports = self.allocate_ports(&inputs.settings).await?;
 
-        let geo_db_status = sync_and_detect_runtime_geodb(self.shared.config.storage(), &binary_path).await;
+        let geo_db_status = mihomo_session::sync_geodb(self.shared.config.storage(), &binary_path).await;
         let protected_dns_mode = ProtectedDnsMode::from_enabled(enable_protected_dns);
-        let generated = generate_session_config(
-            &inputs,
-            &resolved_hooks.module_hooks,
-            &ports,
-            geo_db_status,
-            protected_dns_mode,
-            &inputs.profiles,
-        )?;
+        let generate = |external_profiles| {
+            mihomo_session::generate_config(
+                &inputs,
+                &resolved_hooks.module_hooks,
+                &ports,
+                geo_db_status,
+                protected_dns_mode,
+                external_profiles,
+            )
+        };
+        let generated = generate(&inputs.profiles)?;
 
         let (process, client, applied_config) =
-            launch_mihomo(self.shared.config.storage(), &binary_path, &ports, generated, || {
-                generate_session_config(
-                    &inputs,
-                    &resolved_hooks.module_hooks,
-                    &ports,
-                    geo_db_status,
-                    protected_dns_mode,
-                    &[],
-                )
-                .ok()
+            mihomo_session::launch_mihomo(self.shared.config.storage(), &binary_path, &ports, generated, || {
+                generate(&[]).ok()
             })
             .await?;
 
@@ -154,46 +140,33 @@ impl TunnelController {
             "mihomo core ready (version {}, profile '{}', API port {})",
             probed_version
                 .as_ref()
-                .map_or("unknown", |(version, _)| version.as_str()),
+                .and_then(|snapshot| snapshot.version.as_deref())
+                .unwrap_or("unknown"),
             inputs.profile.name,
             ports.api_port
         );
 
         let startup_logs = process.recent_logs();
-        let (protected_dns_active, protected_dns_warning) = if enable_protected_dns {
-            activate_protected_dns_nrpt(
+        let protected_dns = if !inputs.settings.protected_dns {
+            ProtectedDnsState::Disabled
+        } else {
+            protected_dns::activate(
                 self.shared.service_supervisor.client(),
                 self.shared.dirty_state_path(),
                 &startup_logs,
+                enable_protected_dns,
                 initial_dns_warning,
             )
             .await
-        } else {
-            (false, initial_dns_warning)
-        };
-        let protected_dns = if !inputs.settings.protected_dns {
-            ProtectedDnsState::Disabled
-        } else if protected_dns_active {
-            ProtectedDnsState::Active { upstream_down: false }
-        } else {
-            ProtectedDnsState::FailedToStart {
-                warning: protected_dns_warning,
-            }
         };
 
         let apply_outcome = self
-            .apply_and_reconcile(
-                &inputs,
-                &resolved_hooks.module_hooks,
-                &ports,
-                shield,
-                InterceptorApplyMode::Connect,
-            )
+            .apply_protection(_lock, scope, &ports, shield, InterceptorApplyMode::Connect)
             .await;
 
-        self.shared.live.set_last_traffic(TrafficSample::default()).await;
-        let runtime_handle = self.shared.try_runtime_handle();
-        let (traffic_stream, connections_stream) = spawn_live_streams(
+        self.shared.live.set_traffic(TrafficSample::default()).await;
+        let runtime_handle = self.shared.runtime_handle();
+        let (traffic_stream, connections_stream) = mihomo_session::spawn_streams(
             &client,
             Arc::clone(&self.shared.live),
             Arc::clone(&self.shared.config),
@@ -210,172 +183,118 @@ impl TunnelController {
             connections_stream,
             latency_poller: None,
         };
-        let signatures = compute_signatures(&inputs, &resolved_hooks);
-
-        let status = self
-            .finalize_session_tail(
-                inputs,
-                resolved_hooks,
-                signatures,
-                apply_outcome,
-                SessionCommitKind::ColdConnect {
-                    binary_path,
-                    probed_version,
-                    handles: Box::new(handles),
-                    protected_dns,
-                },
+        self.notify_connected(&inputs.profile).await;
+        let sibling_profile_ids = sibling_profiles(&inputs, Some(&handles.proxy_name_map));
+        let session = ActiveSession {
+            profile_id: inputs.profile.id.clone(),
+            mihomo_binary_path: binary_path,
+            configured_standard_port: inputs.settings.standard_port,
+            configured_strict_port: inputs.settings.strict_port,
+            protected_dns,
+            signatures: adapters::compute_signatures(&inputs, &resolved_hooks),
+            kill_switch_target_warnings: self
+                .shared
+                .protection
+                .target_warnings(scope.has_kill_switch(), scope)
+                .await,
+            physical_binding_warning: physical_binding_warning(
+                inputs.settings.bind_physical_interface,
+                &inputs.profile.server,
+                resolved_hooks.binding.physical.as_deref(),
+            ),
+            bound_physical_interface: resolved_hooks.binding.physical,
+            bound_virtual_interfaces: resolved_hooks.binding.virtual_aliases,
+            health: apply_outcome.health,
+            kill_switch_warning: None,
+            last_error: apply_outcome.last_error,
+            handles,
+        };
+        Ok(self
+            .commit_cold(
+                _lock,
+                probed_version,
+                session,
+                apply_outcome.interceptor_state,
+                scope.has_enabled_apps(),
+                sibling_profile_ids,
             )
-            .await;
-        Ok(status)
+            .await)
     }
 
-    pub(super) async fn finalize_session_tail(
-        &self,
-        inputs: SessionInputs,
-        resolved_hooks: ResolvedSessionHooks,
-        signatures: SessionSignatures,
-        apply_outcome: InterceptorApplyOutcome,
-        kind: SessionCommitKind,
-    ) -> RuntimeStatus {
-        let has_enabled_apps = inputs.app_rules.iter().any(|rule| rule.enabled);
-        let has_kill_switch = ProtectionOps::has_kill_switch_rules(&inputs.app_rules);
-
-        let modules_connected = Arc::clone(&self.shared.modules);
-        let profile_connected = inputs.profile.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            modules_connected.notify_connected(&profile_connected);
+    pub(super) async fn notify_connected(&self, profile: &Profile) {
+        let modules = Arc::clone(&self.shared.modules);
+        let profile = profile.clone();
+        let _ = run_blocking_logged("Module connect notification", move || {
+            modules.notify_connected(&profile);
         })
-        .await
-        {
-            warn!("Module connect notification worker failed: {err}");
+        .await;
+    }
+
+    async fn commit_cold(
+        &self,
+        _lock: &LifecycleGuard,
+        probed_version: Option<MihomoVersionSnapshot>,
+        session: ActiveSession<ActiveSessionHandles>,
+        interceptor_state: InterceptorState,
+        has_enabled_apps: bool,
+        sibling_profile_ids: Vec<ProfileId>,
+    ) -> RuntimeStatus {
+        let profile_id = session.profile_id.clone();
+        let is_degraded = matches!(session.health, SessionHealth::Degraded { .. });
+        if let Some(snapshot) = probed_version {
+            self.shared
+                .mihomo_version_cache
+                .set(snapshot.version, snapshot.meets_min_version);
+        }
+        let detached = self.shared.live.commit(session, interceptor_state).await;
+        if let Some(old_handles) = detached {
+            mihomo_session::stop(old_handles).await;
         }
 
-        let active_proxy_names = match &kind {
-            SessionCommitKind::ColdConnect { handles, .. } => Some(&handles.proxy_name_map),
-            SessionCommitKind::HotReload { proxy_name_map, .. } => proxy_name_map.as_ref(),
-        };
-        let sibling_profile_ids: Vec<ProfileId> = inputs
-            .profiles
-            .iter()
-            .filter(|profile| {
-                profile.id != inputs.profile.id
-                    && active_proxy_names.is_some_and(|map| map.contains_key(profile.id.as_str()))
-            })
-            .map(|profile| profile.id.clone())
-            .collect();
-
-        let target_warnings: Vec<Warning> = self
-            .shared
-            .protection
-            .inspect_target_warnings(
-                has_kill_switch,
-                &inputs.app_rules,
-                &inputs.settings,
-                &resolved_hooks.module_hooks,
-            )
-            .await;
-
-        let binding_warning = physical_binding_warning(
-            inputs.settings.bind_physical_interface,
-            &inputs.profile.server,
-            resolved_hooks.bound_physical_interface.as_deref(),
-        );
-        let is_degraded = matches!(apply_outcome.health, SessionHealth::Degraded { .. });
-        let profile_id = inputs.profile.id.clone();
-
-        let (spawn_watchdog_flag, spawn_poller_flag) = match kind {
-            SessionCommitKind::ColdConnect {
-                binary_path,
-                probed_version,
-                handles,
-                protected_dns,
-            } => {
-                let session = ActiveSession {
-                    profile_id: profile_id.clone(),
-                    mihomo_binary_path: binary_path,
-                    configured_standard_port: inputs.settings.standard_port,
-                    configured_strict_port: inputs.settings.strict_port,
-                    protected_dns,
-                    bound_physical_interface: resolved_hooks.bound_physical_interface,
-                    physical_binding_warning: binding_warning,
-                    bound_virtual_interfaces: resolved_hooks.virtual_interface_aliases,
-                    signatures,
-                    health: apply_outcome.health,
-                    kill_switch_warning: None,
-                    kill_switch_target_warnings: target_warnings,
-                    last_error: apply_outcome.last_error,
-                    handles: *handles,
-                };
-                if let Some((version, meets_min_version)) = probed_version {
-                    self.shared.mihomo_version_cache.set(Some(version), meets_min_version);
-                }
-                let detached = self
-                    .shared
-                    .live
-                    .commit_active(session, apply_outcome.interceptor_state)
-                    .await;
-                if let Some(old_handles) = detached {
-                    stop_mihomo_handles(old_handles).await;
-                }
-                (true, true)
-            }
-            SessionCommitKind::HotReload {
-                hot_plan,
-                proxy_name_map,
-                interceptor_state,
-            } => {
-                self.shared
-                    .live
-                    .commit_hot_reload(HotReloadCommit {
-                        profile_id: profile_id.clone(),
-                        proxy_name_map,
-                        bound_physical_interface: resolved_hooks.bound_physical_interface,
-                        physical_binding_warning: binding_warning,
-                        bound_virtual_interfaces: resolved_hooks.virtual_interface_aliases,
-                        signatures,
-                        kill_switch_target_warnings: target_warnings,
-                        health: apply_outcome.health,
-                        last_error: apply_outcome.last_error,
-                        restart_latency_poller: hot_plan.restart_latency_poller,
-                        interceptor_state,
-                    })
-                    .await;
-                (hot_plan.restart_watchdog, hot_plan.restart_latency_poller)
-            }
-        };
-
-        if spawn_watchdog_flag {
-            self.respawn_watchdog(has_enabled_apps && is_degraded).await;
-        }
-        if spawn_poller_flag {
-            let poller = latency::spawn_latency_poller(self.shared.clone(), profile_id, sibling_profile_ids);
-            self.shared.live.replace_latency_poller(poller).await;
-        }
-
+        self.respawn_watchdog(_lock, has_enabled_apps && is_degraded).await;
+        let poller = latency::spawn_poller(self.shared.clone(), profile_id, sibling_profile_ids);
+        self.shared.live.replace_poller(poller).await;
         self.shared.status.emit_status().await
     }
 
-    async fn resolve_mihomo_version_cached(&self, binary_path: &Path) -> Option<(String, bool)> {
+    async fn resolve_version(&self, binary_path: &Path) -> Option<MihomoVersionSnapshot> {
         let cached = self.shared.mihomo_version_cache.snapshot();
-        if let Some(version) = cached.version {
-            return Some((version, cached.meets_min_version));
+        if cached.version.is_some() {
+            return Some(cached);
         }
-        let probed = probe_mihomo_binary_version(binary_path.to_path_buf()).await;
-        if probed.is_none() {
+        let Some((version, meets_min_version)) = probe_mihomo_binary_version(binary_path.to_path_buf()).await else {
             warn!(
                 "Could not probe mihomo binary version for '{}'; leaving version cache empty",
                 binary_path.display()
             );
-        }
-        probed
+            return None;
+        };
+        Some(MihomoVersionSnapshot {
+            version: Some(version),
+            meets_min_version,
+        })
     }
 
     async fn allocate_ports(&self, settings: &AppSettings) -> AppResult<SessionPorts> {
         let settings_clone = settings.clone();
         run_blocking(
             |err| AppError::Mihomo(format!("Port allocation worker failed: {err}")),
-            move || allocate_session_ports(&settings_clone),
+            move || mihomo_session::allocate_ports(&settings_clone),
         )
         .await
     }
+}
+
+pub(super) fn sibling_profiles(
+    inputs: &SessionInputs,
+    proxy_name_map: Option<&HashMap<String, String>>,
+) -> Vec<ProfileId> {
+    inputs
+        .profiles
+        .iter()
+        .filter(|profile| {
+            profile.id != inputs.profile.id && proxy_name_map.is_some_and(|map| map.contains_key(profile.id.as_str()))
+        })
+        .map(|profile| profile.id.clone())
+        .collect()
 }

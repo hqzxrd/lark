@@ -13,7 +13,7 @@ use crate::services::config::{backup_corrupt_config_file, ConfigStore, MihomoVer
 use crate::services::service::UdpOffloadCache;
 use crate::services::status::detect_geodb_in_dirs;
 use crate::services::tunnel::state::LiveRuntime;
-use crate::services::tunnel::{execute_teardown_plan, ReloadGate, TeardownExecutor, TeardownResult};
+use crate::services::tunnel::{execute_plan, ReloadGate, TeardownExecutor, TeardownResult};
 use lark_core::config_generator::GeoDbStatus;
 use lark_core::diagnostics::{AppErrorPayload, Warning};
 use lark_core::error::{AppError, AppResult};
@@ -213,16 +213,16 @@ impl TeardownExecutor for RecordingTeardownExecutor {
         Ok(true)
     }
 
-    async fn clear_protected_dns_nrpt(&mut self) {
+    async fn clear_dns(&mut self) {
         self.calls.push(ProtectionStep::ClearProtectedDnsNrpt);
     }
 
-    async fn commit_session_end(&mut self, kill_switch: &KillSwitchOutcome) {
+    async fn commit_end(&mut self, kill_switch: &KillSwitchOutcome) {
         self.calls.push(ProtectionStep::CommitSessionEnd);
         self.committed_outcomes.push(kill_switch.clone());
     }
 
-    async fn stop_mihomo_handles(&mut self) {
+    async fn stop_mihomo(&mut self) {
         self.calls.push(ProtectionStep::StopMihomoHandles);
     }
 
@@ -230,15 +230,15 @@ impl TeardownExecutor for RecordingTeardownExecutor {
         self.calls.push(ProtectionStep::StopInterceptor);
     }
 
-    async fn notify_modules_disconnected(&mut self) {
+    async fn notify_disconnect(&mut self) {
         self.calls.push(ProtectionStep::NotifyModulesDisconnected);
     }
 
-    async fn notify_modules_shutdown(&mut self) {
+    async fn notify_shutdown(&mut self) {
         self.calls.push(ProtectionStep::NotifyModulesShutdown);
     }
 
-    async fn emit_cleared_streams(&mut self) {
+    async fn clear_streams(&mut self) {
         self.calls.push(ProtectionStep::EmitClearedStreams);
     }
 }
@@ -278,7 +278,7 @@ async fn execute_teardown_plan_runs_every_planned_step_in_order() {
     for trigger in triggers {
         let plan = plan_teardown(&full_teardown_ctx(trigger.clone()));
         let mut executor = RecordingTeardownExecutor::default();
-        let result = execute_teardown_plan(&plan, &mut executor).await;
+        let result = execute_plan(&plan, &mut executor).await;
         assert!(matches!(result, TeardownResult::Completed), "trigger={trigger:?}");
         assert_eq!(executor.calls, plan.steps, "trigger={trigger:?}");
 
@@ -311,7 +311,7 @@ async fn execute_teardown_plan_aborts_upgrade_pause_when_kill_switch_fails() {
             ..RecordingTeardownExecutor::default()
         };
 
-        let TeardownResult::AbortedOnKillSwitch(err) = execute_teardown_plan(&plan, &mut executor).await else {
+        let TeardownResult::AbortedOnKillSwitch(err) = execute_plan(&plan, &mut executor).await else {
             panic!("upgrade pause must abort on Kill-Switch failure ({trigger:?})");
         };
         assert!(err.to_string().contains("wfp unavailable"));
@@ -332,7 +332,7 @@ async fn execute_teardown_plan_continues_cleanup_and_reports_kill_switch_failure
             ..RecordingTeardownExecutor::default()
         };
 
-        let result = execute_teardown_plan(&plan, &mut executor).await;
+        let result = execute_plan(&plan, &mut executor).await;
         assert!(matches!(result, TeardownResult::Completed), "trigger={trigger:?}");
         assert_eq!(executor.calls, plan.steps, "trigger={trigger:?}");
         for outcome in &executor.committed_outcomes {
@@ -654,7 +654,7 @@ async fn live_runtime_cold_connect_shield_failure_rolls_back_fail_closed() {
         detail: "filter apply failed".to_string(),
     };
     runtime
-        .set_connecting_shield(
+        .set_shield(
             ShieldState {
                 kill_switch_engaged: true,
                 transient_shield_engaged: false,
@@ -671,11 +671,11 @@ async fn live_runtime_cold_connect_shield_failure_rolls_back_fail_closed() {
     assert_eq!(connecting_view.last_error, None);
 
     let error = AppErrorPayload::MihomoNotFound;
-    let (preserved, next_state) = runtime
-        .rollback_shield_failure(error.clone(), true, Some(shield_warning.clone()))
+    let preserved = runtime
+        .rollback_shield(error.clone(), true, Some(shield_warning.clone()))
         .await;
     assert!(!preserved);
-    assert_eq!(next_state, ConnectionState::Error);
+    assert_eq!(runtime.connection_state().await, ConnectionState::Error);
 
     let error_view = runtime.snapshot_for_status().await;
     assert_eq!(error_view.connection_state, ConnectionState::Error);
@@ -697,10 +697,10 @@ async fn live_runtime_clear_idle_error_preserves_kill_switch_state_and_warnings(
         target: r"C:\Program Files\Example\app.exe".to_string(),
     };
     runtime
-        .rollback_shield_failure(AppErrorPayload::MihomoNotFound, true, Some(ks_warning.clone()))
+        .rollback_shield(AppErrorPayload::MihomoNotFound, true, Some(ks_warning.clone()))
         .await;
     runtime
-        .set_kill_switch_disconnected_state(true, Some(ks_warning.clone()), vec![target_warning.clone()])
+        .set_idle_kill_switch(true, Some(ks_warning.clone()), vec![target_warning.clone()])
         .await;
 
     runtime.clear_idle_error().await;
@@ -727,15 +727,15 @@ async fn live_runtime_updates_target_warnings_and_filters_scm_interceptor_warnin
     };
 
     runtime
-        .set_kill_switch_disconnected_state(false, None, vec![first_target.clone()])
+        .set_idle_kill_switch(false, None, vec![first_target.clone()])
         .await;
     assert_eq!(runtime.snapshot_for_status().await.runtime_warnings, vec![first_target]);
 
     runtime
-        .set_kill_switch_disconnected_state(false, None, vec![second_target.clone()])
+        .set_idle_kill_switch(false, None, vec![second_target.clone()])
         .await;
     runtime
-        .set_interceptor_state(InterceptorState {
+        .set_interceptor(InterceptorState {
             active: true,
             version: Some("1.2.3".to_string()),
             driver_running: true,
@@ -788,7 +788,7 @@ async fn live_runtime_plan_transition_returns_cold_restart_when_idle_or_connecti
     );
 
     runtime
-        .rollback_shield_failure(AppErrorPayload::MihomoNotFound, false, None)
+        .rollback_shield(AppErrorPayload::MihomoNotFound, false, None)
         .await;
     assert_eq!(
         runtime.plan_transition(&desired, TransitionTrigger::Connect).await,
@@ -954,7 +954,7 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
         ..RecordingTeardownExecutor::default()
     };
     assert!(matches!(
-        execute_teardown_plan(&pause_plan, &mut abort_exec).await,
+        execute_plan(&pause_plan, &mut abort_exec).await,
         TeardownResult::AbortedOnKillSwitch(_)
     ));
     assert!(!abort_exec.calls.contains(&ProtectionStep::StopInterceptor));
@@ -967,7 +967,7 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
     });
     let mut ok_exec = RecordingTeardownExecutor::default();
     assert!(matches!(
-        execute_teardown_plan(&pause_no_ks, &mut ok_exec).await,
+        execute_plan(&pause_no_ks, &mut ok_exec).await,
         TeardownResult::Completed
     ));
     assert_eq!(ok_exec.calls, vec![ProtectionStep::StopInterceptor]);
@@ -980,7 +980,7 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
     });
     let mut watchdog_exec = RecordingTeardownExecutor::default();
     assert!(matches!(
-        execute_teardown_plan(&watchdog_no_ks, &mut watchdog_exec).await,
+        execute_plan(&watchdog_no_ks, &mut watchdog_exec).await,
         TeardownResult::Completed
     ));
     assert_eq!(watchdog_exec.committed_outcomes, vec![KillSwitchOutcome::NotAttempted]);
@@ -1001,7 +1001,7 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
     });
     let mut shield_exec = RecordingTeardownExecutor::default();
     assert!(matches!(
-        execute_teardown_plan(&shield_rollback, &mut shield_exec).await,
+        execute_plan(&shield_rollback, &mut shield_exec).await,
         TeardownResult::Completed
     ));
     assert_eq!(
@@ -1023,7 +1023,7 @@ async fn execute_teardown_plan_never_stops_interceptor_on_abort_and_tracks_watch
     });
     let mut bare_exec = RecordingTeardownExecutor::default();
     assert!(matches!(
-        execute_teardown_plan(&bare_rollback, &mut bare_exec).await,
+        execute_plan(&bare_rollback, &mut bare_exec).await,
         TeardownResult::Completed
     ));
     assert_eq!(bare_exec.committed_outcomes, vec![KillSwitchOutcome::NotAttempted]);
@@ -1114,7 +1114,7 @@ async fn reconcile_after_service_install_clears_stale_kill_switch_warning_and_en
 
     // Also simulate a stale idle Error phase (e.g. unauthorized caller from a prior service bind).
     live.begin_connect().await;
-    live.rollback_shield_failure(
+    live.rollback_shield(
         AppErrorPayload::ServiceUnauthorizedCaller,
         false,
         Some(Warning::KillSwitchEngageFailed {

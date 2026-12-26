@@ -22,5 +22,5 @@ pub use self::protection::ProtectionOps;
 #[cfg(test)]
 pub(crate) use self::reload_gate::ReloadGate;
 #[cfg(test)]
-pub(crate) use self::teardown::{execute_teardown_plan, TeardownExecutor, TeardownResult};
+pub(crate) use self::teardown::{execute_plan, TeardownExecutor, TeardownResult};
 pub use self::upgrade::{UpgradePauseKind, UpgradeSessionPause};

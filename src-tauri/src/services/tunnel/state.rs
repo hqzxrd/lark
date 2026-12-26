@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::infra::interceptor::InterceptorState;
 use crate::infra::mihomo::{MihomoClient, MihomoProcess, MihomoStreamHandle};
+use crate::services::tunnel::adapters::AdapterBinding;
 
 /// Ephemeral local ports and credentials allocated for a single `mihomo` session.
 #[derive(Clone)]
@@ -39,7 +40,7 @@ pub(crate) struct ActiveSessionHandles {
 }
 
 impl ActiveSessionHandles {
-    pub(crate) fn stop_handles(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if let Some(handle) = self.latency_poller.take() {
             handle.abort();
         }
@@ -51,7 +52,7 @@ impl ActiveSessionHandles {
         }
     }
 
-    pub(crate) fn replace_latency_poller(&mut self, handle: JoinHandle<()>) {
+    pub(crate) fn replace_poller(&mut self, handle: JoinHandle<()>) {
         if let Some(old) = self.latency_poller.replace(handle) {
             old.abort();
         }
@@ -60,7 +61,7 @@ impl ActiveSessionHandles {
 
 impl Drop for ActiveSessionHandles {
     fn drop(&mut self) {
-        self.stop_handles();
+        self.stop();
     }
 }
 
@@ -86,18 +87,19 @@ pub(crate) struct DisconnectOutcome {
     pub error_override: Option<AppErrorPayload>,
 }
 
-/// Domain fields applied atomically to the active session after a hot-reload succeeds.
-pub(crate) struct HotReloadCommit {
+/// Domain fields applied atomically to the active session after a hot reload succeeds.
+pub(crate) struct SessionCommit {
     pub profile_id: ProfileId,
     pub proxy_name_map: Option<HashMap<String, String>>,
-    pub bound_physical_interface: Option<String>,
+    pub sibling_profile_ids: Vec<ProfileId>,
+    pub binding: AdapterBinding,
     pub physical_binding_warning: Option<Warning>,
-    pub bound_virtual_interfaces: Vec<String>,
     pub signatures: SessionSignatures,
     pub kill_switch_target_warnings: Vec<Warning>,
     pub health: SessionHealth,
     pub last_error: Option<AppErrorPayload>,
     pub restart_latency_poller: bool,
+    /// `None` preserves the previous interceptor state during hot reload.
     pub interceptor_state: Option<InterceptorState>,
 }
 
@@ -154,7 +156,7 @@ impl LiveRuntime {
         self.connection_state().await.is_active()
     }
 
-    pub(crate) async fn needs_service_recovery(&self) -> bool {
+    pub(crate) async fn needs_recovery(&self) -> bool {
         self.inner.read().await.phase.needs_service_recovery()
     }
 
@@ -177,7 +179,7 @@ impl LiveRuntime {
         current_session(&inner.phase).map(|session| session.handles.client.clone())
     }
 
-    pub(crate) async fn live_proxy_target(&self, profile_id: &ProfileId) -> Option<LiveProxyTarget> {
+    pub(crate) async fn proxy_target(&self, profile_id: &ProfileId) -> Option<LiveProxyTarget> {
         let inner = self.inner.read().await;
         if !inner.phase.connection_state().is_running() {
             return None;
@@ -210,7 +212,7 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn set_last_traffic(&self, sample: TrafficSample) {
+    pub(crate) async fn set_traffic(&self, sample: TrafficSample) {
         self.inner.write().await.last_traffic = sample;
     }
 
@@ -226,10 +228,10 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn replace_latency_poller(&self, handle: JoinHandle<()>) {
+    pub(crate) async fn replace_poller(&self, handle: JoinHandle<()>) {
         let mut inner = self.inner.write().await;
         if let Some(session) = inner.phase.active_session_mut() {
-            session.handles.replace_latency_poller(handle);
+            session.handles.replace_poller(handle);
         } else {
             handle.abort();
         }
@@ -268,7 +270,7 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn set_connecting_shield(&self, shield: ShieldState, kill_switch_warning: Option<Warning>) {
+    pub(crate) async fn set_shield(&self, shield: ShieldState, kill_switch_warning: Option<Warning>) {
         let mut inner = self.inner.write().await;
         if let TunnelPhase::Connecting {
             shield: current_shield,
@@ -281,12 +283,12 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn rollback_shield_failure(
+    pub(crate) async fn rollback_shield(
         &self,
         error: AppErrorPayload,
         kill_switch_blocked: bool,
         kill_switch_warning: Option<Warning>,
-    ) -> (bool, ConnectionState) {
+    ) -> bool {
         let mut inner = self.inner.write().await;
         let previous_still_alive = match &mut inner.phase {
             TunnelPhase::Connecting {
@@ -299,29 +301,28 @@ impl LiveRuntime {
         let (next_phase, detached) =
             phase.rollback_shield_failure(error, kill_switch_blocked, kill_switch_warning, previous_still_alive);
         let preserved_live_session = matches!(next_phase, TunnelPhase::Active(_));
-        let resulting_state = next_phase.connection_state();
         if let Some(ref dead_previous) = detached {
-            record_detached_session(&mut inner, dead_previous);
+            record_detached(&mut inner, dead_previous);
         }
         inner.phase = next_phase;
         drop(inner);
         if let Some(mut dead_previous) = detached {
-            dead_previous.handles.stop_handles();
+            dead_previous.handles.stop();
         }
-        (preserved_live_session, resulting_state)
+        preserved_live_session
     }
 
-    pub(crate) async fn detach_previous_for_restart(&self) -> Option<ActiveSessionHandles> {
+    pub(crate) async fn detach_previous(&self) -> Option<ActiveSessionHandles> {
         let mut inner = self.inner.write().await;
         let detached = match &mut inner.phase {
             TunnelPhase::Connecting { previous, .. } => previous.take().map(|session| *session),
             _ => None,
         }?;
-        record_detached_session(&mut inner, &detached);
+        record_detached(&mut inner, &detached);
         Some(detached.handles)
     }
 
-    pub(crate) async fn commit_active(
+    pub(crate) async fn commit(
         &self,
         session: ActiveSession<ActiveSessionHandles>,
         interceptor_state: InterceptorState,
@@ -332,17 +333,13 @@ impl LiveRuntime {
         let (next_phase, detached) = phase.commit_active(session);
         inner.phase = next_phase;
         if let Some(previous) = detached {
-            record_detached_session(&mut inner, &previous);
+            record_detached(&mut inner, &previous);
             return Some(previous.handles);
         }
         None
     }
 
-    pub(crate) async fn record_reload_shield_failure(
-        &self,
-        error: AppErrorPayload,
-        kill_switch_warning: Option<Warning>,
-    ) {
+    pub(crate) async fn record_shield_error(&self, error: AppErrorPayload, kill_switch_warning: Option<Warning>) {
         let mut inner = self.inner.write().await;
         if let Some(session) = inner.phase.active_session_mut() {
             session.last_error = Some(error);
@@ -352,7 +349,7 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn commit_hot_reload(&self, commit: HotReloadCommit) {
+    pub(crate) async fn commit_hot(&self, commit: SessionCommit) {
         let mut inner = self.inner.write().await;
         if let Some(state) = commit.interceptor_state {
             inner.interceptor_state = state;
@@ -362,9 +359,9 @@ impl LiveRuntime {
             if let Some(proxy_name_map) = commit.proxy_name_map {
                 session.handles.proxy_name_map = proxy_name_map;
             }
-            session.bound_physical_interface = commit.bound_physical_interface;
+            session.bound_physical_interface = commit.binding.physical;
             session.physical_binding_warning = commit.physical_binding_warning;
-            session.bound_virtual_interfaces = commit.bound_virtual_interfaces;
+            session.bound_virtual_interfaces = commit.binding.virtual_aliases;
             session.signatures = commit.signatures;
             session.kill_switch_target_warnings = commit.kill_switch_target_warnings;
             session.health = commit.health;
@@ -381,11 +378,11 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn set_interceptor_state(&self, state: InterceptorState) {
+    pub(crate) async fn set_interceptor(&self, state: InterceptorState) {
         self.inner.write().await.interceptor_state = state;
     }
 
-    pub(crate) async fn mark_degraded(
+    pub(crate) async fn degrade(
         &self,
         reason: DegradedReason,
         kill_switch_blocked: bool,
@@ -402,7 +399,7 @@ impl LiveRuntime {
             .mark_degraded(reason, kill_switch_blocked, kill_switch_warning, last_error)
     }
 
-    pub(crate) async fn recover_healthy(&self, interceptor_state: Option<InterceptorState>) -> bool {
+    pub(crate) async fn recover(&self, interceptor_state: Option<InterceptorState>) -> bool {
         let mut inner = self.inner.write().await;
         if let Some(state) = interceptor_state {
             inner.interceptor_state = state;
@@ -410,11 +407,11 @@ impl LiveRuntime {
         inner.phase.recover_healthy()
     }
 
-    pub(crate) async fn set_protected_dns_upstream_down(&self, down: bool) -> bool {
+    pub(crate) async fn set_upstream_down(&self, down: bool) -> bool {
         self.inner.write().await.phase.set_protected_dns_upstream_down(down)
     }
 
-    pub(crate) async fn set_kill_switch_disconnected_state(
+    pub(crate) async fn set_idle_kill_switch(
         &self,
         blocked: bool,
         warning: Option<Warning>,
@@ -444,7 +441,7 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) async fn fail_session(
+    pub(crate) async fn fail(
         &self,
         error: AppErrorPayload,
         kill_switch_blocked: bool,
@@ -455,13 +452,13 @@ impl LiveRuntime {
         let (next_phase, detached) = phase.fail(error, kill_switch_blocked, kill_switch_warning);
         inner.phase = next_phase;
         if let Some(session) = detached {
-            record_detached_session(&mut inner, &session);
+            record_detached(&mut inner, &session);
             return Some(session.handles);
         }
         None
     }
 
-    pub(crate) async fn disconnect_session(&self, outcome: DisconnectOutcome) -> Option<ActiveSessionHandles> {
+    pub(crate) async fn disconnect(&self, outcome: DisconnectOutcome) -> Option<ActiveSessionHandles> {
         let mut inner = self.inner.write().await;
         let phase = std::mem::take(&mut inner.phase);
         let (next_phase, detached) = phase.disconnect(
@@ -471,7 +468,7 @@ impl LiveRuntime {
         );
         inner.phase = next_phase;
         if let Some(session) = detached {
-            record_detached_session(&mut inner, &session);
+            record_detached(&mut inner, &session);
             return Some(session.handles);
         }
         None
@@ -486,16 +483,16 @@ impl LiveRuntime {
         plan_transition(&inner.phase, mihomo_alive, desired, trigger)
     }
 
-    pub(crate) async fn active_adapter_binding(&self) -> Option<(Option<String>, Vec<String>)> {
+    pub(crate) async fn adapter_binding(&self) -> Option<AdapterBinding> {
         let inner = self.inner.read().await;
         let session = inner.phase.active_session()?;
-        Some((
-            session.bound_physical_interface.clone(),
-            session.bound_virtual_interfaces.clone(),
-        ))
+        Some(AdapterBinding {
+            physical: session.bound_physical_interface.clone(),
+            virtual_aliases: session.bound_virtual_interfaces.clone(),
+        })
     }
 
-    pub(crate) async fn active_session_context(&self) -> Option<ActiveSessionContext> {
+    pub(crate) async fn session_context(&self) -> Option<ActiveSessionContext> {
         let inner = self.inner.read().await;
         let session = inner.phase.active_session()?;
         Some(ActiveSessionContext {
@@ -572,7 +569,7 @@ fn current_session(phase: &TunnelPhase<ActiveSessionHandles>) -> Option<&ActiveS
     }
 }
 
-fn record_detached_session(inner: &mut RuntimeInner, session: &ActiveSession<ActiveSessionHandles>) {
+fn record_detached(inner: &mut RuntimeInner, session: &ActiveSession<ActiveSessionHandles>) {
     inner.last_traffic = TrafficSample::default();
     inner.last_mihomo_logs = session.handles.process.recent_logs();
 }

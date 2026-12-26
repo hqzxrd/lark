@@ -2,21 +2,23 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use lark_core::error::AppResult;
-use lark_core::models::{AppRule, AppSettings, TrafficSample};
+use lark_core::models::TrafficSample;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
 use crate::modules::{ModuleHooksSnapshot, ModuleRegistry};
+use crate::services::blocking::run_blocking_logged;
 use crate::services::config::{ConfigStore, MihomoVersionCache};
 use crate::services::events::EventSinkSlot;
 use crate::services::service::ServiceSupervisor;
 use crate::services::status::StatusService;
 use crate::services::tunnel::controller::TunnelDeps;
-use crate::services::tunnel::protection::ProtectionOps;
+use crate::services::tunnel::protection::{ProtectionOps, ProtectionScope};
 use crate::services::tunnel::state::LiveRuntime;
 use crate::sync::MutexExt;
+
+pub(super) type LifecycleGuard = tokio::sync::OwnedMutexGuard<()>;
 
 #[derive(Clone)]
 pub(super) struct TunnelShared {
@@ -51,49 +53,47 @@ impl TunnelShared {
         }
     }
 
+    pub(super) async fn lock_lifecycle(&self) -> LifecycleGuard {
+        Arc::clone(&self.lifecycle_lock).lock_owned().await
+    }
+
     pub(super) fn dirty_state_path(&self) -> String {
         self.config.storage().dirty_state_path().to_string_lossy().to_string()
     }
 
-    pub(super) async fn collect_module_hooks(&self) -> ModuleHooksSnapshot {
+    pub(super) async fn collect_hooks(&self) -> ModuleHooksSnapshot {
         let modules = Arc::clone(&self.modules);
-        match tokio::task::spawn_blocking(move || modules.collect_hooks()).await {
-            Ok(hooks) => hooks,
-            Err(err) => {
-                warn!("Module hooks collection worker failed: {err}");
-                ModuleHooksSnapshot::default()
-            }
-        }
+        run_blocking_logged("Module hooks collection", move || modules.collect_hooks())
+            .await
+            .unwrap_or_default()
     }
 
-    pub(super) async fn engage_kill_switch_with_current_hooks(
-        &self,
-        app_rules: &[AppRule],
-        settings: &AppSettings,
-    ) -> AppResult<()> {
-        let hooks = self.collect_module_hooks().await;
-        self.protection.engage_block(app_rules, settings, &hooks).await
+    pub(super) async fn protection_scope(&self) -> ProtectionScope {
+        let (app_rules, settings) = {
+            let data = self.config.read().await;
+            (data.app_rules.clone(), data.settings.clone())
+        };
+        let hooks = self.collect_hooks().await;
+        ProtectionScope::new(app_rules, settings, hooks)
     }
 
-    pub(super) async fn notify_modules_disconnected(&self) {
+    pub(super) async fn notify_disconnect(&self) {
         let modules = Arc::clone(&self.modules);
-        if let Err(err) = tokio::task::spawn_blocking(move || modules.notify_disconnected()).await {
-            warn!("Module disconnect notification worker failed: {err}");
-        }
+        let _ = run_blocking_logged("Module disconnect notification", move || modules.notify_disconnected()).await;
     }
 
-    pub(super) async fn emit_cleared_streams(&self) {
+    pub(super) async fn clear_streams(&self) {
         self.event_sink.emit_connections(&[]).await;
         self.event_sink.emit_traffic(&TrafficSample::default()).await;
     }
 
-    pub(super) fn capture_current_runtime_handle(&self) {
+    pub(super) fn capture_runtime(&self) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             *self.runtime_handle.lock_unpoisoned() = Some(handle);
         }
     }
 
-    pub(super) fn try_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+    pub(super) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
         tokio::runtime::Handle::try_current()
             .ok()
             .or_else(|| self.runtime_handle.lock_unpoisoned().clone())
@@ -103,7 +103,7 @@ impl TunnelShared {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let Some(handle) = self.try_runtime_handle() else {
+        let Some(handle) = self.runtime_handle() else {
             warn!("Cannot spawn background tunnel task: no active Tokio runtime handle");
             return;
         };
@@ -113,7 +113,7 @@ impl TunnelShared {
         tasks.push(join_handle.abort_handle());
     }
 
-    pub(super) fn abort_background_tasks(&self) {
+    pub(super) fn abort_tasks(&self) {
         let mut tasks = self.background_tasks.lock_unpoisoned();
         for task in tasks.drain(..) {
             task.abort();

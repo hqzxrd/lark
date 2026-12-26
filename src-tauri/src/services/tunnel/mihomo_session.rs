@@ -1,4 +1,4 @@
-//! Callers release Protected DNS NRPT before invoking [`stop_mihomo_handles`].
+//! Callers release Protected DNS NRPT before invoking [`stop`].
 
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use crate::infra::mihomo::{
 use crate::infra::network::{disable_windows_system_proxy, find_tcp_port_owner, read_windows_system_proxy};
 use crate::infra::storage::PortableStorage;
 use crate::modules::ModuleHooksSnapshot;
-use crate::services::blocking::{is_isolated_test_mode, run_blocking};
+use crate::services::blocking::{is_isolated_test_mode, run_blocking, run_blocking_logged};
 use crate::services::config::{ConfigStore, SessionInputs};
 use crate::services::events::EventSinkSlot;
 use crate::services::status::detect_geodb_in_dirs;
@@ -57,10 +57,7 @@ enum SpawnAttemptFailure {
     },
 }
 
-pub(crate) async fn resolve_mihomo_binary_async(
-    settings: &AppSettings,
-    storage: &PortableStorage,
-) -> AppResult<PathBuf> {
+pub(crate) async fn resolve_binary(settings: &AppSettings, storage: &PortableStorage) -> AppResult<PathBuf> {
     let settings_clone = settings.clone();
     let storage_clone = storage.clone();
     run_blocking(
@@ -70,10 +67,10 @@ pub(crate) async fn resolve_mihomo_binary_async(
     .await
 }
 
-pub(crate) fn allocate_session_ports(settings: &AppSettings) -> AppResult<SessionPorts> {
+pub(crate) fn allocate_ports(settings: &AppSettings) -> AppResult<SessionPorts> {
     let api_port = pick_free_local_port()?;
-    let app_standard_port = pick_distinct_free_port(&[settings.standard_port, settings.strict_port, api_port])?;
-    let app_strict_port = pick_distinct_free_port(&[
+    let app_standard_port = pick_distinct_port(&[settings.standard_port, settings.strict_port, api_port])?;
+    let app_strict_port = pick_distinct_port(&[
         settings.standard_port,
         settings.strict_port,
         api_port,
@@ -88,14 +85,13 @@ pub(crate) fn allocate_session_ports(settings: &AppSettings) -> AppResult<Sessio
     })
 }
 
-pub(crate) async fn verify_connect_proxy_ports_free(settings: &AppSettings) -> AppResult<()> {
+pub(crate) async fn verify_ports(settings: &AppSettings) -> AppResult<()> {
     let standard_port = settings.standard_port;
     let strict_port = settings.strict_port;
     run_blocking(
         |err| AppError::Mihomo(format!("Port pre-flight worker failed: {err}")),
         move || {
-            if let Some(busy) =
-                find_busy_local_port(&[(PortRole::Standard, standard_port), (PortRole::Strict, strict_port)])
+            if let Some(busy) = find_busy_port(&[(PortRole::Standard, standard_port), (PortRole::Strict, strict_port)])
             {
                 return Err(AppError::Coded(AppErrorPayload::PortBusy {
                     protocol: busy.protocol.to_string(),
@@ -111,11 +107,11 @@ pub(crate) async fn verify_connect_proxy_ports_free(settings: &AppSettings) -> A
 }
 
 /// A stale loopback system proxy would bypass per-app interception after connect.
-pub(crate) async fn clear_stale_loopback_system_proxy() {
+pub(crate) async fn clear_stale_proxy() {
     if is_isolated_test_mode() {
         return;
     }
-    if let Err(err) = tokio::task::spawn_blocking(|| {
+    let _ = run_blocking_logged("Stale loopback proxy cleanup", || {
         let Some(proxy_server) = read_windows_system_proxy() else {
             return;
         };
@@ -129,30 +125,21 @@ pub(crate) async fn clear_stale_loopback_system_proxy() {
             info!("Auto-disabled stale loopback Windows system proxy ({proxy_server})");
         }
     })
-    .await
-    {
-        warn!("Stale loopback proxy cleanup worker failed: {err}");
-    }
+    .await;
 }
 
-pub(crate) async fn sync_and_detect_runtime_geodb(storage: &PortableStorage, mihomo_bin: &Path) -> GeoDbStatus {
+pub(crate) async fn sync_geodb(storage: &PortableStorage, mihomo_bin: &Path) -> GeoDbStatus {
     let bin_for_geo = mihomo_bin.to_path_buf();
     let storage_for_geo = storage.clone();
-    match tokio::task::spawn_blocking(move || {
-        sync_geo_databases(&bin_for_geo, &storage_for_geo);
+    run_blocking_logged("GeoDB sync", move || {
+        sync_geo_files(&bin_for_geo, &storage_for_geo);
         detect_geodb_in_dirs(&[storage_for_geo.runtime_dir()])
     })
     .await
-    {
-        Ok(status) => status,
-        Err(err) => {
-            warn!("GeoDB sync worker failed: {err}");
-            GeoDbStatus::all_present()
-        }
-    }
+    .unwrap_or_else(GeoDbStatus::all_present)
 }
 
-pub(crate) fn generate_session_config(
+pub(crate) fn generate_config(
     inputs: &SessionInputs,
     module_hooks: &ModuleHooksSnapshot,
     ports: &SessionPorts,
@@ -193,7 +180,7 @@ where
     let mut attempt_with_externals = true;
 
     loop {
-        let (process, client) = match try_spawn_mihomo_once(storage, binary_path, ports, &generated.yaml).await {
+        let (process, client) = match try_spawn(storage, binary_path, ports, &generated.yaml).await {
             Ok(pair) => pair,
             Err(SpawnAttemptFailure::HardError(err)) => return Err(err),
             Err(SpawnAttemptFailure::WaitFailed {
@@ -212,7 +199,7 @@ where
                         continue;
                     }
                 }
-                return Err(build_mihomo_startup_error(&wait_error, exit_status, &recent_logs));
+                return Err(startup_error(&wait_error, exit_status, &recent_logs));
             }
         };
 
@@ -222,7 +209,7 @@ where
             .find(|line| line.contains(MIHOMO_LISTEN_ERR_MARKER))
             .cloned()
         {
-            stop_mihomo_process(process, "after bind error").await;
+            stop_process(process, "after bind error").await;
             return Err(AppError::Coded(AppErrorPayload::MihomoBindFailed {
                 detail: bind_error_line,
             }));
@@ -233,7 +220,7 @@ where
 }
 
 /// Retries with only the active profile before asking the caller to cold-restart.
-pub(crate) async fn reload_mihomo_with_fallback<F>(
+pub(crate) async fn reload_config<F>(
     client: &MihomoClient,
     mut generated: GeneratedMihomoConfig,
     generate_minimal: F,
@@ -264,7 +251,7 @@ where
 }
 
 /// Spawns `/traffic` and `/connections` WebSocket streams merging monotonic byte totals.
-pub(crate) fn spawn_live_streams(
+pub(crate) fn spawn_streams(
     client: &MihomoClient,
     live: Arc<LiveRuntime>,
     config: Arc<ConfigStore>,
@@ -299,7 +286,7 @@ pub(crate) fn spawn_live_streams(
         let live_update = Arc::clone(&live_traffic);
         let sink_update = Arc::clone(&sink_traffic);
         handle_traffic.spawn(async move {
-            live_update.set_last_traffic(merged.clone()).await;
+            live_update.set_traffic(merged.clone()).await;
             sink_update.emit_traffic(&merged).await;
         });
     });
@@ -322,7 +309,7 @@ pub(crate) fn spawn_live_streams(
             let sink_update = Arc::clone(&sink_connections);
             let connections = snapshot.connections;
             runtime_handle.spawn(async move {
-                live_update.set_last_traffic(merged.clone()).await;
+                live_update.set_traffic(merged.clone()).await;
                 sink_update.emit_connections(&connections).await;
                 sink_update.emit_traffic(&merged).await;
             });
@@ -332,21 +319,21 @@ pub(crate) fn spawn_live_streams(
     (Some(traffic_stream), Some(connections_stream))
 }
 
-pub(crate) async fn stop_mihomo_handles(mut handles: ActiveSessionHandles) {
-    handles.stop_handles();
+pub(crate) async fn stop(mut handles: ActiveSessionHandles) {
+    handles.stop();
     // Move the whole `ActiveSessionHandles` into the closure because it implements `Drop`.
     if let Err(err) = tokio::task::spawn_blocking(move || handles.process.stop()).await {
         warn!("mihomo stop worker failed during handle teardown: {err}");
     }
 }
 
-async fn stop_mihomo_process(mut process: MihomoProcess, context: &str) {
+async fn stop_process(mut process: MihomoProcess, context: &str) {
     if let Err(err) = tokio::task::spawn_blocking(move || process.stop()).await {
         warn!("mihomo stop worker failed {context}: {err}");
     }
 }
 
-async fn try_spawn_mihomo_once(
+async fn try_spawn(
     storage: &PortableStorage,
     binary_path: &Path,
     ports: &SessionPorts,
@@ -374,7 +361,7 @@ async fn try_spawn_mihomo_once(
     let candidate_client = match MihomoClient::new(ports.api_port, ports.api_secret.clone()) {
         Ok(client) => client,
         Err(err) => {
-            stop_mihomo_process(candidate_process, "after client init error").await;
+            stop_process(candidate_process, "after client init error").await;
             return Err(SpawnAttemptFailure::HardError(err));
         }
     };
@@ -388,7 +375,7 @@ async fn try_spawn_mihomo_once(
             tokio::time::sleep(MIHOMO_EXIT_SETTLE_DELAY).await;
             let exit_status = candidate_process.try_exit_status();
             let recent_logs = candidate_process.recent_logs();
-            stop_mihomo_process(candidate_process, "after readiness timeout").await;
+            stop_process(candidate_process, "after readiness timeout").await;
             Err(SpawnAttemptFailure::WaitFailed {
                 wait_error,
                 exit_status,
@@ -398,7 +385,7 @@ async fn try_spawn_mihomo_once(
     }
 }
 
-fn build_mihomo_startup_error(
+fn startup_error(
     wait_error: &AppError,
     exit_status: Option<std::process::ExitStatus>,
     recent_logs: &[String],
@@ -442,7 +429,7 @@ fn build_mihomo_startup_error(
     AppError::Mihomo(message)
 }
 
-fn sync_geo_databases(mihomo_bin: &Path, storage: &PortableStorage) {
+fn sync_geo_files(mihomo_bin: &Path, storage: &PortableStorage) {
     let runtime_dir = storage.runtime_dir();
     if let Err(err) = std::fs::create_dir_all(&runtime_dir) {
         warn!(
@@ -461,11 +448,11 @@ fn sync_geo_databases(mihomo_bin: &Path, storage: &PortableStorage) {
     }
 
     for file in GEO_FILES {
-        sync_single_geo_file(file, &search_dirs, &runtime_dir);
+        sync_geo_file(file, &search_dirs, &runtime_dir);
     }
 }
 
-fn sync_single_geo_file(file: &str, search_dirs: &[PathBuf], runtime_dir: &Path) {
+fn sync_geo_file(file: &str, search_dirs: &[PathBuf], runtime_dir: &Path) {
     let destination = runtime_dir.join(file);
     let destination_meta = destination
         .metadata()
@@ -501,7 +488,7 @@ fn sync_single_geo_file(file: &str, search_dirs: &[PathBuf], runtime_dir: &Path)
     }
 }
 
-fn find_busy_local_port(ports: &[(PortRole, u16)]) -> Option<BusyLocalPort> {
+fn find_busy_port(ports: &[(PortRole, u16)]) -> Option<BusyLocalPort> {
     for &(role, port) in ports {
         let tcp_busy = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err();
         let udp_busy = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err();
@@ -519,7 +506,7 @@ fn find_busy_local_port(ports: &[(PortRole, u16)]) -> Option<BusyLocalPort> {
     None
 }
 
-fn pick_distinct_free_port(excluded: &[u16]) -> AppResult<u16> {
+fn pick_distinct_port(excluded: &[u16]) -> AppResult<u16> {
     for _ in 0..PORT_PICK_MAX_ATTEMPTS {
         let port = pick_free_local_port()?;
         if !excluded.contains(&port) {

@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use tracing::info;
-
 use crate::infra::network::{detect_physical_adapter, list_adapters};
 use crate::modules::{ModuleHooksSnapshot, ModuleRegistry};
 use crate::services::blocking::run_blocking;
@@ -13,17 +11,17 @@ use lark_core::error::{AppError, AppResult};
 use lark_core::models::Profile;
 use lark_core::session::{SessionSignatures, SignatureInput};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PhysicalBindingLogMode {
-    LogSummary,
-    Silent,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdapterBinding {
+    /// `None` means no physical interface is bound (disabled, loopback, or unresolved).
+    pub physical: Option<String>,
+    pub virtual_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedSessionHooks {
     pub module_hooks: ModuleHooksSnapshot,
-    pub bound_physical_interface: Option<String>,
-    pub virtual_interface_aliases: Vec<String>,
+    pub binding: AdapterBinding,
 }
 
 pub(super) fn compute_signatures(inputs: &SessionInputs, resolved_hooks: &ResolvedSessionHooks) -> SessionSignatures {
@@ -33,8 +31,8 @@ pub(super) fn compute_signatures(inputs: &SessionInputs, resolved_hooks: &Resolv
         app_rules: &inputs.app_rules,
         network_rules: &inputs.network_rules,
         module_hooks: &resolved_hooks.module_hooks,
-        bound_physical_interface: resolved_hooks.bound_physical_interface.as_deref(),
-        virtual_interface_aliases: &resolved_hooks.virtual_interface_aliases,
+        bound_physical_interface: resolved_hooks.binding.physical.as_deref(),
+        virtual_interface_aliases: &resolved_hooks.binding.virtual_aliases,
     })
 }
 
@@ -45,7 +43,7 @@ pub(crate) struct NetworkAdapterProbe {
     pub desired_virtual: Vec<String>,
 }
 
-pub(crate) async fn validate_profile_with_modules(
+pub(crate) async fn validate_profile(
     modules: &Arc<ModuleRegistry>,
     profile: &Profile,
     all_profiles: &[Profile],
@@ -61,11 +59,7 @@ pub(crate) async fn validate_profile_with_modules(
     .await
 }
 
-pub(crate) async fn collect_hooks_and_adapters(
-    modules: &Arc<ModuleRegistry>,
-    inputs: &SessionInputs,
-    log_mode: PhysicalBindingLogMode,
-) -> ResolvedSessionHooks {
+pub(crate) async fn resolve_hooks(modules: &Arc<ModuleRegistry>, inputs: &SessionInputs) -> ResolvedSessionHooks {
     let server_is_loopback = is_loopback_server(&inputs.profile.server);
     let bind_physical_interface = inputs.settings.bind_physical_interface;
     let need_virtual = inputs.app_rules.iter().any(|rule| rule.enabled);
@@ -73,46 +67,42 @@ pub(crate) async fn collect_hooks_and_adapters(
 
     let probed = tokio::task::spawn_blocking(move || {
         let mut module_hooks = modules_ref.collect_hooks();
-        let module_owns_interface = normalize_interface_override(&module_hooks.outbound_interface_override).is_some();
+        let module_owns_interface = normalize_override(&module_hooks.outbound_interface_override).is_some();
         let need_physical = bind_physical_interface && !module_owns_interface && !server_is_loopback;
 
-        let (detected_physical, virtual_interface_aliases) = if need_physical || need_virtual {
-            probe_adapters_blocking(&module_hooks.virtual_adapter_keywords, need_physical, need_virtual)
+        let binding = if need_physical || need_virtual {
+            detect_bindings(&module_hooks.virtual_adapter_keywords, need_physical, need_virtual)
         } else {
-            (None, Vec::new())
+            AdapterBinding::default()
         };
 
-        if let Some(ref physical_alias) = detected_physical {
+        if let Some(ref physical_alias) = binding.physical {
             module_hooks.outbound_interface_override = Some(physical_alias.clone());
         }
 
-        (module_hooks, detected_physical, virtual_interface_aliases)
+        (module_hooks, binding)
     })
     .await;
 
-    let (module_hooks, detected_physical, virtual_interface_aliases) = probed.unwrap_or_default();
+    let (module_hooks, binding) = probed.unwrap_or_default();
 
-    if let Some(ref physical_alias) = detected_physical {
-        if log_mode == PhysicalBindingLogMode::LogSummary {
-            info!("Binding mihomo outbound & DIRECT-PHYS to physical adapter '{physical_alias}'");
-        }
-    }
-
-    let bound_physical_interface = if server_is_loopback {
+    let physical = if server_is_loopback {
         None
     } else {
-        normalize_interface_override(&module_hooks.outbound_interface_override)
+        normalize_override(&module_hooks.outbound_interface_override)
     };
 
     ResolvedSessionHooks {
         module_hooks,
-        bound_physical_interface,
-        virtual_interface_aliases,
+        binding: AdapterBinding {
+            physical,
+            virtual_aliases: binding.virtual_aliases,
+        },
     }
 }
 
 /// Returns `None` when no adapter-dependent feature is active or the blocking probe fails.
-pub(crate) async fn probe_network_adapters(
+pub(crate) async fn probe_adapters(
     modules: &Arc<ModuleRegistry>,
     bind_physical_interface: bool,
     server_is_loopback: bool,
@@ -125,32 +115,31 @@ pub(crate) async fn probe_network_adapters(
     let modules_ref = Arc::clone(modules);
     tokio::task::spawn_blocking(move || {
         let hooks = modules_ref.collect_hooks();
-        let module_override = normalize_interface_override(&hooks.outbound_interface_override);
+        let module_override = normalize_override(&hooks.outbound_interface_override);
         let module_owns_interface = module_override.is_some();
         let need_physical = bind_physical_interface && !server_is_loopback && !module_owns_interface;
 
-        let (detected_physical, desired_virtual) =
-            probe_adapters_blocking(&hooks.virtual_adapter_keywords, need_physical, has_enabled_apps);
+        let binding = detect_bindings(&hooks.virtual_adapter_keywords, need_physical, has_enabled_apps);
 
         let desired_physical = if server_is_loopback {
             None
         } else if module_owns_interface {
             module_override
         } else {
-            detected_physical
+            binding.physical
         };
 
         NetworkAdapterProbe {
             module_owns_interface,
             desired_physical,
-            desired_virtual,
+            desired_virtual: binding.virtual_aliases,
         }
     })
     .await
     .ok()
 }
 
-fn normalize_interface_override(override_value: &Option<String>) -> Option<String> {
+fn normalize_override(override_value: &Option<String>) -> Option<String> {
     override_value
         .as_deref()
         .map(str::trim)
@@ -158,11 +147,7 @@ fn normalize_interface_override(override_value: &Option<String>) -> Option<Strin
         .map(str::to_string)
 }
 
-fn probe_adapters_blocking(
-    virtual_adapter_keywords: &[String],
-    detect_physical: bool,
-    list_virtual: bool,
-) -> (Option<String>, Vec<String>) {
+fn detect_bindings(virtual_adapter_keywords: &[String], detect_physical: bool, list_virtual: bool) -> AdapterBinding {
     let physical = if detect_physical {
         detect_physical_adapter(virtual_adapter_keywords)
             .ok()
@@ -186,5 +171,8 @@ fn probe_adapters_blocking(
         Vec::new()
     };
 
-    (physical, virtual_aliases)
+    AdapterBinding {
+        physical,
+        virtual_aliases,
+    }
 }

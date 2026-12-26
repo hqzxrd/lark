@@ -12,12 +12,12 @@ use tracing::{info, warn};
 
 use crate::infra::network::NetworkChangeWatcher;
 use crate::modules::ModuleRegistry;
-use crate::services::blocking::is_isolated_test_mode;
+use crate::services::blocking::{is_isolated_test_mode, run_blocking_logged};
 use crate::services::config::{probe_mihomo_version_for_settings, ConfigStore, MihomoVersionCache};
 use crate::services::events::{EventSinkSlot, RuntimeEventSink};
 use crate::services::service::ServiceSupervisor;
 use crate::services::status::StatusService;
-use crate::services::tunnel::adapters::probe_network_adapters;
+use crate::services::tunnel::adapters;
 use crate::services::tunnel::latency;
 use crate::services::tunnel::protection::ProtectionOps;
 use crate::services::tunnel::reload_gate::ReloadGate;
@@ -64,36 +64,36 @@ impl TunnelController {
     }
 
     pub async fn attach_event_sink(self: &Arc<Self>, sink: Arc<dyn RuntimeEventSink>) {
-        self.shared.capture_current_runtime_handle();
+        self.shared.capture_runtime();
         self.shared.event_sink.set(sink).await;
-        self.start_network_watcher_if_needed();
+        self.start_watcher();
 
         let this = Arc::clone(self);
         self.shared.spawn_tracked(async move {
-            this.probe_initial_mihomo_version_if_missing().await;
-            this.reconcile_startup_kill_switch().await;
+            this.probe_initial_version().await;
+            this.reconcile_startup().await;
             this.shared.status.emit_status().await;
         });
     }
 
     pub async fn connect(self: &Arc<Self>) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        let result = self.reconcile_locked(TransitionTrigger::Connect).await;
+        let lock = self.shared.lock_lifecycle().await;
+        let result = self.reconcile(&lock, TransitionTrigger::Connect).await;
         self.shared.status.emit_applying(false).await;
         result
     }
 
     pub async fn disconnect(&self) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        self.disconnect_locked(None).await
+        let lock = self.shared.lock_lifecycle().await;
+        self.teardown_session(&lock, None).await
     }
 
     pub async fn switch_profile(self: &Arc<Self>, profile_id: &ProfileId) -> AppResult<RuntimeStatus> {
         self.reload_gate.cancel_pending();
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        let result = self.switch_profile_locked(profile_id).await;
+        let lock = self.shared.lock_lifecycle().await;
+        let result = self.change_profile(&lock, profile_id).await;
         self.shared.status.emit_applying(false).await;
         result
     }
@@ -108,10 +108,10 @@ impl TunnelController {
         debounce_ms: u64,
         idle_kill_switch: IdleKillSwitchPolicy,
     ) {
-        self.schedule_background_reload_with_trigger(debounce_ms, idle_kill_switch, TransitionTrigger::ConfigChanged);
+        self.schedule_reload(debounce_ms, idle_kill_switch, TransitionTrigger::ConfigChanged);
     }
 
-    fn schedule_background_reload_with_trigger(
+    fn schedule_reload(
         self: &Arc<Self>,
         debounce_ms: u64,
         idle_kill_switch: IdleKillSwitchPolicy,
@@ -159,11 +159,11 @@ impl TunnelController {
     }
 
     pub async fn reconnect_if_active(self: &Arc<Self>, trigger: TransitionTrigger) -> AppResult<bool> {
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
+        let lock = self.shared.lock_lifecycle().await;
         if !self.shared.live.is_active().await {
             return Ok(false);
         }
-        self.reconcile_locked(trigger).await?;
+        self.reconcile(&lock, trigger).await?;
         Ok(true)
     }
 
@@ -172,12 +172,12 @@ impl TunnelController {
         let this = Arc::clone(self);
         self.shared.spawn_tracked(async move {
             this.reload_gate.cancel_pending();
-            let _lifecycle_guard = this.shared.lifecycle_lock.lock().await;
+            let lock = this.shared.lock_lifecycle().await;
             if !this.shared.live.is_active().await {
                 return;
             }
             warn!("Module triggered safety disconnect: {reason}");
-            if let Err(err) = this.disconnect_locked(Some(reason)).await {
+            if let Err(err) = this.teardown_session(&lock, Some(reason)).await {
                 warn!("Module safety disconnect error: {err}");
             }
         });
@@ -188,26 +188,26 @@ impl TunnelController {
     }
 
     pub async fn reconcile_disconnected_kill_switch(&self) {
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
-        self.reconcile_disconnected_locked().await;
+        let lock = self.shared.lock_lifecycle().await;
+        self.reconcile_idle(&lock).await;
     }
 
     /// Reconciles disconnected Kill-Switch state (clearing stale startup/service warnings
     /// and re-engaging fail-closed rules) or recovers a degraded/service-blocked active session
     /// after `lark-service` is installed or reinstalled.
     pub async fn reconcile_after_service_install(&self, service_connected: bool) {
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
+        let lock = self.shared.lock_lifecycle().await;
         if !self.shared.live.is_active().await {
             self.reload_gate.cancel_pending();
-            self.reconcile_disconnected_locked().await;
+            self.reconcile_idle(&lock).await;
             if service_connected {
                 self.shared.live.clear_idle_error().await;
             }
             return;
         }
-        if service_connected && self.shared.live.needs_service_recovery().await {
+        if service_connected && self.shared.live.needs_recovery().await {
             self.reload_gate.cancel_pending();
-            if let Err(err) = self.reconcile_locked(TransitionTrigger::Connect).await {
+            if let Err(err) = self.reconcile(&lock, TransitionTrigger::Connect).await {
                 warn!("Post-service-install tunnel recovery warning: {err}");
             }
             self.shared.status.emit_applying(false).await;
@@ -276,43 +276,36 @@ impl TunnelController {
     pub async fn shutdown(&self) {
         let watcher = self.network_watcher.lock_unpoisoned().take();
         if let Some(mut watcher) = watcher {
-            if let Err(err) = tokio::task::spawn_blocking(move || watcher.stop()).await {
-                warn!("Network watcher stop worker failed: {err}");
-            }
+            let _ = run_blocking_logged("Network watcher stop", move || watcher.stop()).await;
         }
         self.reload_gate.cancel_pending();
-        let _lifecycle_guard = self.shared.lifecycle_lock.lock().await;
+        let lock = self.shared.lock_lifecycle().await;
         // Abort only after acquiring the lock: an in-flight transition must finish so applied
         // NRPT/WFP state is recorded in `LiveRuntime` and torn down below; remaining tasks are
         // parked on the lock or debounce sleep, which are safe cancellation points.
-        self.shared.abort_background_tasks();
+        self.shared.abort_tasks();
         self.shared.live.abort_watchdog().await;
 
-        let (settings, app_rules) = {
-            let data = self.shared.config.read().await;
-            (data.settings.clone(), data.app_rules.clone())
-        };
-        let module_hooks = self.shared.collect_module_hooks().await;
+        let scope = self.shared.protection_scope().await;
         let had_protected_dns = self.shared.live.is_protected_dns_active().await;
 
         // Apply persistent Kill-Switch policy BEFORE tearing down Protected DNS, mihomo, or ProxiFyre.
         run_teardown(
+            &lock,
             &self.shared,
             TeardownTrigger::AppShutdown,
-            &settings,
-            &app_rules,
-            &module_hooks,
+            &scope,
             had_protected_dns,
             None,
         )
         .await;
     }
 
-    async fn handle_network_change_event(self: &Arc<Self>) {
+    async fn handle_network_change(self: &Arc<Self>) {
         if !self.shared.live.connection_state().await.is_running() {
             return;
         }
-        let Some((current_physical, current_virtual)) = self.shared.live.active_adapter_binding().await else {
+        let Some(binding) = self.shared.live.adapter_binding().await else {
             return;
         };
         let (bind_physical, has_enabled_apps, server_is_loopback) = {
@@ -329,7 +322,7 @@ impl TunnelController {
                 is_loopback,
             )
         };
-        let Some(probe) = probe_network_adapters(
+        let Some(probe) = adapters::probe_adapters(
             &self.shared.modules,
             bind_physical,
             server_is_loopback,
@@ -345,17 +338,17 @@ impl TunnelController {
             server_is_loopback,
             bind_physical_interface: bind_physical,
             has_enabled_apps,
-            current_physical_interface: current_physical.as_deref(),
+            current_physical_interface: binding.physical.as_deref(),
             desired_physical_interface: probe.desired_physical.as_deref(),
-            current_virtual_interfaces: &current_virtual,
+            current_virtual_interfaces: &binding.virtual_aliases,
             desired_virtual_interfaces: &probe.desired_virtual,
         });
         if drift.should_reload() {
             info!(
                 "Network adapter change detected while connected (physical: {:?} -> {:?}, virtual_drifted: {}); scheduling reload",
-                current_physical, probe.desired_physical, drift.virtual_drifted
+                binding.physical, probe.desired_physical, drift.virtual_drifted
             );
-            self.schedule_background_reload_with_trigger(
+            self.schedule_reload(
                 DEBOUNCE_HOT_RELOAD_MS,
                 IdleKillSwitchPolicy::Skip,
                 TransitionTrigger::NetworkChanged,
@@ -363,7 +356,7 @@ impl TunnelController {
         }
     }
 
-    fn start_network_watcher_if_needed(&self) {
+    fn start_watcher(&self) {
         if is_isolated_test_mode() {
             return;
         }
@@ -376,7 +369,7 @@ impl TunnelController {
             if let Some(controller) = weak.upgrade() {
                 let controller_clone = Arc::clone(&controller);
                 controller.shared.spawn_tracked(async move {
-                    controller_clone.handle_network_change_event().await;
+                    controller_clone.handle_network_change().await;
                 });
             }
         }) {
@@ -385,7 +378,7 @@ impl TunnelController {
         }
     }
 
-    async fn probe_initial_mihomo_version_if_missing(&self) {
+    async fn probe_initial_version(&self) {
         if self.shared.mihomo_version_cache.snapshot().version.is_some() {
             return;
         }
@@ -399,7 +392,7 @@ impl TunnelController {
         }
     }
 
-    async fn reconcile_startup_kill_switch(&self) {
+    async fn reconcile_startup(&self) {
         let has_kill_switch = {
             let data = self.shared.config.read().await;
             ProtectionOps::has_kill_switch_rules(&data.app_rules)
@@ -409,13 +402,11 @@ impl TunnelController {
             true
         } else {
             let client = self.shared.service_supervisor.client().clone();
-            match tokio::task::spawn_blocking(move || client.query_status(None).running).await {
-                Ok(running) => running,
-                Err(err) => {
-                    warn!("Startup service status check worker failed: {err}");
-                    false
-                }
-            }
+            run_blocking_logged("Startup service status check", move || {
+                client.query_status(None).running
+            })
+            .await
+            .unwrap_or(false)
         };
         if should_reconcile {
             self.reconcile_disconnected_kill_switch().await;
