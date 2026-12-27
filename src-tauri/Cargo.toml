@@ -15,7 +15,7 @@ dbg_macro = "warn"
 
 [package]
 name = "lark"
-version = "0.1.4"
+version = "0.1.5"
 description = "Lark — lightweight modular Windows VPN/proxy client over mihomo"
 authors = ["Lark"]
 edition = "2021"
