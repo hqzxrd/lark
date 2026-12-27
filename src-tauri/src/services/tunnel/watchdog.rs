@@ -44,12 +44,13 @@ pub(super) fn spawn_watchdog(controller: Weak<TunnelController>, initially_degra
             }
             let mihomo_alive = tunnel.live.is_running_and_alive().await;
 
-            let scope = tunnel.protection_scope().await;
-            let has_kill_switch = scope.has_kill_switch();
-            let has_enabled_apps = scope.has_enabled_apps();
+            let (settings, has_enabled_apps) = {
+                let data = tunnel.config.read().await;
+                (data.settings.clone(), data.app_rules.iter().any(|rule| rule.enabled))
+            };
 
             let probe = if has_enabled_apps {
-                tunnel.protection.probe_interceptor(scope.settings()).await
+                tunnel.protection.probe_interceptor(&settings).await
             } else {
                 InterceptorHealthProbe {
                     healthy: true,
@@ -58,6 +59,7 @@ pub(super) fn spawn_watchdog(controller: Weak<TunnelController>, initially_degra
             };
 
             if !mihomo_alive {
+                let scope = tunnel.protection_scope().await;
                 handle_exit(&lock, &tunnel, &scope).await;
                 break;
             }
@@ -65,12 +67,22 @@ pub(super) fn spawn_watchdog(controller: Weak<TunnelController>, initially_degra
             if has_enabled_apps && !probe.healthy {
                 if !reported_interceptor_degraded {
                     reported_interceptor_degraded = true;
-                    handle_degraded(&lock, &tunnel, has_kill_switch, probe, &scope).await;
+                    let scope = tunnel.protection_scope().await;
+                    handle_degraded(&lock, &tunnel, scope.has_kill_switch(), probe, &scope).await;
                 }
-            } else if reported_interceptor_degraded
-                && try_recovery(&lock, &tunnel, has_enabled_apps, has_kill_switch, &scope).await
-            {
-                reported_interceptor_degraded = false;
+            } else if reported_interceptor_degraded {
+                let scope = tunnel.protection_scope().await;
+                if try_recovery(
+                    &lock,
+                    &tunnel,
+                    scope.has_enabled_apps(),
+                    scope.has_kill_switch(),
+                    &scope,
+                )
+                .await
+                {
+                    reported_interceptor_degraded = false;
+                }
             }
         }
     })
