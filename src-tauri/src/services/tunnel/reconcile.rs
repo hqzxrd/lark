@@ -212,7 +212,7 @@ impl TunnelController {
             health: apply_outcome.health,
             last_error: apply_outcome.last_error,
             restart_latency_poller: plan.restart_latency_poller,
-            interceptor_state: apply_outcome.interceptor_state_update,
+            interceptor_state: plan.restart_interceptor.then_some(apply_outcome.interceptor_state),
         };
         let status = self.commit_hot(lock, &scope, plan.restart_watchdog, commit).await;
 
@@ -258,7 +258,7 @@ impl TunnelController {
         plan: &HotReloadPlan,
     ) -> InterceptorApplyOutcome {
         if plan.restart_interceptor {
-            let mut outcome = self
+            return self
                 .apply_protection(
                     lock,
                     scope,
@@ -270,8 +270,6 @@ impl TunnelController {
                     },
                 )
                 .await;
-            outcome.interceptor_state_update = Some(outcome.interceptor_state.clone());
-            return outcome;
         }
         if plan.sync_kill_switch_in_place {
             let last_error = match self.shared.protection.release(scope).await {
@@ -281,9 +279,7 @@ impl TunnelController {
                     Some(AppErrorPayload::from_app_error(&err))
                 }
             };
-            let mut outcome = InterceptorApplyOutcome::healthy(InterceptorState::default());
-            outcome.last_error = last_error;
-            return outcome;
+            return InterceptorApplyOutcome::healthy(InterceptorState::default()).with_error(last_error);
         }
         InterceptorApplyOutcome::healthy(InterceptorState::default())
     }

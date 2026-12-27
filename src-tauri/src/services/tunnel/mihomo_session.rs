@@ -494,7 +494,7 @@ fn find_busy_port(ports: &[(PortRole, u16)]) -> Option<BusyLocalPort> {
         let udp_busy = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err();
         if tcp_busy || udp_busy {
             let protocol = if tcp_busy { "TCP" } else { "UDP" };
-            let owner = find_tcp_port_owner(port).map(|(pid, process_name)| PortOwner { process_name, pid });
+            let owner = find_tcp_port_owner(port);
             return Some(BusyLocalPort {
                 role,
                 port,

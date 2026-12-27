@@ -1,7 +1,9 @@
 //! Looks up the PID and process name owning a local TCP or UDP port via IP Helper tables.
 
-/// Finds the owning `(pid, process_name)` bound on local TCP (IPv4/IPv6 listener) or UDP (IPv4/IPv6) `<port>`.
-pub fn find_tcp_port_owner(port: u16) -> Option<(u32, String)> {
+use lark_core::diagnostics::PortOwner;
+
+/// Finds the owning process bound on local TCP (IPv4/IPv6 listener) or UDP (IPv4/IPv6) `<port>`.
+pub fn find_tcp_port_owner(port: u16) -> Option<PortOwner> {
     #[cfg(windows)]
     {
         win_ports::find_tcp_port_owner(port)
@@ -29,18 +31,20 @@ mod win_ports {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    use lark_core::diagnostics::PortOwner;
+
     use crate::infra::win32::handles::HandleGuard;
     use crate::infra::win32::iphelper::query_iphelper_table;
 
     const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
 
-    pub fn find_tcp_port_owner(port: u16) -> Option<(u32, String)> {
+    pub fn find_tcp_port_owner(port: u16) -> Option<PortOwner> {
         let pid = find_tcp4_listener_pid(port)
             .or_else(|| find_tcp6_listener_pid(port))
             .or_else(|| find_udp4_owner_pid(port))
             .or_else(|| find_udp6_owner_pid(port))?;
-        let name = query_process_name_by_pid(pid).unwrap_or_else(|| format!("PID {pid}"));
-        Some((pid, name))
+        let process_name = query_process_name_by_pid(pid).unwrap_or_else(|| format!("PID {pid}"));
+        Some(PortOwner { process_name, pid })
     }
 
     fn is_local_bind_v6(addr: Ipv6Addr) -> bool {

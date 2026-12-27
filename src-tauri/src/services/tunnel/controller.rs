@@ -383,12 +383,10 @@ impl TunnelController {
             return;
         }
         let settings = self.shared.config.settings().await;
-        if let Some((version, meets_min_version)) =
-            probe_mihomo_version_for_settings(&settings, self.shared.config.storage()).await
-        {
+        if let Some(probed) = probe_mihomo_version_for_settings(&settings, self.shared.config.storage()).await {
             self.shared
                 .mihomo_version_cache
-                .set_if_missing(version, meets_min_version);
+                .set_if_missing(probed.version, probed.meets_min_version);
         }
     }
 

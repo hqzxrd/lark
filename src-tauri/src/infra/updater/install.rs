@@ -15,8 +15,8 @@ use super::constants::{
 #[cfg(windows)]
 use super::constants::{INSTALLER_TIMEOUT_MS, MSI_EXIT_REBOOT_REQUIRED, MSI_EXIT_SUCCESS, MSI_EXIT_USER_CANCELLED};
 use super::download::{
-    download_file_with_progress, extract_mihomo_exe_from_zip, replace_file_with_retry, verify_release_asset_sha256,
-    ChecksumVerifyParams, DownloadRequest,
+    download_file, extract_mihomo_exe_from_zip, replace_file, verify_release_asset_sha256, ChecksumVerifyParams,
+    DownloadRequest, DownloadedFile,
 };
 use super::github::{
     compute_geodb_release_stamp, fetch_github_release, fetch_text_small, find_geodb_assets,
@@ -25,20 +25,25 @@ use super::github::{
     ProxiFyreInstallerPreference, ProxiFyreReleaseAssets,
 };
 
+pub struct StagedMihomo {
+    pub path: PathBuf,
+    pub version: String,
+}
+
 pub struct VerifiedProxiFyreInstaller {
     pub path: PathBuf,
     pub format: ProxiFyreInstallerFormat,
     pub version: String,
 }
 
-/// Downloads latest `MetaCubeX/mihomo` release, verifies `mihomo -v`, and returns
-/// `(staged_exe_path, detected_version)`. Caller stops running mihomo and atomically swaps it in.
+/// Downloads latest `MetaCubeX/mihomo` release and verifies `mihomo -v`.
+/// Caller stops running mihomo and atomically swaps [`StagedMihomo::path`] into place.
 pub async fn download_and_stage_mihomo<F>(
     downloads_dir: &Path,
     bin_dir: &Path,
     active_proxy_port: Option<u16>,
     mut on_progress: F,
-) -> AppResult<(PathBuf, String)>
+) -> AppResult<StagedMihomo>
 where
     F: FnMut(ComponentProgressEvent),
 {
@@ -57,7 +62,7 @@ where
 
     let zip_path = downloads_dir.join(format!("mihomo-{}.zip", normalize_version_str(&rel.tag_name)));
     let _ = tokio::fs::remove_file(&zip_path).await;
-    let (_, actual_sha) = download_file_with_progress(
+    let downloaded = download_file(
         DownloadRequest {
             url: &asset.browser_download_url,
             dest_path: &zip_path,
@@ -72,7 +77,7 @@ where
         component: ManagedComponentId::Mihomo,
         asset,
         release_assets: &rel.assets,
-        actual_sha: &actual_sha,
+        actual_sha: &downloaded.sha256_hex,
         active_proxy_port,
         label: "mihomo archive",
         require_checksum: true,
@@ -104,7 +109,10 @@ where
 
     let version = probe_staged_mihomo_version(&staged_exe).await?;
     info!("Staged verified mihomo {version} at '{}'", staged_exe.display());
-    Ok((staged_exe, version))
+    Ok(StagedMihomo {
+        path: staged_exe,
+        version,
+    })
 }
 
 /// Downloads latest `wiresock/proxifyre` Windows x64 installer (`.msi` when upgrading,
@@ -145,7 +153,7 @@ where
     let installer_path = downloads_dir.join(safe_name);
     let _ = tokio::fs::remove_file(&installer_path).await;
 
-    let (_, actual_sha) = download_file_with_progress(
+    let downloaded = download_file(
         DownloadRequest {
             url: &asset.browser_download_url,
             dest_path: &installer_path,
@@ -163,8 +171,15 @@ where
         total_bytes: Some(asset.size),
     });
 
-    verify_proxifyre_checksum(asset, sha_opt, &actual_sha, &installer_path, active_proxy_port).await?;
-    info!("Verified ProxiFyre installer SHA-256 ({actual_sha})");
+    verify_proxifyre_checksum(
+        asset,
+        sha_opt,
+        &downloaded.sha256_hex,
+        &installer_path,
+        active_proxy_port,
+    )
+    .await?;
+    info!("Verified ProxiFyre installer SHA-256 ({})", downloaded.sha256_hex);
 
     Ok(VerifiedProxiFyreInstaller {
         path: installer_path,
@@ -274,7 +289,7 @@ where
     let _ = tokio::fs::remove_file(&tmp_geoip).await;
     let _ = tokio::fs::remove_file(&tmp_geosite).await;
 
-    let (sz1, actual_sha1) = download_and_verify_geodb_asset(
+    let geoip_file = download_and_verify_geodb_asset(
         geoip_asset,
         &rel.assets,
         &tmp_geoip,
@@ -284,7 +299,7 @@ where
     )
     .await?;
 
-    let (sz2, actual_sha2) = match download_and_verify_geodb_asset(
+    let geosite_file = match download_and_verify_geodb_asset(
         geosite_asset,
         &rel.assets,
         &tmp_geosite,
@@ -301,11 +316,12 @@ where
         }
     };
 
+    let total_bytes = geoip_file.bytes + geosite_file.bytes;
     on_progress(ComponentProgressEvent {
         component: ManagedComponentId::Geodb,
         stage: ComponentUpdateStage::Installing,
-        downloaded_bytes: sz1 + sz2,
-        total_bytes: Some(sz1 + sz2),
+        downloaded_bytes: total_bytes,
+        total_bytes: Some(total_bytes),
     });
 
     tokio::fs::create_dir_all(bin_dir)
@@ -315,7 +331,7 @@ where
     commit_geodb_files(&tmp_geoip, &tmp_geosite, bin_dir).await?;
 
     let stamp = compute_geodb_release_stamp(&rel, geoip_asset, geosite_asset)
-        .unwrap_or_else(|| format!("{SHA256_PREFIX}{actual_sha1}+{actual_sha2}"));
+        .unwrap_or_else(|| format!("{SHA256_PREFIX}{}+{}", geoip_file.sha256_hex, geosite_file.sha256_hex));
     let _ = tokio::fs::write(bin_dir.join(GEODB_VERSION_STAMP), stamp.as_bytes()).await;
     let display_version = format_geodb_display_version(&rel);
     info!("Updated GeoDB databases to release {display_version} (stamp: {stamp})");
@@ -329,10 +345,12 @@ async fn probe_staged_mihomo_version(staged_exe: &Path) -> AppResult<String> {
         .map_err(|e| AppError::Mihomo(format!("mihomo -v probe worker failed: {e}")))?;
 
     match probed {
-        Ok((version, true)) => Ok(version),
-        Ok((version, false)) => {
+        Ok(probed) if probed.meets_min_version => Ok(probed.version),
+        Ok(probed) => {
             let _ = tokio::fs::remove_file(staged_exe).await;
-            Err(AppError::Coded(AppErrorPayload::MihomoVersionTooOld { version }))
+            Err(AppError::Coded(AppErrorPayload::MihomoVersionTooOld {
+                version: probed.version,
+            }))
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(staged_exe).await;
@@ -392,11 +410,11 @@ async fn download_and_verify_geodb_asset<F>(
     label: &str,
     active_proxy_port: Option<u16>,
     on_progress: &mut F,
-) -> AppResult<(u64, String)>
+) -> AppResult<DownloadedFile>
 where
     F: FnMut(ComponentProgressEvent),
 {
-    let (size, actual_sha) = download_file_with_progress(
+    let downloaded = download_file(
         DownloadRequest {
             url: &asset.browser_download_url,
             dest_path: tmp_path,
@@ -406,7 +424,7 @@ where
         on_progress,
     )
     .await?;
-    if size < MIN_GEODB_FILE_BYTES {
+    if downloaded.bytes < MIN_GEODB_FILE_BYTES {
         let _ = tokio::fs::remove_file(tmp_path).await;
         return Err(AppError::Validation(format!(
             "Downloaded {label} is too small or corrupt"
@@ -416,7 +434,7 @@ where
         component: ManagedComponentId::Geodb,
         asset,
         release_assets,
-        actual_sha: &actual_sha,
+        actual_sha: &downloaded.sha256_hex,
         active_proxy_port,
         label,
         require_checksum: false,
@@ -426,7 +444,7 @@ where
         let _ = tokio::fs::remove_file(tmp_path).await;
         return Err(err);
     }
-    Ok((size, actual_sha))
+    Ok(downloaded)
 }
 
 async fn commit_geodb_files(tmp_geoip: &Path, tmp_geosite: &Path, bin_dir: &Path) -> AppResult<()> {
@@ -436,12 +454,12 @@ async fn commit_geodb_files(tmp_geoip: &Path, tmp_geosite: &Path, bin_dir: &Path
     let dst_site = bin_dir.join(GEOSITE_FILENAME);
 
     tokio::task::spawn_blocking(move || -> AppResult<()> {
-        if let Err(e) = replace_file_with_retry(&src_ip, &dst_ip) {
+        if let Err(e) = replace_file(&src_ip, &dst_ip) {
             let _ = std::fs::remove_file(&src_ip);
             let _ = std::fs::remove_file(&src_site);
             return Err(e);
         }
-        if let Err(e) = replace_file_with_retry(&src_site, &dst_site) {
+        if let Err(e) = replace_file(&src_site, &dst_site) {
             let _ = std::fs::remove_file(&src_site);
             return Err(e);
         }

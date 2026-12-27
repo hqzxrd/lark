@@ -28,6 +28,7 @@ use lark_core::error::{AppError, AppResult};
 
 pub use self::discovery::{
     generate_random_secret, parse_mihomo_version, pick_free_local_port, probe_version, resolve_mihomo_binary,
+    MihomoVersion,
 };
 
 /// Win32 `CREATE_NO_WINDOW` process creation flag.

@@ -14,7 +14,9 @@ use crate::services::blocking::is_isolated_test_mode;
 use super::store::ConfigData;
 
 pub(super) fn load_initial_config_data(storage: &PortableStorage) -> (ConfigData, Vec<Warning>) {
-    let (portable_writable, portable_warning) = storage.check_writable();
+    let writability = storage.check_writable();
+    let portable_writable = writability.is_writable();
+    let portable_warning = writability.into_reason();
     if portable_writable {
         if let Err(err) = storage.ensure_layout() {
             warn!("Failed to initialize portable layout: {err}");

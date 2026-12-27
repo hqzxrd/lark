@@ -22,9 +22,9 @@ use super::github::{
     proxy_attempts, validate_github_url, GithubAsset, ProxyAttemptOutcome,
 };
 
-struct DownloadedFile {
-    bytes: u64,
-    sha256_hex: String,
+pub(super) struct DownloadedFile {
+    pub(super) bytes: u64,
+    pub(super) sha256_hex: String,
 }
 
 /// Parameters for `verify_release_asset_sha256`.
@@ -38,7 +38,7 @@ pub(crate) struct ChecksumVerifyParams<'a> {
     pub(crate) require_checksum: bool,
 }
 
-/// Parameters for `download_file_with_progress`.
+/// Parameters for `download_file`.
 pub(crate) struct DownloadRequest<'a> {
     pub(crate) url: &'a str,
     pub(crate) dest_path: &'a Path,
@@ -48,10 +48,7 @@ pub(crate) struct DownloadRequest<'a> {
 
 /// Downloads a URL to `dest_path` streaming chunks asynchronously, computing SHA-256 on the fly
 /// and emitting throttled progress updates.
-pub(super) async fn download_file_with_progress<F>(
-    req: DownloadRequest<'_>,
-    mut on_progress: F,
-) -> AppResult<(u64, String)>
+pub(super) async fn download_file<F>(req: DownloadRequest<'_>, mut on_progress: F) -> AppResult<DownloadedFile>
 where
     F: FnMut(ComponentProgressEvent),
 {
@@ -82,7 +79,7 @@ where
         };
 
         match stream_response_to_file(resp, &req, &mut on_progress).await? {
-            ProxyAttemptOutcome::Done(done) => return Ok((done.bytes, done.sha256_hex)),
+            ProxyAttemptOutcome::Done(done) => return Ok(done),
             ProxyAttemptOutcome::RateLimited => return Err(AppError::Coded(AppErrorPayload::GithubRateLimit)),
             ProxyAttemptOutcome::RetryableError(retryable_err) => last_err = retryable_err,
         }
@@ -129,7 +126,7 @@ pub fn extract_mihomo_exe_from_zip(zip_path: &Path, output_exe_path: &Path) -> A
 }
 
 /// Replaces `dst` with `src` safely without ever leaving `dst` deleted if replacement fails.
-pub fn replace_file_with_retry(src: &Path, dst: &Path) -> AppResult<()> {
+pub fn replace_file(src: &Path, dst: &Path) -> AppResult<()> {
     let deadline = std::time::Instant::now() + FILE_REPLACE_RETRY_TIMEOUT;
     let mut last_err: Option<String> = None;
 

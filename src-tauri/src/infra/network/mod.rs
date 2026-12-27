@@ -24,7 +24,7 @@ pub(crate) use stun::{
     STUN_ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE,
 };
 pub use system_proxy::{disable_windows_system_proxy, read_windows_system_proxy};
-pub use udp_diagnostics::run_udp_diagnostics;
+pub use udp_diagnostics::{run_udp_diagnostics, Socks5Auth};
 #[cfg(all(windows, test))]
 pub(crate) use udp_offload::system32_dir;
 pub use udp_offload::{disable_windows_udp_offload_elevated, is_windows_udp_offload_enabled};

@@ -29,6 +29,27 @@ pub struct PortableStorage {
     base_dir: PathBuf,
 }
 
+/// Result of probing whether the portable directory can be written safely without UAC VirtualStore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageWritability {
+    Writable,
+    ReadOnly(String),
+}
+
+impl StorageWritability {
+    pub fn is_writable(&self) -> bool {
+        matches!(self, Self::Writable)
+    }
+
+    /// Returns `None` when [`Self::Writable`].
+    pub fn into_reason(self) -> Option<String> {
+        match self {
+            Self::Writable => None,
+            Self::ReadOnly(reason) => Some(reason),
+        }
+    }
+}
+
 impl PortableStorage {
     /// Resolves the portable root strictly from `LARK_PORTABLE_DIR` (if set and non-empty)
     /// or `std::env::current_exe()?.parent()`. Never uses `std::env::current_dir()`.
@@ -109,27 +130,25 @@ impl PortableStorage {
     /// (`\Program Files\`, `\Program Files (x86)\`, `\Windows\`) and performs a real
     /// temp-file create + write + sync + delete probe inside both `config/` and `runtime/`
     /// to prevent `VirtualStore` split-brain configurations.
-    pub fn check_writable(&self) -> (bool, Option<String>) {
+    pub fn check_writable(&self) -> StorageWritability {
         if let Some(reason) = detect_restricted_location(&self.base_dir) {
-            return (false, Some(reason));
+            return StorageWritability::ReadOnly(reason);
         }
 
         for dir in [self.config_dir(), self.runtime_dir()] {
             if let Err(reason) = probe_directory_writable(&dir) {
-                return (false, Some(reason.to_string()));
+                return StorageWritability::ReadOnly(reason.to_string());
             }
         }
 
-        (true, None)
+        StorageWritability::Writable
     }
 
     /// Returns `Ok(())` if `check_writable` succeeds, else `AppError::PortableNotWritable`.
     pub fn ensure_writable(&self) -> AppResult<()> {
         match self.check_writable() {
-            (true, _) => Ok(()),
-            (false, reason) => Err(AppError::PortableNotWritable(reason.unwrap_or_else(|| {
-                format!("Portable directory '{}' is not writable", self.base_dir.display())
-            }))),
+            StorageWritability::Writable => Ok(()),
+            StorageWritability::ReadOnly(reason) => Err(AppError::PortableNotWritable(reason)),
         }
     }
 

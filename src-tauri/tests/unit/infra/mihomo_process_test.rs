@@ -4,27 +4,39 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::infra::mihomo::{
-    generate_random_secret, parse_mihomo_version, pick_free_local_port, spawn_log_pump, RotatingLogWriter,
-    MAX_LOG_LINE_BYTES, MAX_LOG_RING_LINES,
+    generate_random_secret, parse_mihomo_version, pick_free_local_port, spawn_log_pump, MihomoVersion,
+    RotatingLogWriter, MAX_LOG_LINE_BYTES, MAX_LOG_RING_LINES,
 };
 
 #[test]
 fn parses_mihomo_version_outputs() {
     assert_eq!(
         parse_mihomo_version("Mihomo Meta v1.19.34 windows amd64 with go1.23.4"),
-        ("1.19.34".to_string(), true)
+        MihomoVersion {
+            version: "1.19.34".to_string(),
+            meets_min_version: true,
+        }
     );
     assert_eq!(
         parse_mihomo_version("Mihomo Meta v1.19.33 windows amd64"),
-        ("1.19.33".to_string(), false)
+        MihomoVersion {
+            version: "1.19.33".to_string(),
+            meets_min_version: false,
+        }
     );
     assert_eq!(
         parse_mihomo_version("Mihomo Meta v1.20.0-alpha windows amd64"),
-        ("1.20.0-alpha".to_string(), true)
+        MihomoVersion {
+            version: "1.20.0-alpha".to_string(),
+            meets_min_version: true,
+        }
     );
     assert_eq!(
         parse_mihomo_version("Mihomo Meta alpha-deadbeef windows amd64"),
-        ("alpha-deadbeef".to_string(), false)
+        MihomoVersion {
+            version: "alpha-deadbeef".to_string(),
+            meets_min_version: false,
+        }
     );
 }
 

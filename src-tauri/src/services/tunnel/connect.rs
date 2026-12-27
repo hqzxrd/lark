@@ -262,7 +262,7 @@ impl TunnelController {
         if cached.version.is_some() {
             return Some(cached);
         }
-        let Some((version, meets_min_version)) = probe_mihomo_binary_version(binary_path.to_path_buf()).await else {
+        let Some(probed) = probe_mihomo_binary_version(binary_path.to_path_buf()).await else {
             warn!(
                 "Could not probe mihomo binary version for '{}'; leaving version cache empty",
                 binary_path.display()
@@ -270,8 +270,8 @@ impl TunnelController {
             return None;
         };
         Some(MihomoVersionSnapshot {
-            version: Some(version),
-            meets_min_version,
+            version: Some(probed.version),
+            meets_min_version: probed.meets_min_version,
         })
     }
 

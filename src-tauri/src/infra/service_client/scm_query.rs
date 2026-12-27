@@ -138,9 +138,7 @@ fn query_scm_service(scm: SC_HANDLE, name: &str, detail: ScmQueryDetail) -> ScmS
     out.installed = true;
     out.running = is_service_running(svc_guard.0);
     if detail == ScmQueryDetail::WithStartConfig {
-        let (start_type, binary_path) = query_service_config_fields(svc_guard.0);
-        out.start_type = start_type;
-        out.binary_path = binary_path;
+        populate_service_config(svc_guard.0, &mut out);
     }
     out
 }
@@ -160,12 +158,12 @@ fn is_service_running(svc: SC_HANDLE) -> bool {
         && ssp.dwCurrentState == SERVICE_RUNNING
 }
 
-fn query_service_config_fields(svc: SC_HANDLE) -> (Option<String>, Option<PathBuf>) {
+fn populate_service_config(svc: SC_HANDLE, out: &mut ScmServiceQuery) {
     let mut needed: u32 = 0;
     // SAFETY: Passing `None` with size 0 probes the required byte length for `QUERY_SERVICE_CONFIGW`.
     let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
     if needed == 0 {
-        return (None, None);
+        return;
     }
 
     let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
@@ -174,12 +172,12 @@ fn query_service_config_fields(svc: SC_HANDLE) -> (Option<String>, Option<PathBu
     let config_ptr = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     // SAFETY: `buf` is 8-byte aligned with `buf_bytes >= needed` writable bytes for `QUERY_SERVICE_CONFIGW`.
     if unsafe { QueryServiceConfigW(svc, Some(config_ptr), buf_bytes, &mut needed) }.is_err() {
-        return (None, None);
+        return;
     }
 
     // SAFETY: `QueryServiceConfigW` initialized `QUERY_SERVICE_CONFIGW` inside `buf`.
     let config = unsafe { &*config_ptr };
-    let start_type = Some(
+    out.start_type = Some(
         match config.dwStartType {
             SERVICE_AUTO_START => PROXIFYRE_START_TYPE_AUTOMATIC,
             SERVICE_DEMAND_START => PROXIFYRE_START_TYPE_MANUAL,
@@ -190,7 +188,7 @@ fn query_service_config_fields(svc: SC_HANDLE) -> (Option<String>, Option<PathBu
         }
         .to_string(),
     );
-    let binary_path = if config.lpBinaryPathName.is_null() {
+    out.binary_path = if config.lpBinaryPathName.is_null() {
         None
     } else {
         // SAFETY: `config.lpBinaryPathName` points to a null-terminated UTF-16 string inside live `buf`.
@@ -199,5 +197,4 @@ fn query_service_config_fields(svc: SC_HANDLE) -> (Option<String>, Option<PathBu
             .and_then(|raw| extract_exe_from_command_line(&raw))
             .map(PathBuf::from)
     };
-    (start_type, binary_path)
 }

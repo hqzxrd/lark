@@ -23,9 +23,14 @@ enum EngageBlockScope {
     IncludeTransientNonKillSwitch,
 }
 
+struct UnresolvedTarget {
+    app_name: String,
+    rule_id: String,
+}
+
 struct ResolvedKillSwitchTargets {
     targets: Vec<KillSwitchTarget>,
-    unresolved: Vec<(String, String)>,
+    unresolved: Vec<UnresolvedTarget>,
     truncated: Vec<String>,
 }
 
@@ -68,8 +73,11 @@ impl KillSwitchManager {
     ) -> Vec<Warning> {
         let resolved = self.resolve_targets_filtered(rules, Some(settings), Some(module_hooks));
         let mut warnings = Vec::new();
-        for (app_name, target) in resolved.unresolved {
-            warnings.push(Warning::KillSwitchTargetUnresolved { app_name, target });
+        for entry in resolved.unresolved {
+            warnings.push(Warning::KillSwitchTargetUnresolved {
+                app_name: entry.app_name,
+                target: entry.rule_id,
+            });
         }
         for app_name in resolved.truncated {
             warnings.push(Warning::KillSwitchTargetTruncated {
@@ -93,7 +101,7 @@ impl KillSwitchManager {
         settings: &AppSettings,
         module_hooks: &ModuleHooksSnapshot,
     ) -> AppResult<()> {
-        self.engage_block_internal(rules, settings, module_hooks, EngageBlockScope::KillSwitchOnly)
+        self.apply_block(rules, settings, module_hooks, EngageBlockScope::KillSwitchOnly)
             .map(|_| ())
     }
 
@@ -105,7 +113,7 @@ impl KillSwitchManager {
         settings: &AppSettings,
         module_hooks: &ModuleHooksSnapshot,
     ) -> AppResult<bool> {
-        self.engage_block_internal(
+        self.apply_block(
             rules,
             settings,
             module_hooks,
@@ -197,7 +205,10 @@ impl KillSwitchManager {
             }
             match resolved {
                 Some(t) => targets.push(t),
-                None => unresolved.push((rule.display_name.clone(), rule.id.as_str().to_string())),
+                None => unresolved.push(UnresolvedTarget {
+                    app_name: rule.display_name.clone(),
+                    rule_id: rule.id.as_str().to_string(),
+                }),
             }
         }
 
@@ -208,7 +219,7 @@ impl KillSwitchManager {
         }
     }
 
-    fn resolve_transient_non_kill_switch_targets(
+    fn resolve_transient_targets(
         &self,
         rules: &[AppRule],
         settings: &AppSettings,
@@ -238,7 +249,7 @@ impl KillSwitchManager {
             .collect()
     }
 
-    fn engage_block_internal(
+    fn apply_block(
         &self,
         rules: &[AppRule],
         settings: &AppSettings,
@@ -263,7 +274,7 @@ impl KillSwitchManager {
 
         let include_transient = scope == EngageBlockScope::IncludeTransientNonKillSwitch;
         let transient_targets = if include_transient {
-            self.resolve_transient_non_kill_switch_targets(rules, settings, module_hooks)
+            self.resolve_transient_targets(rules, settings, module_hooks)
         } else {
             Vec::new()
         };
@@ -317,15 +328,15 @@ fn loopback_ports_for(targets: &[KillSwitchTarget], settings: &AppSettings) -> V
     }
 }
 
-fn format_unresolved_targets(unresolved: &[(String, String)]) -> String {
+fn format_unresolved_targets(unresolved: &[UnresolvedTarget]) -> String {
     unresolved
         .iter()
-        .map(|(name, id)| format!("'{name}' ({id})"))
+        .map(|entry| format!("'{}' ({})", entry.app_name, entry.rule_id))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn missing_kill_switch_targets_error(unresolved: &[(String, String)]) -> AppError {
+fn missing_kill_switch_targets_error(unresolved: &[UnresolvedTarget]) -> AppError {
     if !unresolved.is_empty() {
         AppError::Firewall(format!(
             "Kill-Switch target resolution failed (no valid executables or MSIX package family) for rule(s): {}",

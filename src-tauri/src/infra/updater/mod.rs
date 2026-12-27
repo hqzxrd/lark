@@ -16,7 +16,7 @@ pub use lark_core::models::updater::{
 
 pub use check::check_component_updates;
 pub use constants::{GEOIP_FILENAME, GEOSITE_FILENAME};
-pub use download::{extract_mihomo_exe_from_zip, replace_file_with_retry};
+pub use download::{extract_mihomo_exe_from_zip, replace_file};
 #[cfg(test)]
 pub(crate) use download::{verify_release_asset_sha256, ChecksumVerifyParams};
 #[cfg(test)]
@@ -30,5 +30,6 @@ pub use github::{is_newer_version, normalize_version_str, ProxiFyreInstallerForm
 #[cfg(windows)]
 pub use install::run_elevated_proxifyre_installer;
 pub use install::{
-    download_and_install_geodb, download_and_stage_mihomo, download_and_verify_proxifyre, VerifiedProxiFyreInstaller,
+    download_and_install_geodb, download_and_stage_mihomo, download_and_verify_proxifyre, StagedMihomo,
+    VerifiedProxiFyreInstaller,
 };

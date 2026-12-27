@@ -45,9 +45,16 @@ enum Socks5Error {
     Protocol(String),
 }
 
+/// RFC 1929 username/password credentials for authenticated SOCKS5 proxies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socks5Auth {
+    pub username: String,
+    pub password: String,
+}
+
 /// Tests local SOCKS5 `UDP ASSOCIATE` on `127.0.0.1:<socks_port>` using RFC 5389 STUN
 /// Binding Requests at baseline and padded `1200`, `1350`, and `1400` byte UDP payload sizes.
-pub async fn run_udp_diagnostics(socks_port: u16, auth: Option<(String, String)>) -> AppResult<UdpDiagnosticsReport> {
+pub async fn run_udp_diagnostics(socks_port: u16, auth: Option<Socks5Auth>) -> AppResult<UdpDiagnosticsReport> {
     let mut notes = Vec::new();
     let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
 
@@ -214,7 +221,7 @@ fn append_diagnostic_notes(
 
 async fn perform_socks5_udp_associate(
     tcp: &mut TcpStream,
-    auth: Option<&(String, String)>,
+    auth: Option<&Socks5Auth>,
 ) -> Result<SocketAddr, Socks5Error> {
     let greeting: &[u8] = if auth.is_some() {
         &[SOCKS5_VERSION, 0x02, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS]
@@ -318,14 +325,14 @@ async fn perform_socks5_udp_associate(
     Ok(SocketAddr::new(relay_ip, relay_port))
 }
 
-async fn perform_socks5_userpass_auth(tcp: &mut TcpStream, auth: Option<&(String, String)>) -> Result<(), Socks5Error> {
-    let Some((user, pass)) = auth else {
+async fn perform_socks5_userpass_auth(tcp: &mut TcpStream, auth: Option<&Socks5Auth>) -> Result<(), Socks5Error> {
+    let Some(auth) = auth else {
         return Err(Socks5Error::Protocol(
             "SOCKS5 server requires authentication, but none was provided".into(),
         ));
     };
-    let user_bytes = user.as_bytes();
-    let pass_bytes = pass.as_bytes();
+    let user_bytes = auth.username.as_bytes();
+    let pass_bytes = auth.password.as_bytes();
     if user_bytes.len() > 255 || pass_bytes.len() > 255 {
         return Err(Socks5Error::Protocol(
             "SOCKS5 credentials exceed 255-byte RFC 1929 limit".into(),

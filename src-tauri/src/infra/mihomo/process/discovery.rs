@@ -102,9 +102,17 @@ pub fn resolve_mihomo_binary(settings: &AppSettings, storage: &PortableStorage) 
     Err(AppError::Coded(AppErrorPayload::MihomoNotFound))
 }
 
-/// Runs `mihomo -v` with `CREATE_NO_WINDOW` and a 5-second timeout, extracts the version string,
-/// and returns `(version, meets_min_1_19_34)`.
-pub fn probe_version(bin: &Path) -> AppResult<(String, bool)> {
+/// Parsed `mihomo -v` output and its compatibility against [`MIN_MIHOMO_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MihomoVersion {
+    pub version: String,
+    /// `true` when the parsed semver is at least [`MIN_MIHOMO_VERSION`].
+    pub meets_min_version: bool,
+}
+
+/// Runs `mihomo -v` with `CREATE_NO_WINDOW` and a 5-second timeout, extracting the version
+/// and checking whether it meets [`MIN_MIHOMO_VERSION`].
+pub fn probe_version(bin: &Path) -> AppResult<MihomoVersion> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
     let mut cmd = Command::new(bin);
@@ -187,7 +195,7 @@ pub fn probe_version(bin: &Path) -> AppResult<(String, bool)> {
 }
 
 /// Parses the output of `mihomo -v` and evaluates whether it meets `MIN_MIHOMO_VERSION` (`1.19.34`).
-pub fn parse_mihomo_version(output: &str) -> (String, bool) {
+pub fn parse_mihomo_version(output: &str) -> MihomoVersion {
     let first_line = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
 
     for token in first_line.split_whitespace() {
@@ -198,8 +206,10 @@ pub fn parse_mihomo_version(output: &str) -> (String, bool) {
             .unwrap_or(trimmed);
 
         if let Some((major, minor, patch)) = parse_semver_prefix(stripped) {
-            let meets_min = (major, minor, patch) >= MIN_MIHOMO_VERSION;
-            return (stripped.to_string(), meets_min);
+            return MihomoVersion {
+                version: stripped.to_string(),
+                meets_min_version: (major, minor, patch) >= MIN_MIHOMO_VERSION,
+            };
         }
     }
 
@@ -209,7 +219,10 @@ pub fn parse_mihomo_version(output: &str) -> (String, bool) {
             .iter()
             .any(|prefix| token.starts_with(prefix))
         {
-            return (token.to_string(), false);
+            return MihomoVersion {
+                version: token.to_string(),
+                meets_min_version: false,
+            };
         }
     }
 
@@ -218,7 +231,10 @@ pub fn parse_mihomo_version(output: &str) -> (String, bool) {
     } else {
         first_line.to_string()
     };
-    (fallback, false)
+    MihomoVersion {
+        version: fallback,
+        meets_min_version: false,
+    }
 }
 
 fn parse_semver_prefix(token: &str) -> Option<(u32, u32, u32)> {

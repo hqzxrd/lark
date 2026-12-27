@@ -7,8 +7,8 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::infra::network::{
     adapter_has_usable_ipv4, build_stun_binding_request, is_virtual_adapter_name, parse_stun_binding_response,
-    run_udp_diagnostics, AdapterInfo, STUN_ATTR_PADDING_OPT, STUN_ATTR_SOFTWARE, STUN_ATTR_XOR_MAPPED_ADDRESS,
-    STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE,
+    run_udp_diagnostics, AdapterInfo, Socks5Auth, STUN_ATTR_PADDING_OPT, STUN_ATTR_SOFTWARE,
+    STUN_ATTR_XOR_MAPPED_ADDRESS, STUN_BINDING_SUCCESS, STUN_MAGIC_COOKIE,
 };
 #[cfg(windows)]
 use crate::infra::network::{detect_physical_adapter, find_tcp_port_owner, list_adapters, system32_dir};
@@ -159,14 +159,14 @@ fn live_windows_list_adapters_and_detect_physical_smoke() {
 
     let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp4");
     let udp_port = udp.local_addr().unwrap().port();
-    let (owner_pid, _) = find_tcp_port_owner(udp_port).expect("find udp4 owner");
-    assert_eq!(owner_pid, std::process::id());
+    let owner = find_tcp_port_owner(udp_port).expect("find udp4 owner");
+    assert_eq!(owner.pid, std::process::id());
     drop(udp);
 
     if let Ok(tcp6) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
         let tcp6_port = tcp6.local_addr().unwrap().port();
-        let (owner6_pid, _) = find_tcp_port_owner(tcp6_port).expect("find tcp6 owner");
-        assert_eq!(owner6_pid, std::process::id());
+        let owner6 = find_tcp_port_owner(tcp6_port).expect("find tcp6 owner");
+        assert_eq!(owner6.pid, std::process::id());
     }
 }
 
@@ -263,9 +263,15 @@ async fn run_udp_diagnostics_reports_udp_associate_failed_on_bad_greeting_or_rej
         stream.write_all(&[0x01, 0x01]).await.expect("reject auth");
     });
 
-    let report = run_udp_diagnostics(port, Some(("user".to_string(), "wrong".to_string())))
-        .await
-        .expect("rejected auth returns report");
+    let report = run_udp_diagnostics(
+        port,
+        Some(Socks5Auth {
+            username: "user".to_string(),
+            password: "wrong".to_string(),
+        }),
+    )
+    .await
+    .expect("rejected auth returns report");
     let _ = server.await;
     assert!(report.socks_reachable);
     assert_eq!(report.nat_type, "UDP Associate Failed");
@@ -393,9 +399,15 @@ async fn run_udp_diagnostics_detects_symmetric_nat_with_rfc1929_auth() {
         }
     });
 
-    let report = run_udp_diagnostics(socks_port, Some(("user".to_string(), "pass".to_string())))
-        .await
-        .expect("diagnostics should succeed");
+    let report = run_udp_diagnostics(
+        socks_port,
+        Some(Socks5Auth {
+            username: "user".to_string(),
+            password: "pass".to_string(),
+        }),
+    )
+    .await
+    .expect("diagnostics should succeed");
     let _ = tcp_task.await;
     udp_task.await.expect("udp task");
 

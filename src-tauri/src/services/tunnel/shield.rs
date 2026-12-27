@@ -53,8 +53,6 @@ pub(super) struct InterceptorApplyOutcome {
     pub(super) health: SessionHealth,
     pub(super) interceptor_state: InterceptorState,
     pub(super) last_error: Option<AppErrorPayload>,
-    /// `None` preserves the previous interceptor state during hot reload.
-    pub(super) interceptor_state_update: Option<InterceptorState>,
 }
 
 impl InterceptorApplyOutcome {
@@ -63,8 +61,12 @@ impl InterceptorApplyOutcome {
             health: SessionHealth::Healthy,
             interceptor_state: state,
             last_error: None,
-            interceptor_state_update: None,
         }
+    }
+
+    pub(super) fn with_error(mut self, error: Option<AppErrorPayload>) -> Self {
+        self.last_error = error;
+        self
     }
 
     pub(super) fn degraded(
@@ -80,7 +82,6 @@ impl InterceptorApplyOutcome {
             },
             interceptor_state: state,
             last_error: Some(error),
-            interceptor_state_update: None,
         }
     }
 }

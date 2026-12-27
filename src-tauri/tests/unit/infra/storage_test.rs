@@ -45,9 +45,9 @@ fn writable_check_rejects_protected_system_paths() {
         r"C:\Windows\System32\Lark",
     ] {
         let storage = PortableStorage::from_dir(PathBuf::from(protected));
-        let (ok, reason) = storage.check_writable();
-        assert!(!ok, "expected {protected} to be rejected");
-        assert!(reason.is_some());
+        let writability = storage.check_writable();
+        assert!(!writability.is_writable(), "expected {protected} to be rejected");
+        assert!(writability.into_reason().is_some());
     }
 
     for allowed_user_path in [
@@ -67,9 +67,12 @@ fn writable_check_and_subpaths_in_temp_dir() {
     let tmp = TempDirGuard::new("writable");
     let storage = PortableStorage::from_dir(tmp.path.clone());
 
-    let (ok, reason) = storage.check_writable();
-    assert!(ok, "expected temp dir to be writable: {reason:?}");
-    assert!(reason.is_none());
+    let writability = storage.check_writable();
+    assert!(
+        writability.is_writable(),
+        "expected temp dir to be writable: {writability:?}"
+    );
+    assert!(writability.into_reason().is_none());
 
     assert_eq!(storage.config_dir(), tmp.path.join("config"));
     assert_eq!(storage.profiles_dir(), tmp.path.join("config").join("profiles"));

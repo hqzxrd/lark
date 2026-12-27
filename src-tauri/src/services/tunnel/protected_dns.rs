@@ -9,7 +9,7 @@ use crate::infra::network::find_tcp_port_owner;
 use crate::infra::service_client::ServiceClient;
 use crate::services::blocking::{run_blocking, run_blocking_logged};
 use lark_core::config_generator::LOOPBACK_IPV4;
-use lark_core::diagnostics::{PortOwner, Warning};
+use lark_core::diagnostics::Warning;
 use lark_core::error::AppError;
 use lark_core::session::ProtectedDnsState;
 use lark_ipc::{NrptPolicyRequest, NrptScope, NrptZoneRule, ServiceRequest};
@@ -40,8 +40,7 @@ pub(crate) async fn preflight(service_client: &ServiceClient, enabled: bool) -> 
         let udp_busy = UdpSocket::bind((Ipv4Addr::LOCALHOST, PROTECTED_DNS_PORT)).is_err();
         if tcp_busy || udp_busy {
             let protocol = if tcp_busy { "TCP" } else { "UDP" }.to_string();
-            let owner =
-                find_tcp_port_owner(PROTECTED_DNS_PORT).map(|(pid, process_name)| PortOwner { process_name, pid });
+            let owner = find_tcp_port_owner(PROTECTED_DNS_PORT);
             return (false, Some(Warning::ProtectedDnsPortBusy { protocol, owner }));
         }
 

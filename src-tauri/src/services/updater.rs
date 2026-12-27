@@ -60,10 +60,9 @@ impl ComponentUpdater {
 
         let mut mihomo_version = self.mihomo_version_cache.snapshot().version;
         if mihomo_version.is_none() {
-            if let Some((version, meets_min_version)) =
-                probe_mihomo_version_for_settings(&settings, self.config.storage()).await
-            {
-                self.mihomo_version_cache.set_if_missing(version, meets_min_version);
+            if let Some(probed) = probe_mihomo_version_for_settings(&settings, self.config.storage()).await {
+                self.mihomo_version_cache
+                    .set_if_missing(probed.version, probed.meets_min_version);
                 mihomo_version = self.mihomo_version_cache.snapshot().version;
             }
         }
@@ -106,10 +105,12 @@ impl ComponentUpdater {
         let target_exe = bin_dir.join("mihomo.exe");
         let proxy_port = self.active_local_proxy_port().await;
 
-        let (staged_exe, version) = updater::download_and_stage_mihomo(&downloads_dir, &bin_dir, proxy_port, |event| {
+        let staged = updater::download_and_stage_mihomo(&downloads_dir, &bin_dir, proxy_port, |event| {
             on_progress(event);
         })
         .await?;
+        let staged_exe = staged.path;
+        let version = staged.version;
 
         emit_component_stage(
             &on_progress,
@@ -130,7 +131,7 @@ impl ComponentUpdater {
         let target_for_swap = target_exe.clone();
         let swap_result = run_blocking(
             |error| AppError::Storage(format!("mihomo install worker failed: {error}")),
-            move || updater::replace_file_with_retry(&staged_for_swap, &target_for_swap),
+            move || updater::replace_file(&staged_for_swap, &target_for_swap),
         )
         .await;
 
@@ -144,14 +145,15 @@ impl ComponentUpdater {
 
         // Reset custom mihomo_path so Lark uses the freshly updated bundled bin/mihomo.exe.
         self.config.clear_custom_mihomo_path_if_set().await;
-        let (probed_version, meets_min_version) = match probe_mihomo_binary_version(target_exe).await {
+        let probed = match probe_mihomo_binary_version(target_exe).await {
             Some(result) => result,
             None => {
                 warn!("Could not probe updated mihomo binary version; evaluating downloaded tag '{version}' instead");
                 crate::infra::mihomo::parse_mihomo_version(&version)
             }
         };
-        self.mihomo_version_cache.set(Some(probed_version), meets_min_version);
+        self.mihomo_version_cache
+            .set(Some(probed.version), probed.meets_min_version);
 
         if was_active_before_pause {
             emit_component_stage(
@@ -177,7 +179,8 @@ impl ComponentUpdater {
     {
         let _update_guard = self.update_lock.lock().await;
         let storage_for_check = self.config.storage().clone();
-        let writable = match tokio::task::spawn_blocking(move || storage_for_check.check_writable().0).await {
+        let writable = match tokio::task::spawn_blocking(move || storage_for_check.check_writable().is_writable()).await
+        {
             Ok(writable) => writable,
             Err(err) => {
                 warn!("Storage writability check worker failed: {err}");

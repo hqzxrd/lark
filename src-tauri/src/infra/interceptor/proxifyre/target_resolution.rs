@@ -84,28 +84,33 @@ pub(crate) fn sanitize_target_path(raw: &str) -> String {
     exp_trimmed.strip_prefix(r"\\?\").unwrap_or(exp_trimmed).to_string()
 }
 
+/// Concrete `.exe` paths discovered by directory walk or target resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedExecutables {
+    pub paths: Vec<String>,
+    /// `true` if `max_results` or `max_depth` was exceeded during directory enumeration.
+    pub truncated: bool,
+}
+
 /// Breadth-first walk of `root` up to `max_depth` directory levels collecting concrete `.exe`
 /// paths. BFS guarantees depth-0 / depth-1 primary executables are always captured before
 /// deeply nested helper binaries even if a subdirectory has many `.exe` files.
-pub fn enumerate_executables_under(root: &Path, max_depth: usize, max_results: usize) -> Vec<String> {
-    enumerate_executables_under_detailed(root, max_depth, max_results).0
-}
-
-/// Detailed BFS enumeration returning `(executables, truncated)` where `truncated` is `true`
-/// if either `max_results` or `max_depth` was exceeded while scanning `root`.
-pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_results: usize) -> (Vec<String>, bool) {
-    let mut results = Vec::new();
+pub fn enumerate_executables_under(root: &Path, max_depth: usize, max_results: usize) -> ResolvedExecutables {
+    let mut paths = Vec::new();
     if !root.exists() {
-        return (results, false);
+        return ResolvedExecutables::default();
     }
 
     if root.is_file() {
         if is_exe_path(root) {
             if let Some(clean) = path_to_clean_str(root) {
-                results.push(clean);
+                paths.push(clean);
             }
         }
-        return (results, false);
+        return ResolvedExecutables {
+            paths,
+            truncated: false,
+        };
     }
 
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
@@ -114,7 +119,7 @@ pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_r
     let mut hit_max_depth = false;
 
     while let Some((dir, depth)) = queue.pop_front() {
-        if results.len() >= max_results {
+        if paths.len() >= max_results {
             hit_max_results = true;
             break;
         }
@@ -124,7 +129,7 @@ pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_r
 
         let mut subdirs = Vec::new();
         for entry in entries.flatten() {
-            if results.len() >= max_results {
+            if paths.len() >= max_results {
                 hit_max_results = true;
                 break;
             }
@@ -137,7 +142,7 @@ pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_r
             let path = entry.path();
             if ft.is_file() && is_exe_path(&path) {
                 if let Some(clean) = path_to_clean_str(&path) {
-                    results.push(clean);
+                    paths.push(clean);
                 }
                 continue;
             }
@@ -151,7 +156,7 @@ pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_r
             }
         }
 
-        if results.len() >= max_results && (!subdirs.is_empty() || !queue.is_empty()) {
+        if paths.len() >= max_results && (!subdirs.is_empty() || !queue.is_empty()) {
             hit_max_results = true;
             break;
         }
@@ -174,7 +179,10 @@ pub fn enumerate_executables_under_detailed(root: &Path, max_depth: usize, max_r
         );
     }
 
-    (results, hit_max_results || hit_max_depth)
+    ResolvedExecutables {
+        paths,
+        truncated: hit_max_results || hit_max_depth,
+    }
 }
 
 /// Extract the longest existing ancestor directory strictly before the first `*` or `?` wildcard.
@@ -287,7 +295,7 @@ pub(super) fn translate_prefix_for_proxifyre(raw_prefix: &str, glob_capability: 
 
     // Compatibility mode for ProxiFyre < 2.9.0 (e.g. 2.7.0) where `**` recursive globs are unsupported:
     // enumerate concrete `.exe` binaries up to MAX_COMPAT_ENUM_DEPTH, falling back to `prefix\` if unreadable/empty.
-    let exes = enumerate_executables_under(Path::new(trimmed), MAX_COMPAT_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET);
+    let exes = enumerate_executables_under(Path::new(trimmed), MAX_COMPAT_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET).paths;
     if !exes.is_empty() {
         exes
     } else {
@@ -342,6 +350,7 @@ fn translate_wildcard_for_proxifyre(pattern: &str, glob_capability: GlobCapabili
     };
     let exes: Vec<String> =
         enumerate_executables_under(Path::new(&root), MAX_COMPAT_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET)
+            .paths
             .into_iter()
             .filter(|cand| wildcard_matches_path(&expanded, cand))
             .collect();
@@ -353,14 +362,9 @@ fn translate_wildcard_for_proxifyre(pattern: &str, glob_capability: GlobCapabili
 }
 
 /// Resolve an `AppTarget` into concrete `.exe` file paths on disk (used by WFP Kill-Switch,
-/// which requires exact executable paths for `FwpmGetAppIdFromFileName0`).
-pub fn resolve_target_executables(target: &AppTarget) -> Vec<String> {
-    resolve_target_executables_detailed(target).0
-}
-
-/// Resolve an `AppTarget` into `(executable_paths, truncated)` so Kill-Switch health checks can
-/// warn users whenever a broad folder rule hits the enumeration limit.
-pub fn resolve_target_executables_detailed(target: &AppTarget) -> (Vec<String>, bool) {
+/// which requires exact executable paths for `FwpmGetAppIdFromFileName0`) and whether enumeration
+/// hit the depth or count cap.
+pub fn resolve_target_executables(target: &AppTarget) -> ResolvedExecutables {
     let mut truncated = false;
     let raw = match target {
         AppTarget::ExactPath { path } => {
@@ -375,13 +379,10 @@ pub fn resolve_target_executables_detailed(target: &AppTarget) -> (Vec<String>, 
         AppTarget::PathPrefix { prefix } => {
             let expanded = sanitize_target_path(prefix);
             let base = strip_trailing_glob(&expanded);
-            let (exes, trunc) = enumerate_executables_under_detailed(
-                Path::new(base),
-                MAX_KILLSWITCH_ENUM_DEPTH,
-                MAX_ENUM_EXES_PER_TARGET,
-            );
-            truncated |= trunc;
-            exes
+            let found =
+                enumerate_executables_under(Path::new(base), MAX_KILLSWITCH_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET);
+            truncated |= found.truncated;
+            found.paths
         }
 
         AppTarget::WildcardPattern { pattern } => {
@@ -392,13 +393,12 @@ pub fn resolve_target_executables_detailed(target: &AppTarget) -> (Vec<String>, 
             } else if !trimmed.contains('*') && !trimmed.contains('?') {
                 vec![trimmed.to_string()]
             } else if let Some(root) = wildcard_walk_root(trimmed) {
-                let (exes, trunc) = enumerate_executables_under_detailed(
-                    Path::new(&root),
-                    MAX_KILLSWITCH_ENUM_DEPTH,
-                    MAX_ENUM_EXES_PER_TARGET,
-                );
-                truncated |= trunc;
-                exes.into_iter()
+                let found =
+                    enumerate_executables_under(Path::new(&root), MAX_KILLSWITCH_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET);
+                truncated |= found.truncated;
+                found
+                    .paths
+                    .into_iter()
                     .filter(|cand| wildcard_matches_path(trimmed, cand))
                     .collect()
             } else {
@@ -414,31 +414,34 @@ pub fn resolve_target_executables_detailed(target: &AppTarget) -> (Vec<String>, 
             for pkg_path in resolve_msix_install_paths(package_family_name) {
                 let clean_pkg = sanitize_target_path(&pkg_path);
                 if !clean_pkg.is_empty() {
-                    let (found, trunc) = enumerate_executables_under_detailed(
+                    let found = enumerate_executables_under(
                         Path::new(&clean_pkg),
                         MAX_KILLSWITCH_ENUM_DEPTH,
                         MAX_ENUM_EXES_PER_TARGET,
                     );
-                    truncated |= trunc;
-                    exes.extend(found);
+                    truncated |= found.truncated;
+                    exes.extend(found.paths);
                 }
             }
             for extra in extra_data_prefixes {
                 let expanded = sanitize_target_path(extra);
                 let base = strip_trailing_glob(&expanded);
                 if !base.is_empty() {
-                    let (found, trunc) = enumerate_executables_under_detailed(
+                    let found = enumerate_executables_under(
                         Path::new(base),
                         MAX_KILLSWITCH_ENUM_DEPTH,
                         MAX_ENUM_EXES_PER_TARGET,
                     );
-                    truncated |= trunc;
-                    exes.extend(found);
+                    truncated |= found.truncated;
+                    exes.extend(found.paths);
                 }
             }
             exes
         }
     };
 
-    (dedup_case_insensitive(raw), truncated)
+    ResolvedExecutables {
+        paths: dedup_case_insensitive(raw),
+        truncated,
+    }
 }

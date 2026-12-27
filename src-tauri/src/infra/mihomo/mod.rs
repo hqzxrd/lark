@@ -11,7 +11,7 @@ pub use client::{
 };
 pub use process::{
     generate_random_secret, parse_mihomo_version, pick_free_local_port, probe_version, resolve_mihomo_binary,
-    MihomoProcess, MihomoRuntimeInfo, CREATE_NO_WINDOW, MAX_LOG_RING_LINES, MIN_MIHOMO_VERSION,
+    MihomoProcess, MihomoRuntimeInfo, MihomoVersion, CREATE_NO_WINDOW, MAX_LOG_RING_LINES, MIN_MIHOMO_VERSION,
 };
 #[cfg(test)]
 pub(crate) use process::{spawn_log_pump, RotatingLogWriter, MAX_LOG_LINE_BYTES};

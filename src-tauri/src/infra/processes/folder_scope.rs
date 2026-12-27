@@ -108,7 +108,7 @@ pub fn inspect_app_folder_scope(app_id: &str, exe_path: &str) -> Option<AppFolde
         .trim_matches('"')
         .replace('/', "\\")
         .to_ascii_lowercase();
-    let discovered = enumerate_executables_under(folder, 4, 64);
+    let discovered = enumerate_executables_under(folder, 4, 64).paths;
 
     let mut total_executables = 0usize;
     let mut sibling_names = Vec::new();

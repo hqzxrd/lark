@@ -34,8 +34,8 @@ pub(crate) use self::target_resolution::MAX_ENUM_EXES_PER_TARGET;
 #[cfg(test)]
 pub(crate) use self::target_resolution::MAX_KILLSWITCH_ENUM_DEPTH;
 pub use self::target_resolution::{
-    enumerate_executables_under, enumerate_executables_under_detailed, expand_windows_env_vars,
-    resolve_target_executables, resolve_target_executables_detailed, translate_target_to_app_names, GlobCapability,
+    enumerate_executables_under, expand_windows_env_vars, resolve_target_executables, translate_target_to_app_names,
+    GlobCapability, ResolvedExecutables,
 };
 pub(crate) use self::target_resolution::{sanitize_target_path, wildcard_matches_path};
 pub use lark_core::session::{

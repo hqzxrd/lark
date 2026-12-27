@@ -9,7 +9,7 @@ use std::sync::RwLock;
 use lark_core::error::{AppError, AppResult};
 use lark_core::models::AppSettings;
 
-use crate::infra::mihomo::{probe_version, resolve_mihomo_binary};
+use crate::infra::mihomo::{probe_version, resolve_mihomo_binary, MihomoVersion};
 use crate::infra::storage::PortableStorage;
 use crate::services::blocking::run_blocking;
 use crate::sync::RwLockExt;
@@ -77,7 +77,7 @@ impl MihomoVersionCache {
 pub(crate) async fn probe_mihomo_version_for_settings(
     settings: &AppSettings,
     storage: &PortableStorage,
-) -> Option<(String, bool)> {
+) -> Option<MihomoVersion> {
     let settings = settings.clone();
     let storage = storage.clone();
     tokio::task::spawn_blocking(move || {
@@ -92,7 +92,7 @@ pub(crate) async fn probe_mihomo_version_for_settings(
 
 /// Probes the version of an already-resolved `mihomo` binary on a blocking worker,
 /// returning `None` if probing fails or the worker aborts.
-pub(crate) async fn probe_mihomo_binary_version(binary_path: PathBuf) -> Option<(String, bool)> {
+pub(crate) async fn probe_mihomo_binary_version(binary_path: PathBuf) -> Option<MihomoVersion> {
     tokio::task::spawn_blocking(move || probe_version(&binary_path).ok())
         .await
         .ok()
@@ -111,11 +111,11 @@ pub(crate) async fn resolve_and_probe_mihomo(
         |err| AppError::Mihomo(format!("mihomo probe worker failed: {err}")),
         move || {
             let binary_path = resolve_mihomo_binary(&settings, &storage)?;
-            let (version, meets_min_version) = probe_version(&binary_path)?;
+            let probed = probe_version(&binary_path)?;
             Ok(ResolvedMihomoBinary {
                 binary_path,
-                version,
-                meets_min_version,
+                version: probed.version,
+                meets_min_version: probed.meets_min_version,
             })
         },
     )

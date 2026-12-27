@@ -28,13 +28,13 @@ fn bfs_enumeration_captures_depth0_main_exe_and_depth5_ide_helper() {
     std::fs::write(&main_exe, b"").unwrap();
     std::fs::write(&helper_exe, b"").unwrap();
 
-    let capped = enumerate_executables_under(&root, MAX_KILLSWITCH_ENUM_DEPTH, 5);
+    let capped = enumerate_executables_under(&root, MAX_KILLSWITCH_ENUM_DEPTH, 5).paths;
     assert!(
         capped.iter().any(|p| p.ends_with("Zed.exe")),
         "BFS failed to prioritize depth-0 main exe: {capped:?}"
     );
 
-    let full = enumerate_executables_under(&root, MAX_KILLSWITCH_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET);
+    let full = enumerate_executables_under(&root, MAX_KILLSWITCH_ENUM_DEPTH, MAX_ENUM_EXES_PER_TARGET).paths;
     assert!(
         full.iter().any(|p| p.ends_with("language_server.exe")),
         "Depth-5 IDE helper missed: {full:?}"
@@ -60,7 +60,7 @@ fn wildcard_target_matches_app_version_dirs_without_overmatching_siblings() {
     let target = AppTarget::WildcardPattern {
         pattern: format!(r"{}\Discord\app-*\Discord.exe", root.display()),
     };
-    let resolved = resolve_target_executables(&target);
+    let resolved = resolve_target_executables(&target).paths;
     assert_eq!(resolved.len(), 1, "expected exact match only: {resolved:?}");
     assert!(resolved[0].ends_with("Discord.exe"));
 
@@ -83,7 +83,7 @@ fn strips_quotes_and_extended_prefixes_and_avoids_bare_lark_substring_exclude() 
         vec![r"C:\Program Files\Skylark\skylark.exe".to_string()]
     );
     assert_eq!(
-        resolve_target_executables(&quoted_exact),
+        resolve_target_executables(&quoted_exact).paths,
         vec![r"C:\Program Files\Skylark\skylark.exe".to_string()]
     );
 

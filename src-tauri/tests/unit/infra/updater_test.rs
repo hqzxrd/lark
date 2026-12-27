@@ -10,9 +10,9 @@ use lark_core::error::AppError;
 use crate::infra::updater::{
     compute_geodb_release_stamp, extract_mihomo_exe_from_zip, find_asset_checksum_file, format_geodb_display_version,
     is_geodb_update_available, is_newer_version, is_stampless_geodb_older_than, normalize_version_str,
-    parse_github_asset_sha256, parse_sha256_for_asset, parse_sha256_text, replace_file_with_retry,
-    select_mihomo_windows_asset, select_proxifyre_windows_asset, validate_github_url, verify_release_asset_sha256,
-    ChecksumFileKind, ChecksumVerifyParams, GeoDbInstallState, GithubAsset, GithubRelease, ManagedComponentId,
+    parse_github_asset_sha256, parse_sha256_for_asset, parse_sha256_text, replace_file, select_mihomo_windows_asset,
+    select_proxifyre_windows_asset, validate_github_url, verify_release_asset_sha256, ChecksumFileKind,
+    ChecksumVerifyParams, GeoDbInstallState, GithubAsset, GithubRelease, ManagedComponentId,
     ProxiFyreInstallerPreference, STAMPLESS_GEODB_MAX_AGE,
 };
 
@@ -116,12 +116,12 @@ fn parses_github_asset_sha256_digest_and_replaces_file_atomically() {
     fs::write(&dst, b"OLD").unwrap();
     fs::write(&src, b"NEW").unwrap();
 
-    replace_file_with_retry(&src, &dst).expect("atomic replace");
+    replace_file(&src, &dst).expect("atomic replace");
     assert_eq!(fs::read(&dst).unwrap(), b"NEW");
     assert!(!src.exists());
 
     let missing = dir.join("does-not-exist.bin");
-    assert!(replace_file_with_retry(&missing, &dst).is_err());
+    assert!(replace_file(&missing, &dst).is_err());
     assert_eq!(fs::read(&dst).unwrap(), b"NEW");
 
     let _ = fs::remove_dir_all(&dir);

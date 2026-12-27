@@ -7,9 +7,7 @@ use std::path::Path;
 
 use lark_ipc::KillSwitchTarget;
 
-use crate::infra::interceptor::proxifyre::{
-    resolve_target_executables_detailed, sanitize_target_path, wildcard_matches_path,
-};
+use crate::infra::interceptor::proxifyre::{resolve_target_executables, sanitize_target_path, wildcard_matches_path};
 use lark_core::models::AppTarget;
 
 const OWN_PROTECTED_BINARIES: &[&str] = &[
@@ -111,8 +109,13 @@ pub(crate) fn resolve_single_kill_switch_target(
     persistence: KillSwitchPersistence,
     filter: &KillSwitchFilterContext<'_>,
 ) -> ResolvedSingleTarget {
-    let (raw_exes, truncated) = resolve_target_executables_detailed(target);
-    let executable_paths: Vec<String> = raw_exes.into_iter().filter(|exe| !filter.is_excluded(exe)).collect();
+    let resolved = resolve_target_executables(target);
+    let truncated = resolved.truncated;
+    let executable_paths: Vec<String> = resolved
+        .paths
+        .into_iter()
+        .filter(|exe| !filter.is_excluded(exe))
+        .collect();
 
     let package_family_name = match target {
         AppTarget::MsixPackageFamily {
