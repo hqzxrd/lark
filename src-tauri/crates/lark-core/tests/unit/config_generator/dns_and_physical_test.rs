@@ -250,7 +250,7 @@ fn emits_direct_phys_and_protected_dns_and_validates_with_mihomo() {
         NetworkRule {
             id: "pub-ip-direct".into(),
             match_type: RuleMatchType::IpCidr,
-            value: "77.88.8.8/32".to_string(),
+            value: "198.51.100.8/32".to_string(),
             action: RuleAction::Direct,
             enabled: true,
             comment: None,
@@ -328,7 +328,7 @@ fn emits_direct_phys_and_protected_dns_and_validates_with_mihomo() {
         // while public user Direct rules and RU -> Direct use `DIRECT-PHYS`.
         assert!(rules.contains(&"DOMAIN-SUFFIX,corp.internal,DIRECT"));
         assert!(rules.contains(&"IP-CIDR,10.50.0.0/16,DIRECT,no-resolve"));
-        assert!(rules.contains(&"IP-CIDR,77.88.8.8/32,DIRECT-PHYS,no-resolve"));
+        assert!(rules.contains(&"IP-CIDR,198.51.100.8/32,DIRECT-PHYS,no-resolve"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,gosuslugi.ru,DIRECT-PHYS"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,ru,DIRECT-PHYS"));
 
