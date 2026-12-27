@@ -7,11 +7,9 @@ use lark_core::session::{DegradedReason, KillSwitchStatus, SessionHealth, Shield
 use tracing::warn;
 
 use crate::infra::interceptor::InterceptorState;
-use crate::services::tunnel::controller::TunnelController;
+use crate::services::tunnel::controller::{LifecycleGuard, TunnelController};
 use crate::services::tunnel::protection::{DisconnectedKillSwitchMode, ProtectionScope};
-use crate::services::tunnel::shared::LifecycleGuard;
 use crate::services::tunnel::state::{BeginConnectOutcome, SessionPorts};
-use crate::services::tunnel::teardown::run_teardown;
 use crate::services::tunnel::watchdog;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +86,8 @@ impl InterceptorApplyOutcome {
 
 impl TunnelController {
     pub(super) async fn respawn_watchdog(&self, _lock: &LifecycleGuard, initially_degraded: bool) {
-        let handle = watchdog::spawn_watchdog(self.shared.clone(), initially_degraded);
-        self.shared.live.replace_watchdog(handle).await;
+        let handle = watchdog::spawn_watchdog(self.weak_self.clone(), initially_degraded);
+        self.live.replace_watchdog(handle).await;
     }
 
     pub(super) async fn engage_shield(
@@ -104,11 +102,11 @@ impl TunnelController {
         let has_enabled_apps = scope.has_enabled_apps();
 
         if !(has_kill_switch || (begin.was_already_active && has_enabled_apps)) {
-            if let Err(err) = self.shared.protection.release(scope).await {
+            if let Err(err) = self.protection.release(scope).await {
                 warn!("Could not release stale Kill-Switch block on connect: {err}");
             }
             let shield = ShieldState::default();
-            self.shared.live.set_shield(shield, None).await;
+            self.live.set_shield(shield, None).await;
             return Ok(shield);
         }
 
@@ -119,14 +117,14 @@ impl TunnelController {
             && (!has_kill_switch || initial_shield.kill_switch_engaged)
             && (!use_reload_shield || initial_shield.transient_shield_engaged)
         {
-            self.shared.live.set_shield(initial_shield, None).await;
+            self.live.set_shield(initial_shield, None).await;
             return Ok(initial_shield);
         }
 
         let result = if use_reload_shield {
-            self.shared.protection.engage_shield(scope).await
+            self.protection.engage_shield(scope).await
         } else {
-            self.shared.protection.engage(scope).await.map(|()| false)
+            self.protection.engage(scope).await.map(|()| false)
         };
 
         match result {
@@ -135,7 +133,7 @@ impl TunnelController {
                     kill_switch_engaged: has_kill_switch,
                     transient_shield_engaged: transient_shield_engaged || initial_shield.transient_shield_engaged,
                 };
-                self.shared.live.set_shield(shield, None).await;
+                self.live.set_shield(shield, None).await;
                 Ok(shield)
             }
             Err(err) => {
@@ -143,7 +141,6 @@ impl TunnelController {
                     detail: err.to_string(),
                 });
                 let preserved_live = self
-                    .shared
                     .live
                     .rollback_shield(
                         AppErrorPayload::from_app_error(&err),
@@ -162,7 +159,7 @@ impl TunnelController {
                         has_enabled_apps && begin.previous_state == ConnectionState::Degraded,
                     )
                     .await;
-                    self.shared.status.emit_status().await;
+                    self.status.emit_status().await;
                     return Err(err);
                 }
 
@@ -193,9 +190,9 @@ impl TunnelController {
         let shield_active = shield.is_any_engaged();
 
         if !has_enabled_apps {
-            self.shared.protection.stop_interceptor(scope.settings()).await;
+            self.protection.stop_interceptor(scope.settings()).await;
             if mode.release_without_apps(shield_active) {
-                if let Err(err) = self.shared.protection.release(scope).await {
+                if let Err(err) = self.protection.release(scope).await {
                     warn!("Could not release Kill-Switch block when no apps are enabled: {err}");
                 }
             }
@@ -203,7 +200,6 @@ impl TunnelController {
         }
 
         let apply_result = self
-            .shared
             .protection
             .apply_interceptor(
                 scope,
@@ -218,7 +214,7 @@ impl TunnelController {
                 if !mode.release_on_healthy(shield_active) {
                     return InterceptorApplyOutcome::healthy(state);
                 }
-                match self.shared.protection.release(scope).await {
+                match self.protection.release(scope).await {
                     Ok(()) => InterceptorApplyOutcome::healthy(state),
                     Err(err) => {
                         let context = if mode.is_hot_reload() {
@@ -277,9 +273,9 @@ impl TunnelController {
 
     async fn reconcile_shield(&self, _lock: &LifecycleGuard, scope: &ProtectionScope) {
         let result = if scope.has_kill_switch() {
-            self.shared.protection.engage(scope).await
+            self.protection.engage(scope).await
         } else {
-            self.shared.protection.release(scope).await
+            self.protection.release(scope).await
         };
         if let Err(err) = result {
             warn!("Failed to update transient reload shield after degradation: {err}");
@@ -291,15 +287,14 @@ impl TunnelController {
         lock: &LifecycleGuard,
         error_override: Option<String>,
     ) -> AppResult<RuntimeStatus> {
-        self.shared.live.abort_watchdog().await;
+        self.live.abort_watchdog().await;
 
-        let scope = self.shared.protection_scope().await;
-        let had_protected_dns = self.shared.live.is_protected_dns_active().await;
+        let scope = self.protection_scope().await;
+        let had_protected_dns = self.live.is_protected_dns_active().await;
 
         // Re-engage fail-closed WFP block BEFORE tearing down Protected DNS, mihomo, or ProxiFyre.
-        run_teardown(
+        self.run_teardown(
             lock,
-            &self.shared,
             TeardownTrigger::UserDisconnect {
                 module_reason: error_override,
             },
@@ -309,8 +304,8 @@ impl TunnelController {
         )
         .await;
 
-        self.shared.status.emit_applying(false).await;
-        Ok(self.shared.status.emit_status().await)
+        self.status.emit_applying(false).await;
+        Ok(self.status.emit_status().await)
     }
 
     pub(super) async fn record_error(
@@ -322,9 +317,8 @@ impl TunnelController {
         shield: ShieldState,
         scope: &ProtectionScope,
     ) {
-        run_teardown(
+        self.run_teardown(
             lock,
-            &self.shared,
             TeardownTrigger::ConnectErrorRollback {
                 error: AppErrorPayload::from_app_error(err),
                 apply_disconnected_kill_switch: try_engage_kill_switch,
@@ -335,19 +329,18 @@ impl TunnelController {
             None,
         )
         .await;
-        self.shared.status.emit_status().await;
+        self.status.emit_status().await;
     }
 
     pub(super) async fn reconcile_idle(&self, _lock: &LifecycleGuard) {
-        if self.shared.live.is_active().await {
+        if self.live.is_active().await {
             return;
         }
-        let scope = self.shared.protection_scope().await;
+        let scope = self.protection_scope().await;
         let has_kill_switch = scope.has_kill_switch();
         let has_persistent = scope.has_persistent();
 
         let target_warnings: Vec<Warning> = self
-            .shared
             .protection
             .target_warnings(has_kill_switch || has_persistent, &scope)
             .await;
@@ -358,17 +351,15 @@ impl TunnelController {
             } else {
                 DisconnectedKillSwitchMode::AppShutdown
             };
-            match self.shared.protection.reconcile_idle(&scope, mode).await {
+            match self.protection.reconcile_idle(&scope, mode).await {
                 Ok(blocked) => {
-                    self.shared
-                        .live
+                    self.live
                         .set_idle_kill_switch(KillSwitchStatus { blocked, warning: None }, target_warnings)
                         .await;
                 }
                 Err(err) => {
                     warn!("Disconnected Kill-Switch reconcile warning: {err}");
-                    self.shared
-                        .live
+                    self.live
                         .set_idle_kill_switch(
                             KillSwitchStatus {
                                 blocked: false,
@@ -382,11 +373,10 @@ impl TunnelController {
                 }
             }
         } else {
-            if let Err(err) = self.shared.protection.release(&scope).await {
+            if let Err(err) = self.protection.release(&scope).await {
                 warn!("Disconnected Kill-Switch release warning: {err}");
             }
-            self.shared
-                .live
+            self.live
                 .set_idle_kill_switch(KillSwitchStatus::default(), target_warnings)
                 .await;
         }

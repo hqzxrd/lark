@@ -9,7 +9,6 @@ pub mod protected_dns;
 pub mod protection;
 pub mod reconcile;
 pub mod reload_gate;
-pub mod shared;
 pub mod shield;
 pub mod state;
 pub mod teardown;
