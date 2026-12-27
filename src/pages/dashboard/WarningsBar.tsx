@@ -1,10 +1,14 @@
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
+import { useUi, useVpn } from "@/app/runtime";
 import { WARNING_CODES } from "@/shared/api/constants";
-import type { FormattedWarning } from "@/shared/i18n";
+import { larkApi } from "@/shared/api/tauri";
+import { type FormattedWarning, formatError, UI_MESSAGES } from "@/shared/i18n";
 import { cn } from "@/shared/lib/format";
+import { useAsyncAction } from "@/shared/lib/useAsyncAction";
 import { Button } from "@/shared/ui/Button";
 import { StatusDot } from "@/shared/ui/StatusDot";
 import { Tooltip } from "@/shared/ui/Tooltip";
+import { buildDisplayWarnings } from "./dashboard-builders";
 
 const MAX_COLLAPSED_WARNINGS = 2;
 
@@ -70,22 +74,42 @@ function WarningItem({
   );
 }
 
-interface WarningsBarProps {
-  warnings: FormattedWarning[];
-  disablingSysProxy: boolean;
-  disablingUdpOffload: boolean;
-  onDisableSystemProxy: () => void;
-  onDisableUdpOffload: () => void;
-}
-
-export function WarningsBar({
-  warnings,
-  disablingSysProxy,
-  disablingUdpOffload,
-  onDisableSystemProxy,
-  onDisableUdpOffload,
-}: WarningsBarProps) {
+export function WarningsBar() {
+  const { notify } = useUi();
+  const { status, refreshStatus } = useVpn();
+  const { busy: disablingSysProxy, run: runDisableSysProxy } = useAsyncAction();
+  const { busy: disablingUdpOffload, run: runDisableUdpOffload } = useAsyncAction();
   const [showAllWarnings, setShowAllWarnings] = useState(false);
+
+  const warnings = useMemo(() => buildDisplayWarnings(status), [status]);
+
+  const handleDisableSystemProxy = useCallback(
+    () =>
+      runDisableSysProxy(async () => {
+        try {
+          await larkApi.disableSystemProxy();
+          await refreshStatus();
+          notify(UI_MESSAGES.systemProxyDisabled, "ok");
+        } catch (err) {
+          notify(formatError(err), "error");
+        }
+      }),
+    [notify, refreshStatus, runDisableSysProxy],
+  );
+
+  const handleDisableUdpOffload = useCallback(
+    () =>
+      runDisableUdpOffload(async () => {
+        try {
+          await larkApi.disableUdpOffload();
+          await refreshStatus();
+          notify(UI_MESSAGES.udpOffloadDisabled, "ok");
+        } catch (err) {
+          notify(formatError(err), "error");
+        }
+      }),
+    [notify, refreshStatus, runDisableUdpOffload],
+  );
 
   if (warnings.length === 0) return null;
 
@@ -101,8 +125,8 @@ export function WarningsBar({
           warning={w}
           disablingSysProxy={disablingSysProxy}
           disablingUdpOffload={disablingUdpOffload}
-          onDisableSystemProxy={onDisableSystemProxy}
-          onDisableUdpOffload={onDisableUdpOffload}
+          onDisableSystemProxy={() => void handleDisableSystemProxy()}
+          onDisableUdpOffload={() => void handleDisableUdpOffload()}
         />
       ))}
 

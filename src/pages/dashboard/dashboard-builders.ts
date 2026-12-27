@@ -4,7 +4,7 @@
 
 import { WARNING_CODES } from "@/shared/api/constants";
 import type { AppRule, Profile, RunningProcessInfo, RuntimeStatus } from "@/shared/api/types";
-import { type FormattedWarning, formatError, formatWarning } from "@/shared/i18n";
+import { type FormattedWarning, formatError, formatWarning, UI_MESSAGES } from "@/shared/i18n";
 import { ruleMatchesProcess } from "@/shared/lib/app-matching";
 
 export const MAX_HOME_APPS = 6;
@@ -23,7 +23,7 @@ export function buildDisplayWarnings(status: RuntimeStatus): FormattedWarning[] 
     if (!list.some((w) => w.detail === formattedError)) {
       list.unshift({
         code: status.state === "error" ? WARNING_CODES.RUNTIME_ERROR : WARNING_CODES.RUNTIME_DEGRADED,
-        title: status.state === "error" ? "Ошибка подключения" : "Соединение ограничено",
+        title: status.state === "error" ? UI_MESSAGES.runtimeErrorTitle : UI_MESSAGES.runtimeDegradedTitle,
         detail: formattedError,
         severity: status.state === "error" ? "error" : "warn",
       });
@@ -48,7 +48,7 @@ export function resolveActiveProfile(
   return null;
 }
 
-export function buildHomeApps(appRules: AppRule[], runningProcesses: RunningProcessInfo[] | null): HomeAppItem[] {
+export function selectHomeAppRules(appRules: AppRule[]): AppRule[] {
   const visible = appRules.filter((r) => r.enabled || r.killSwitch || r.pinned);
   const sorted = [...visible].sort((a, b) => {
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
@@ -57,8 +57,11 @@ export function buildHomeApps(appRules: AppRule[], runningProcesses: RunningProc
       sensitivity: "base",
     });
   });
+  return sorted.slice(0, MAX_HOME_APPS);
+}
 
-  return sorted.slice(0, MAX_HOME_APPS).map((rule) => {
+export function buildHomeApps(appRules: AppRule[], runningProcesses: RunningProcessInfo[] | null): HomeAppItem[] {
+  return selectHomeAppRules(appRules).map((rule) => {
     const matched = runningProcesses
       ? runningProcesses.filter((p) => ruleMatchesProcess(rule, p, { matchSuggestedTarget: false }))
       : [];

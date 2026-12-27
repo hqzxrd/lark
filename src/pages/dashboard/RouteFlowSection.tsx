@@ -1,11 +1,15 @@
-import type { PageId } from "@/app/runtime";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type PageId, useConfig, useUi, useVpn } from "@/app/runtime";
 import { PowerControl } from "@/features/toggle-vpn/PowerControl";
-import type { AppRule, Profile, RuntimeStatus } from "@/shared/api/types";
+import type { AppRule } from "@/shared/api/types";
 import { formatError } from "@/shared/i18n";
 import { cn } from "@/shared/lib/format";
+import { useIsMountedRef } from "@/shared/lib/useIsMountedRef";
+import { resolveActiveProfile } from "./dashboard-builders";
 import { ServerPickerNode } from "./ServerPickerNode";
 
 const MAX_PREVIEW_ACTIVE_APPS = 3;
+const SERVER_FLASH_DURATION_MS = 460;
 
 function getRailColor(beamActive: boolean, isDegraded: boolean): string {
   if (!beamActive) return "var(--border-strong)";
@@ -99,35 +103,58 @@ function AppsSummaryNode({
   );
 }
 
-interface RouteFlowSectionProps {
-  status: RuntimeStatus;
-  profiles: Profile[];
-  activeProfile: Profile | null;
-  activeApps: AppRule[];
-  appsTickKey: number;
-  togglingVpn: boolean;
-  vpnAction: "connecting" | "disconnecting" | null;
-  switchingProfileId: string | null;
-  serverFlashing: boolean;
-  onToggleVpn: () => void;
-  onSelectProfile: (profileId: string) => void;
-  onNavigate: (page: PageId) => void;
-}
+export function RouteFlowSection() {
+  const { loading, setPage } = useUi();
+  const { status, togglingVpn, vpnAction, switchingProfileId, toggleVpn, switchProfile } = useVpn();
+  const { settings, profiles, appRules } = useConfig();
 
-export function RouteFlowSection({
-  status,
-  profiles,
-  activeProfile,
-  activeApps,
-  appsTickKey,
-  togglingVpn,
-  vpnAction,
-  switchingProfileId,
-  serverFlashing,
-  onToggleVpn,
-  onSelectProfile,
-  onNavigate,
-}: RouteFlowSectionProps) {
+  const [serverFlashing, setServerFlashing] = useState(false);
+  const [appsTickKey, setAppsTickKey] = useState(0);
+  const serverFlashTimerRef = useRef<number | null>(null);
+  const prevActiveAppsRef = useRef<number | null>(null);
+  const mountedRef = useIsMountedRef();
+
+  useEffect(() => {
+    return () => {
+      if (serverFlashTimerRef.current !== null) {
+        window.clearTimeout(serverFlashTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeProfile = useMemo(
+    () => resolveActiveProfile(profiles, status.activeProfileId, settings.activeProfileId),
+    [profiles, settings.activeProfileId, status.activeProfileId],
+  );
+  const activeApps = useMemo(() => appRules.filter((r) => r.enabled), [appRules]);
+
+  useEffect(() => {
+    if (loading) {
+      prevActiveAppsRef.current = activeApps.length;
+      return;
+    }
+    if (prevActiveAppsRef.current !== null && prevActiveAppsRef.current !== activeApps.length) {
+      setAppsTickKey((k) => k + 1);
+    }
+    prevActiveAppsRef.current = activeApps.length;
+  }, [activeApps.length, loading]);
+
+  const handleSelectProfile = useCallback(
+    async (profileId: string) => {
+      await switchProfile(profileId);
+      if (!mountedRef.current) return;
+      setServerFlashing(true);
+      if (serverFlashTimerRef.current !== null) {
+        window.clearTimeout(serverFlashTimerRef.current);
+      }
+      serverFlashTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setServerFlashing(false);
+        serverFlashTimerRef.current = null;
+      }, SERVER_FLASH_DURATION_MS);
+    },
+    [switchProfile],
+  );
+
   const isConnected = status.state === "connected";
   const isDegraded = status.state === "degraded";
   const isDisconnecting = vpnAction === "disconnecting";
@@ -137,7 +164,7 @@ export function RouteFlowSection({
 
   return (
     <div className="flex flex-col items-stretch gap-3 pb-5 sm:flex-row sm:items-center sm:gap-0">
-      <AppsSummaryNode activeApps={activeApps} appsTickKey={appsTickKey} onNavigate={onNavigate} />
+      <AppsSummaryNode activeApps={activeApps} appsTickKey={appsTickKey} onNavigate={setPage} />
 
       <BeamConnector beamActive={beamActive} beamColor={beamColor} railColor={railColor} />
 
@@ -146,7 +173,7 @@ export function RouteFlowSection({
         disabled={togglingVpn || switchingProfileId !== null}
         busyAction={vpnAction}
         lastError={status.lastError ? formatError(status.lastError) : null}
-        onToggle={onToggleVpn}
+        onToggle={() => void toggleVpn()}
       />
 
       <BeamConnector beamActive={beamActive} beamColor={beamColor} railColor={railColor} delayed />
@@ -156,8 +183,8 @@ export function RouteFlowSection({
         activeProfile={activeProfile}
         serverFlashing={serverFlashing}
         pickerDisabled={switchingProfileId !== null || togglingVpn}
-        onSelectProfile={onSelectProfile}
-        onNavigate={onNavigate}
+        onSelectProfile={(profileId) => void handleSelectProfile(profileId)}
+        onNavigate={setPage}
       />
     </div>
   );

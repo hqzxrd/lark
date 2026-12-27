@@ -1,12 +1,11 @@
 /**
  * Memoized application row displaying process state, target scope, and quick routing toggles.
- * Custom comparator prevents re-renders from unrelated rows during list updates.
  */
 
 import { ArrowsClockwise, LockSimple } from "@phosphor-icons/react";
 import { memo } from "react";
 import type { AppFolderScopeInfo, AppTarget } from "@/shared/api/types";
-import { cn, formatTargetKind, formatTargetSummary, getAppTargetKey } from "@/shared/lib/format";
+import { cn, formatTargetKind, formatTargetSummary } from "@/shared/lib/format";
 import { AppAvatar } from "@/shared/ui/AppAvatar";
 import { Tooltip } from "@/shared/ui/Tooltip";
 import { AppRowActions } from "./AppRowActions";
@@ -40,64 +39,6 @@ interface AppRowProps {
   onExpandToFolder?: (entry: MergedAppEntry, folderPath: string) => void;
   onNarrowToFile?: (entry: MergedAppEntry) => void;
   onRemoveRule?: (entry: MergedAppEntry) => void;
-}
-
-function areFolderScopesEqual(
-  a: AppFolderScopeInfo | null | undefined,
-  b: AppFolderScopeInfo | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.appId === b.appId &&
-    a.folderPath === b.folderPath &&
-    a.totalExecutables === b.totalExecutables &&
-    a.siblingExecutables.length === b.siblingExecutables.length &&
-    a.siblingExecutables.every((item, idx) => item === b.siblingExecutables[idx])
-  );
-}
-
-const ENTRY_PRIMITIVE_KEYS = [
-  "key",
-  "ruleId",
-  "displayName",
-  "primaryExecutablePath",
-  "iconDataUrl",
-  "isRunning",
-  "hasActiveSockets",
-  "isElevatedOrProtected",
-  "enabled",
-  "killSwitch",
-  "killSwitchPersistent",
-  "tcpOnly",
-  "pinned",
-] as const satisfies ReadonlyArray<keyof MergedAppEntry>;
-
-const CALLBACK_PROP_KEYS = [
-  "onToggleVpn",
-  "onToggleKillSwitch",
-  "onTogglePersistent",
-  "onToggleTcpOnly",
-  "onExpandToFolder",
-  "onNarrowToFile",
-  "onRemoveRule",
-] as const satisfies ReadonlyArray<keyof AppRowProps>;
-
-function areEntriesEqual(a: MergedAppEntry, b: MergedAppEntry): boolean {
-  if (a === b) return true;
-  if (Boolean(a.needsRestart) !== Boolean(b.needsRestart)) return false;
-  if (ENTRY_PRIMITIVE_KEYS.some((key) => a[key] !== b[key])) return false;
-  return (
-    getAppTargetKey(a.target) === getAppTargetKey(b.target) &&
-    formatTargetSummary(a.target) === formatTargetSummary(b.target)
-  );
-}
-
-function areAppRowPropsEqual(prev: AppRowProps, next: AppRowProps): boolean {
-  if (Boolean(prev.busy) !== Boolean(next.busy)) return false;
-  if (CALLBACK_PROP_KEYS.some((key) => prev[key] !== next[key])) return false;
-  if (!areFolderScopesEqual(prev.folderScope, next.folderScope)) return false;
-  return areEntriesEqual(prev.entry, next.entry);
 }
 
 export const AppRow = memo(function AppRow({
@@ -186,4 +127,4 @@ export const AppRow = memo(function AppRow({
       />
     </div>
   );
-}, areAppRowPropsEqual);
+});

@@ -7,7 +7,7 @@ import { useCallback, useRef } from "react";
 import type { MergedAppEntry } from "@/entities/app-process/AppRow";
 import { larkApi } from "@/shared/api/tauri";
 import type { AppRule } from "@/shared/api/types";
-import { formatError } from "@/shared/i18n";
+import { formatError, UI_MESSAGES } from "@/shared/i18n";
 
 function generateRuleId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -119,13 +119,13 @@ export function useAppRuleActions({
             pinned: true,
           });
           if (ok) {
-            notify(`Охвачена папка приложения: ${entry.displayName}`, "ok");
+            notify(UI_MESSAGES.appFolderExpanded(entry.displayName), "ok");
           }
           return;
         }
         const updatedRules = await larkApi.expandAppRuleToFolder(entry.ruleId, folderPath);
         setAppRulesOptimistic(() => (Array.isArray(updatedRules) ? updatedRules : getAppRules()));
-        notify(`Охвачена вся папка: ${entry.displayName}`, "ok");
+        notify(UI_MESSAGES.appFullFolderExpanded(entry.displayName), "ok");
       } catch (err) {
         notify(formatError(err), "error");
       } finally {
@@ -143,7 +143,7 @@ export function useAppRuleActions({
         target: { kind: "exactPath", path: exePath },
       }).then((saved) => {
         if (saved) {
-          notify(`Сужено до одного .exe: ${entry.displayName}`, "info");
+          notify(UI_MESSAGES.appNarrowedToExe(entry.displayName), "info");
         }
       });
     },
@@ -160,7 +160,7 @@ export function useAppRuleActions({
 
   const handleAppAdded = useCallback(() => {
     void Promise.all([refreshAppRules(), refreshStatus()]).catch((err) => notify(formatError(err), "error"));
-    notify("Приложение добавлено", "ok");
+    notify(UI_MESSAGES.appAdded, "ok");
   }, [notify, refreshAppRules, refreshStatus]);
 
   return {

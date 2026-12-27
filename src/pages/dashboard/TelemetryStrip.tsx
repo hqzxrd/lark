@@ -1,10 +1,12 @@
 import { optionalModules } from "@modules/optional";
 import { ArrowDown, ArrowRight, ArrowUp, LockSimple } from "@phosphor-icons/react";
-import { useMemo } from "react";
-import { type PageId, useTraffic } from "@/app/runtime";
+import { useCallback, useMemo } from "react";
+import { useConfig, useTraffic, useUi, useVpn } from "@/app/runtime";
 import { formatBytes, formatSpeed } from "@/shared/lib/format";
+import { useAsyncAction } from "@/shared/lib/useAsyncAction";
 import { Switch } from "@/shared/ui/Switch";
 import { Tooltip } from "@/shared/ui/Tooltip";
+import { selectHomeAppRules } from "./dashboard-builders";
 
 function LiveTrafficReadout() {
   const traffic = useTraffic();
@@ -33,24 +35,21 @@ function LiveTrafficReadout() {
   );
 }
 
-interface TelemetryStripProps {
-  ruDirect: boolean;
-  ruDirectBusy: boolean;
-  applyingChanges: boolean;
-  showKillSwitchBadge: boolean;
-  onToggleRuDirect: (ruDirect: boolean) => void;
-  onNavigate: (page: PageId) => void;
-}
+export function TelemetryStrip() {
+  const { setPage } = useUi();
+  const { status, applyingChanges } = useVpn();
+  const { settings, appRules, updateSettings } = useConfig();
+  const { busy: ruDirectBusy, run: runRuDirect } = useAsyncAction();
 
-export function TelemetryStrip({
-  ruDirect,
-  ruDirectBusy,
-  applyingChanges,
-  showKillSwitchBadge,
-  onToggleRuDirect,
-  onNavigate,
-}: TelemetryStripProps) {
   const dashboardWidgets = useMemo(() => optionalModules.filter((m) => Boolean(m.DashboardWidget)), []);
+  const showKillSwitchBadge = useMemo(
+    () => status.killSwitchActive && !selectHomeAppRules(appRules).some((rule) => rule.killSwitch),
+    [appRules, status.killSwitchActive],
+  );
+  const handleToggleRuDirect = useCallback(
+    (ruDirect: boolean) => void runRuDirect(() => updateSettings({ ruDirect })),
+    [runRuDirect, updateSettings],
+  );
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-y border-[var(--border)] py-2.5 text-[12px]">
@@ -63,9 +62,9 @@ export function TelemetryStrip({
               <span>Direct</span>
             </span>
             <Switch
-              checked={ruDirect}
+              checked={settings.ruDirect}
               disabled={ruDirectBusy}
-              onChange={onToggleRuDirect}
+              onChange={handleToggleRuDirect}
               size="md"
               tone="accent"
               ariaLabel="RU Direct"
@@ -79,7 +78,7 @@ export function TelemetryStrip({
         {showKillSwitchBadge && (
           <button
             type="button"
-            onClick={() => onNavigate("apps")}
+            onClick={() => setPage("apps")}
             className="inline-flex h-[20px] items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-hover)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <LockSimple weight="duotone" className="h-3 w-3" />

@@ -7,7 +7,7 @@ import { useCallback, useState } from "react";
 import { useUi } from "@/app/runtime";
 import { larkApi } from "@/shared/api/tauri";
 import type { UdpDiagnosticsReport } from "@/shared/api/types";
-import { formatError } from "@/shared/i18n";
+import { formatError, UI_MESSAGES } from "@/shared/i18n";
 import { copyToClipboard } from "@/shared/lib/format";
 import { useAsyncAction } from "@/shared/lib/useAsyncAction";
 import { useIsMountedRef } from "@/shared/lib/useIsMountedRef";
@@ -51,7 +51,7 @@ export function useSettingsDiagnostics() {
   const handleCopyLogs = useCallback(async () => {
     if (logs.length === 0) return;
     const ok = await copyToClipboard(logs.join("\n"));
-    notify(ok ? "Логи скопированы" : "Не удалось скопировать", ok ? "ok" : "error");
+    notify(ok ? UI_MESSAGES.logsCopied : UI_MESSAGES.logsCopyFailed, ok ? "ok" : "error");
   }, [logs, notify]);
 
   return {

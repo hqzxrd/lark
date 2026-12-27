@@ -3,6 +3,7 @@
  */
 
 import type { RuleMatchType } from "@/shared/api/types";
+import { RULE_VALIDATION_MESSAGES } from "@/shared/i18n";
 
 export type RuleValidationResult = { value: string; error: null } | { value: null; error: string };
 
@@ -16,12 +17,12 @@ const ASCII_DNS_REGEX = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-
 export function validateAndNormalizeRuleValue(matchType: RuleMatchType, raw: string): RuleValidationResult {
   const cleaned = raw.trim();
   if (!cleaned) {
-    return { value: null, error: "Введите значение правила" };
+    return { value: null, error: RULE_VALIDATION_MESSAGES.emptyValue };
   }
   if (/[\s,\r\n]/.test(cleaned)) {
     return {
       value: null,
-      error: "Значение не должно содержать пробелы или запятые",
+      error: RULE_VALIDATION_MESSAGES.whitespaceOrComma,
     };
   }
 
@@ -42,12 +43,12 @@ export function validateAndNormalizeRuleValue(matchType: RuleMatchType, raw: str
 function validateDomain(raw: string, allowWildcardPrefix: boolean): RuleValidationResult {
   const invalid: RuleValidationResult = {
     value: null,
-    error: "Некорректное доменное имя",
+    error: RULE_VALIDATION_MESSAGES.invalidDomain,
   };
   if (!allowWildcardPrefix && (raw.includes("*") || raw.includes("+") || raw.startsWith("."))) {
     return {
       value: null,
-      error: "Точный домен не должен содержать подстановки (*, +) или ведущую точку",
+      error: RULE_VALIDATION_MESSAGES.exactDomainWildcard,
     };
   }
 
@@ -81,7 +82,7 @@ function validateIpv4Cidr(cleaned: string): RuleValidationResult {
   if (extra !== undefined) {
     return {
       value: null,
-      error: "Некорректный IPv4 CIDR (пример: 10.0.0.0/8)",
+      error: RULE_VALIDATION_MESSAGES.invalidIpv4Cidr,
     };
   }
   const octets = ipPart.split(".");
@@ -91,7 +92,7 @@ function validateIpv4Cidr(cleaned: string): RuleValidationResult {
   if (octets.length !== 4 || invalidOctet) {
     return {
       value: null,
-      error: "Некорректный IPv4-адрес (пример: 10.0.0.0/8)",
+      error: RULE_VALIDATION_MESSAGES.invalidIpv4Address,
     };
   }
   if (prefixPart === undefined) {
@@ -100,7 +101,7 @@ function validateIpv4Cidr(cleaned: string): RuleValidationResult {
   if (!/^\d{1,2}$/.test(prefixPart) || Number(prefixPart) > MAX_IPV4_PREFIX) {
     return {
       value: null,
-      error: `Маска IPv4 должна быть от /0 до /${MAX_IPV4_PREFIX}`,
+      error: RULE_VALIDATION_MESSAGES.invalidIpv4Prefix(MAX_IPV4_PREFIX),
     };
   }
   return { value: `${ipPart}/${Number(prefixPart)}`, error: null };
@@ -109,7 +110,7 @@ function validateIpv4Cidr(cleaned: string): RuleValidationResult {
 function validateIpv6Cidr(cleaned: string): RuleValidationResult {
   const invalid: RuleValidationResult = {
     value: null,
-    error: "Некорректный IPv6 CIDR (пример: fd00::/8)",
+    error: RULE_VALIDATION_MESSAGES.invalidIpv6Cidr,
   };
   const [rawIpPart, prefixPart, extra] = cleaned.split("/");
   if (extra !== undefined || !rawIpPart) return invalid;
@@ -147,7 +148,7 @@ function validateIpv6Cidr(cleaned: string): RuleValidationResult {
   if (!/^\d{1,3}$/.test(prefixPart) || Number(prefixPart) > MAX_IPV6_PREFIX) {
     return {
       value: null,
-      error: `Маска IPv6 должна быть от /0 до /${MAX_IPV6_PREFIX}`,
+      error: RULE_VALIDATION_MESSAGES.invalidIpv6Prefix(MAX_IPV6_PREFIX),
     };
   }
   return { value: `${ipPart.toLowerCase()}/${Number(prefixPart)}`, error: null };

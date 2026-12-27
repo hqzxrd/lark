@@ -1,14 +1,16 @@
 import { ArrowRight, ArrowsClockwise, Infinity as InfinityIcon, LockSimple } from "@phosphor-icons/react";
-import type { PageId } from "@/app/runtime";
+import { useCallback, useMemo } from "react";
+import { useConfig, useUi, useVpn } from "@/app/runtime";
 import type { AppRule } from "@/shared/api/types";
 import { getRuleBusyKey } from "@/shared/lib/app-matching";
-import { cn } from "@/shared/lib/format";
+import { cn, isVpnActiveState } from "@/shared/lib/format";
 import { AppAvatar } from "@/shared/ui/AppAvatar";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 import { Switch } from "@/shared/ui/Switch";
 import { Tooltip } from "@/shared/ui/Tooltip";
-import type { HomeAppItem } from "./useDashboardState";
+import { buildHomeApps, type HomeAppItem } from "./dashboard-builders";
+import { useDashboardProcesses } from "./useDashboardProcesses";
 
 function AppRuleStatusBadges({ rule }: { rule: AppRule }) {
   return (
@@ -103,32 +105,38 @@ function PinnedAppRow({ item, busy, showSockets, runningProcessesLoaded, onToggl
   );
 }
 
-interface PinnedAppsListProps {
-  homeApps: HomeAppItem[];
-  isTunnelActive: boolean;
-  runningProcessesLoaded: boolean;
-  busyAppKeys: Set<string>;
-  restartHintKeys: Set<string>;
-  onToggleHomeApp: (rule: AppRule, next: boolean) => void;
-  onNavigate: (page: PageId) => void;
-}
+export function PinnedAppsList() {
+  const { setPage } = useUi();
+  const { status } = useVpn();
+  const { appRules, busyAppKeys, restartHintKeys, saveAppRuleOptimistic, reportRunningProcesses } = useConfig();
 
-export function PinnedAppsList({
-  homeApps,
-  isTunnelActive,
-  runningProcessesLoaded,
-  busyAppKeys,
-  restartHintKeys,
-  onToggleHomeApp,
-  onNavigate,
-}: PinnedAppsListProps) {
+  const runningProcesses = useDashboardProcesses(appRules.length > 0, status.state, reportRunningProcesses);
+  const homeApps = useMemo(() => buildHomeApps(appRules, runningProcesses), [appRules, runningProcesses]);
+  const isTunnelActive = isVpnActiveState(status.state);
+  const runningProcessesLoaded = runningProcesses !== null;
+
+  const handleToggleHomeApp = useCallback(
+    (rule: AppRule, next: boolean) => {
+      const updated: AppRule = next
+        ? { ...rule, enabled: true, pinned: true }
+        : {
+            ...rule,
+            enabled: false,
+            killSwitch: false,
+            killSwitchPersistent: false,
+          };
+      void saveAppRuleOptimistic(getRuleBusyKey(rule), updated);
+    },
+    [saveAppRuleOptimistic],
+  );
+
   return (
     <section className="space-y-2.5">
       <div className="flex items-center justify-between px-0.5 text-[12px]">
         <span className="font-medium text-[var(--text-secondary)]">Закреплённые приложения</span>
         <button
           type="button"
-          onClick={() => onNavigate("apps")}
+          onClick={() => setPage("apps")}
           className="group inline-flex items-center gap-1 text-[var(--accent)] opacity-85 transition-opacity hover:opacity-100 cursor-pointer"
         >
           <span>Все процессы</span>
@@ -142,7 +150,7 @@ export function PinnedAppsList({
       {homeApps.length === 0 ? (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-4 text-[12px]">
           <span className="text-[var(--text-secondary)]">Выберите приложения, которые должны идти через VPN</span>
-          <Button variant="primary" size="sm" onClick={() => onNavigate("apps")}>
+          <Button variant="primary" size="sm" onClick={() => setPage("apps")}>
             Выбрать приложения
           </Button>
         </div>
@@ -164,7 +172,7 @@ export function PinnedAppsList({
                 busy={busyAppKeys.has(busyKey)}
                 showSockets={showSockets}
                 runningProcessesLoaded={runningProcessesLoaded}
-                onToggle={onToggleHomeApp}
+                onToggle={handleToggleHomeApp}
               />
             );
           })}

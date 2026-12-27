@@ -7,7 +7,7 @@ import { useCallback, useState } from "react";
 import { type ManagedComponentId, useConfig, useUi, useVpn } from "@/app/runtime";
 import { larkApi, pickExecutableFile, pickFolder } from "@/shared/api/tauri";
 import type { ComponentsCheckReport } from "@/shared/api/types";
-import { formatError } from "@/shared/i18n";
+import { formatError, UI_MESSAGES } from "@/shared/i18n";
 import { useAsyncAction } from "@/shared/lib/useAsyncAction";
 import { useIsMountedRef } from "@/shared/lib/useIsMountedRef";
 
@@ -126,7 +126,7 @@ export function useComponentsManager() {
         if (hasAnyErr) {
           notify(formatError(report.mihomo.error), "error");
         } else {
-          notify("Список актуальных версий обновлён", "info");
+          notify(UI_MESSAGES.componentVersionsRefreshed, "info");
         }
       } catch (err) {
         notify(formatError(err), "error");

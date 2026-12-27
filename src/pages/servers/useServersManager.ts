@@ -6,7 +6,7 @@ import { useCallback, useState } from "react";
 import { useConfig, useUi, useVpn } from "@/app/runtime";
 import { larkApi } from "@/shared/api/tauri";
 import type { Profile } from "@/shared/api/types";
-import { formatError } from "@/shared/i18n";
+import { formatError, UI_MESSAGES } from "@/shared/i18n";
 import { isVpnActiveState } from "@/shared/lib/format";
 import { useAsyncAction } from "@/shared/lib/useAsyncAction";
 import { useBusyKeys } from "@/shared/lib/useBusyKeys";
@@ -72,7 +72,7 @@ export function useServersManager() {
       try {
         await larkApi.deleteProfile(profile.id);
         await Promise.all([refreshProfiles(), refreshStatus()]);
-        notify(`Удалён: ${profile.name}`, "info");
+        notify(UI_MESSAGES.profileDeleted(profile.name), "info");
       } catch (err) {
         notify(formatError(err), "error");
       } finally {

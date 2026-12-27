@@ -2,6 +2,7 @@ import { Gauge, HardDrives, Plus } from "@phosphor-icons/react";
 import { ProfileCard } from "@/entities/profile/ProfileCard";
 import { EditProfileYamlModal } from "@/features/import-profile/EditProfileYamlModal";
 import { ImportProfileModal } from "@/features/import-profile/ImportProfileModal";
+import { UI_MESSAGES } from "@/shared/i18n";
 import { Button } from "@/shared/ui/Button";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { useServersManager } from "./servers/useServersManager";
@@ -82,7 +83,7 @@ export function ServersPage() {
         onClose={() => manager.setImportOpen(false)}
         onImported={(count) => {
           manager.refreshAfterMutation();
-          manager.notify(`Импортировано профилей: ${count}`, "ok");
+          manager.notify(UI_MESSAGES.profilesImported(count), "ok");
         }}
       />
 
@@ -91,7 +92,7 @@ export function ServersPage() {
         onClose={() => manager.setEditingProfile(null)}
         onSaved={() => {
           manager.refreshAfterMutation();
-          manager.notify("YAML сохранён", "ok");
+          manager.notify(UI_MESSAGES.profileYamlSaved, "ok");
         }}
         onSaveError={manager.refreshAfterMutation}
       />
