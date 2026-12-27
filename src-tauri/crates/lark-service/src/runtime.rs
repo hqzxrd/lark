@@ -36,6 +36,13 @@ pub(crate) struct InterceptorApplyPrep {
     pub(crate) pre_watch_generation: u64,
 }
 
+/// Active client process and generation token watched by `ClientCrashWatcher`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveClientWatch {
+    pub(crate) pid: u32,
+    pub(crate) generation: u64,
+}
+
 #[derive(Debug, Default)]
 struct ClientSession {
     owner_pid: Option<u32>,
@@ -228,11 +235,14 @@ impl ServiceRuntime {
         &mut self,
         client_pid: u32,
         runtime: Arc<Mutex<ServiceRuntime>>,
-    ) -> Option<(u32, u64)> {
+    ) -> Option<ActiveClientWatch> {
         let active = self.has_active_session();
         self.client_session.sync(active, client_pid);
         self.ensure_proxifyre_watching(runtime);
-        active.then_some((client_pid, self.client_session.watch_generation))
+        active.then_some(ActiveClientWatch {
+            pid: client_pid,
+            generation: self.client_session.watch_generation,
+        })
     }
 
     /// First teardown step: stop watching ProxiFyre and re-engage persistent Kill-Switch rules

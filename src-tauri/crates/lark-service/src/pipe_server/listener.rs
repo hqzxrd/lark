@@ -34,7 +34,7 @@ enum AcceptOutcome {
 
 /// Run the single-instance secured Named Pipe server loop on an already-created pipe handle
 /// until `stop_event` is signaled.
-pub(crate) fn run_pipe_server_with_handle<F>(
+pub(crate) fn run_pipe_server<F>(
     pipe_guard: HandleGuard,
     stop_event: HANDLE,
     allowed_caller_exe: Option<&str>,

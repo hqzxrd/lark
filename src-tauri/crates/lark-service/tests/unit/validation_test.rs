@@ -13,8 +13,8 @@ use crate::hardening::validate_replace_target;
 use crate::installer::validate_install_caller_args;
 use crate::nrpt::{validate_nrpt_request, NrptRuleSpec, MAX_DNS_SERVERS_PER_RULE, MAX_NRPT_RULES};
 use crate::proxifyre_manager::{
-    validate_apply_request, validate_proxifyre_config_path_with_scm_dir, MAX_ALIAS_LIST, MAX_APP_NAMES, MAX_EXCLUDES,
-    MAX_PROXIES, MAX_TEXT_ENTRY_LEN,
+    validate_apply_request, validate_config_path, MAX_ALIAS_LIST, MAX_APP_NAMES, MAX_EXCLUDES, MAX_PROXIES,
+    MAX_TEXT_ENTRY_LEN,
 };
 use crate::secure_fs::validate_dirty_state_path;
 use crate::wfp::{
@@ -341,7 +341,7 @@ fn kill_switch_request_rejects_limit_overflows_port_zero_and_bad_pfn() {
 }
 
 // ---------------------------------------------------------------------------
-// validate_apply_request & validate_proxifyre_config_path_with_scm_dir
+// validate_apply_request & validate_config_path
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -438,15 +438,9 @@ fn apply_request_rejects_oversized_lists_bad_entries_endpoints_and_protocols() {
 fn proxifyre_config_path_enforces_filename_absolute_no_traversal_and_scm_dir() {
     let scm_dir = Path::new(r"C:\Program Files\ProxiFyre");
 
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir(r"C:\Program Files\ProxiFyre\app-config.json", Some(scm_dir))
-            .is_ok()
-    );
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir(r"c:\program files\proxifyre\APP-CONFIG.JSON", Some(scm_dir))
-            .is_ok()
-    );
-    assert!(validate_proxifyre_config_path_with_scm_dir(r"D:\Portable\ProxiFyre\app-config.json", None).is_ok());
+    assert!(validate_config_path(r"C:\Program Files\ProxiFyre\app-config.json", Some(scm_dir)).is_ok());
+    assert!(validate_config_path(r"c:\program files\proxifyre\APP-CONFIG.JSON", Some(scm_dir)).is_ok());
+    assert!(validate_config_path(r"D:\Portable\ProxiFyre\app-config.json", None).is_ok());
 
     let invalid_cases = [
         ("empty", ""),
@@ -467,7 +461,7 @@ fn proxifyre_config_path_enforces_filename_absolute_no_traversal_and_scm_dir() {
         ),
     ];
     for (label, path) in invalid_cases {
-        assert_validation_err(validate_proxifyre_config_path_with_scm_dir(path, Some(scm_dir)), label);
+        assert_validation_err(validate_config_path(path, Some(scm_dir)), label);
     }
 }
 

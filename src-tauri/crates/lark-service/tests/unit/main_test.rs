@@ -61,14 +61,14 @@ fn stale_watcher_generation_never_tears_down_new_client_session() {
     let runtime = Arc::new(Mutex::new(ServiceRuntime::new_for_test()));
     let mut rt = runtime.lock().expect("invariant: unpoisoned test mutex");
     rt.set_nrpt_active(true);
-    let (pid, generation) = rt
+    let watch = rt
         .sync_client_session(2222, Arc::clone(&runtime))
         .expect("active session must attach owner client");
-    assert_eq!(pid, 2222);
+    assert_eq!(watch.pid, 2222);
 
-    rt.handle_client_crash(1111, generation);
+    rt.handle_client_crash(1111, watch.generation);
     assert!(rt.has_active_session());
-    rt.handle_client_crash(2222, generation.wrapping_sub(1));
+    rt.handle_client_crash(2222, watch.generation.wrapping_sub(1));
     assert!(rt.has_active_session());
 }
 

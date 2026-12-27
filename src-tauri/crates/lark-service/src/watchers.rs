@@ -22,36 +22,37 @@ const PROXIFYRE_WATCH_THREAD_NAME: &str = "lark-proxifyre-watch";
 const PROXIFYRE_WATCH_EVENT_LABEL: &str = "ProxiFyre watchdog";
 const CLIENT_WATCH_EVENT_LABEL: &str = "crash watchdog";
 
+#[derive(Clone)]
+struct CancelSignal {
+    event: Arc<SendHandleGuard>,
+    cancelled: Arc<AtomicBool>,
+}
+
 struct WatcherControl {
-    cancelled: Option<Arc<AtomicBool>>,
-    cancel_event: Option<Arc<SendHandleGuard>>,
+    /// `None` when no background watcher thread is currently armed.
+    signal: Option<CancelSignal>,
 }
 
 impl WatcherControl {
     fn new() -> Self {
-        Self {
-            cancelled: None,
-            cancel_event: None,
-        }
+        Self { signal: None }
     }
 
     fn is_active(&self) -> bool {
-        self.cancel_event.is_some()
+        self.signal.is_some()
     }
 
     fn cancel(&mut self) {
-        // Set `cancelled` BEFORE signaling `cancel_event` so simultaneous process exit + cancel
+        // Set `cancelled` BEFORE signaling `event` so simultaneous process exit + cancel
         // (`WaitForMultipleObjects` returning index 0) never fires a false crash teardown.
-        if let Some(flag) = self.cancelled.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(ev) = self.cancel_event.take() {
-            // SAFETY: `ev.0` is a live manual-reset Win32 event handle kept alive by `Arc`.
-            let _ = unsafe { SetEvent(ev.0) };
+        if let Some(signal) = self.signal.take() {
+            signal.cancelled.store(true, Ordering::SeqCst);
+            // SAFETY: `signal.event.0` is a live manual-reset Win32 event handle kept alive by `Arc`.
+            let _ = unsafe { SetEvent(signal.event.0) };
         }
     }
 
-    fn start(&mut self, label: &str) -> Option<(Arc<SendHandleGuard>, Arc<AtomicBool>)> {
+    fn start(&mut self, label: &str) -> Option<CancelSignal> {
         self.cancel();
         // SAFETY: Creating an unnamed manual-reset Win32 event with default security attributes.
         let cancel_ev = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
@@ -62,11 +63,12 @@ impl WatcherControl {
             }
             _ => return None,
         };
-        let cancel_arc = Arc::new(SendHandleGuard(cancel_ev));
-        let cancelled_arc = Arc::new(AtomicBool::new(false));
-        self.cancel_event = Some(Arc::clone(&cancel_arc));
-        self.cancelled = Some(Arc::clone(&cancelled_arc));
-        Some((cancel_arc, cancelled_arc))
+        let signal = CancelSignal {
+            event: Arc::new(SendHandleGuard(cancel_ev)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        self.signal = Some(signal.clone());
+        Some(signal)
     }
 }
 
@@ -98,7 +100,7 @@ impl ProxiFyreCrashWatcher {
         {
             return;
         }
-        let Some((cancel_ev, cancelled)) = self.control.start(PROXIFYRE_WATCH_EVENT_LABEL) else {
+        let Some(signal) = self.control.start(PROXIFYRE_WATCH_EVENT_LABEL) else {
             return;
         };
         let proc_guard = pid_opt.and_then(open_process_for_wait);
@@ -109,7 +111,7 @@ impl ProxiFyreCrashWatcher {
         let spawn_res = std::thread::Builder::new()
             .name(PROXIFYRE_WATCH_THREAD_NAME.to_string())
             .spawn(move || {
-                wait_for_proxifyre_exit(proc_guard, cancel_ev, &cancelled, watch_generation, &runtime);
+                wait_for_proxifyre_exit(proc_guard, signal.event, &signal.cancelled, watch_generation, &runtime);
             });
 
         if let Err(e) = spawn_res {
@@ -156,7 +158,7 @@ impl ClientCrashWatcher {
             warn!("Could not open client PID {pid} for crash watchdog");
             return;
         };
-        let Some((cancel_ev, cancelled)) = self.control.start(CLIENT_WATCH_EVENT_LABEL) else {
+        let Some(signal) = self.control.start(CLIENT_WATCH_EVENT_LABEL) else {
             return;
         };
 
@@ -166,9 +168,9 @@ impl ClientCrashWatcher {
         let spawn_res = std::thread::Builder::new()
             .name(format!("lark-client-watch-{pid}"))
             .spawn(move || {
-                if wait_process_or_cancel(&proc_guard, &cancel_ev, &cancelled) {
+                if wait_process_or_cancel(&proc_guard, &signal.event, &signal.cancelled) {
                     let mut rt = runtime.lock_unpoisoned();
-                    if !cancelled.load(Ordering::SeqCst) {
+                    if !signal.cancelled.load(Ordering::SeqCst) {
                         rt.handle_client_crash(pid, watch_generation);
                     }
                 }

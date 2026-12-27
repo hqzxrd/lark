@@ -128,19 +128,28 @@ pub(crate) fn create_test_named_pipe(pipe_name: &str) -> ServiceResult<HandleGua
     Ok(HandleGuard(handle))
 }
 
+struct ClientIdentity {
+    pid: u32,
+    exe_path: String,
+}
+
 pub(super) fn verify_client_process(pipe: HANDLE, allowed_caller_exe: Option<&str>) -> ServiceResult<u32> {
-    let (pid, actual_exe) = query_client_exe_path(pipe)?;
+    let client = query_client_identity(pipe)?;
 
     if let Some(expected) = allowed_caller_exe.map(str::trim).filter(|s| !s.is_empty()) {
-        if normalize_windows_path(&actual_exe) != normalize_windows_path(expected) {
-            warn!("Rejected unauthorized Named Pipe caller pid={pid} exe='{actual_exe}' (expected '{expected}')");
+        if normalize_windows_path(&client.exe_path) != normalize_windows_path(expected) {
+            warn!(
+                "Rejected unauthorized Named Pipe caller pid={} exe='{}' (expected '{expected}')",
+                client.pid, client.exe_path
+            );
             return Err(ServiceError::Auth(format!(
-                "Caller executable '{actual_exe}' is not authorized to invoke {PIPE_NAME}"
+                "Caller executable '{}' is not authorized to invoke {PIPE_NAME}",
+                client.exe_path
             )));
         }
     }
 
-    Ok(pid)
+    Ok(client.pid)
 }
 
 /// Build strict DACL SDDL allowing ONLY `SY` (SYSTEM), `BA` (Administrators),
@@ -155,7 +164,7 @@ fn build_pipe_sddl(allowed_caller_sid: Option<&str>) -> String {
     PIPE_SDDL_BASE.to_string()
 }
 
-fn query_client_exe_path(pipe: HANDLE) -> ServiceResult<(u32, String)> {
+fn query_client_identity(pipe: HANDLE) -> ServiceResult<ClientIdentity> {
     let mut client_pid: u32 = 0;
     // SAFETY: `pipe` is a connected server pipe handle and `&mut client_pid` is writable.
     unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }
@@ -172,5 +181,8 @@ fn query_client_exe_path(pipe: HANDLE) -> ServiceResult<(u32, String)> {
     unsafe { QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }
         .map_err(|e| ServiceError::Auth(format!("QueryFullProcessImageNameW(pid={client_pid}) failed: {e}")))?;
 
-    Ok((client_pid, String::from_utf16_lossy(&buf[..len as usize])))
+    Ok(ClientIdentity {
+        pid: client_pid,
+        exe_path: String::from_utf16_lossy(&buf[..len as usize]),
+    })
 }

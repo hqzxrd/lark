@@ -62,21 +62,26 @@ const KILL_SWITCH_RULE_DIMENSIONS: &[KillSwitchRuleDimension] = &[
     },
 ];
 
+struct PersistentApplyReport {
+    added: usize,
+    errors: Vec<String>,
+}
+
 impl WfpManager {
     /// Re-engage persistent Windows Firewall Kill-Switch rules during startup crash recovery,
     /// service shutdown, or emergency client-crash recovery.
-    pub fn reengage_persistent_kill_switch_rules_static(targets: &[KillSwitchTarget]) -> ServiceResult<usize> {
+    pub fn reengage_persistent_rules(targets: &[KillSwitchTarget]) -> ServiceResult<usize> {
         let persistent_targets: Vec<&KillSwitchTarget> = targets.iter().filter(|t| t.persistent).collect();
         if persistent_targets.is_empty() {
             return Ok(0);
         }
 
-        let (added, errors) = apply_persistent_targets(&persistent_targets)?;
-        if added == 0 && !errors.is_empty() {
-            return Err(ServiceError::Firewall(errors.join("; ")));
+        let report = apply_persistent_targets(&persistent_targets)?;
+        if report.added == 0 && !report.errors.is_empty() {
+            return Err(ServiceError::Firewall(report.errors.join("; ")));
         }
-        info!("Re-engaged {added} persistent Kill-Switch firewall rule(s)");
-        Ok(added)
+        info!("Re-engaged {} persistent Kill-Switch firewall rule(s)", report.added);
+        Ok(report.added)
     }
 }
 
@@ -116,14 +121,14 @@ pub(super) fn reconcile_persistent_kill_switch_rules(
         return Ok(0);
     }
 
-    let (added, errors) = apply_persistent_targets(&persistent_targets)?;
-    if added == 0 && !errors.is_empty() {
+    let report = apply_persistent_targets(&persistent_targets)?;
+    if report.added == 0 && !report.errors.is_empty() {
         return Err(ServiceError::Firewall(format!(
             "Kill-Switch installed {dynamic_count} dynamic WFP filter(s), but 0 persistent firewall rules: {}",
-            errors.join("; ")
+            report.errors.join("; ")
         )));
     }
-    Ok(added)
+    Ok(report.added)
 }
 
 /// Locale-independent discovery of Windows Defender Firewall rule names starting with `prefix`.
@@ -170,7 +175,7 @@ pub(super) fn delete_firewall_rules_with_prefix(prefix: &str) -> usize {
     }
 }
 
-fn apply_persistent_targets(targets: &[&KillSwitchTarget]) -> ServiceResult<(usize, Vec<String>)> {
+fn apply_persistent_targets(targets: &[&KillSwitchTarget]) -> ServiceResult<PersistentApplyReport> {
     let session = FwComSession::open()?;
     for name in find_firewall_rules_with_prefix(PERSISTENT_KILL_SWITCH_PREFIX) {
         let _ = session.remove_rule(&name);
@@ -190,7 +195,7 @@ fn apply_persistent_targets(targets: &[&KillSwitchTarget]) -> ServiceResult<(usi
             }
         }
     }
-    Ok((added, errors))
+    Ok(PersistentApplyReport { added, errors })
 }
 
 fn add_persistent_kill_switch_rules(session: &FwComSession, target: &KillSwitchTarget) -> ServiceResult<usize> {

@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::CreateEventW;
 
 use crate::constants::{ERR_TEST_SERVICE_STOPPED, FLAG_CALLER_EXE, FLAG_TEST_PIPE, FLAG_TEST_STATE};
 use crate::error::{ServiceError, ServiceResult};
-use crate::pipe_server::{create_test_named_pipe, run_pipe_server_with_handle};
+use crate::pipe_server::{create_test_named_pipe, run_pipe_server};
 use crate::win32_guards::{install_console_stop_handler, HandleGuard};
 use crate::SERVICE_VERSION;
 
@@ -245,7 +245,7 @@ fn cmd_test_pipe(pipe_name: &str, state_path: &str, caller_exe: Option<&str>) ->
         state_file.display()
     );
 
-    run_pipe_server_with_handle(pipe_guard, stop_guard.0, caller_exe, |_client_pid, req| {
+    run_pipe_server(pipe_guard, stop_guard.0, caller_exe, |_client_pid, req| {
         let mut st = read_mock_state(&state_file);
         if !st.installed || !st.running {
             return ServiceResponse::Error {

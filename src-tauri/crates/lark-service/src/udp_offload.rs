@@ -97,7 +97,7 @@ pub(crate) fn parse_udp_offload_dump_and_show(dump_stdout: &str, show_stdout: &s
     }
 }
 
-pub(crate) fn snapshot_original_udp_offload_if_absent() {
+pub(crate) fn snapshot_original_udp_offload() {
     if read_helper_reg_string(REG_VAL_ORIG_UDP_OFFLOAD).is_some() {
         return;
     }

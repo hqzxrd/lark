@@ -111,10 +111,7 @@ pub(super) fn normalize_log_level(raw: &str) -> String {
     }
 }
 
-pub(crate) fn validate_proxifyre_config_path_with_scm_dir(
-    config_path: &str,
-    scm_dir: Option<&Path>,
-) -> ServiceResult<()> {
+pub(crate) fn validate_config_path(config_path: &str, scm_dir: Option<&Path>) -> ServiceResult<()> {
     let target = Path::new(config_path);
     if !target.is_absolute() {
         return Err(ServiceError::Validation(format!(
@@ -155,7 +152,7 @@ pub(crate) fn validate_proxifyre_config_path_with_scm_dir(
 pub(super) fn write_config_atomic(config_path: &str, config: &ProxiFyreAppConfigJson) -> ServiceResult<()> {
     let scm_exe = resolve_scm_proxifyre_exe();
     let scm_dir = scm_exe.as_deref().and_then(Path::parent);
-    validate_proxifyre_config_path_with_scm_dir(config_path, scm_dir)?;
+    validate_config_path(config_path, scm_dir)?;
 
     let json = serde_json::to_string_pretty(config).map_err(|e| {
         ServiceError::ProxiFyre(format!(
@@ -177,13 +174,13 @@ pub(super) fn resolve_validated_config_path(requested: Option<&str>) -> ServiceR
         if let Some(remapped) = remap_default_config_to_scm_dir(raw, scm_dir)? {
             return Ok(Some(remapped));
         }
-        validate_proxifyre_config_path_with_scm_dir(raw, scm_dir)?;
+        validate_config_path(raw, scm_dir)?;
         return Ok(Some(raw.to_string()));
     }
 
     if let Some(dir) = scm_dir {
         if let Some(s) = dir.join(PROXIFYRE_CONFIG_FILENAME).to_str() {
-            validate_proxifyre_config_path_with_scm_dir(s, Some(dir))?;
+            validate_config_path(s, Some(dir))?;
             return Ok(Some(s.to_string()));
         }
     }
@@ -203,7 +200,7 @@ fn remap_default_config_to_scm_dir(raw: &str, scm_dir: Option<&Path>) -> Service
     let Some(s) = dir.join(PROXIFYRE_CONFIG_FILENAME).to_str().map(str::to_string) else {
         return Ok(None);
     };
-    validate_proxifyre_config_path_with_scm_dir(&s, Some(dir))?;
+    validate_config_path(&s, Some(dir))?;
     Ok(Some(s))
 }
 

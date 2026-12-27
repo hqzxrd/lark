@@ -13,7 +13,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
-use crate::pipe_server::{run_pipe_server_with_handle, PIPE_BUF_SIZE};
+use crate::pipe_server::{run_pipe_server, PIPE_BUF_SIZE};
 use crate::registry::to_wide_null;
 use crate::win32_guards::HandleGuard;
 
@@ -46,7 +46,7 @@ fn unauthorized_caller_receives_structured_response_even_with_unread_inbound_byt
     let srv_thread = std::thread::spawn(move || {
         let guard = HandleGuard(HANDLE(srv_raw as *mut c_void));
         let stop_h = HANDLE(stop_raw as *mut c_void);
-        run_pipe_server_with_handle(
+        run_pipe_server(
             guard,
             stop_h,
             Some(r"C:\NonExistent\authorized-only-lark.exe"),

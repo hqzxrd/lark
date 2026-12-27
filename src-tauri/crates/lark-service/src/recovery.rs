@@ -49,7 +49,7 @@ pub(crate) fn reengage_persistent_kill_switch_and_persist(targets: &[KillSwitchT
     if targets.is_empty() {
         return false;
     }
-    match WfpManager::reengage_persistent_kill_switch_rules_static(targets) {
+    match WfpManager::reengage_persistent_rules(targets) {
         Ok(_) => {
             write_persisted_kill_switch_state(&PersistedKillSwitchRecoveryState {
                 persistent_kill_switch_released: false,

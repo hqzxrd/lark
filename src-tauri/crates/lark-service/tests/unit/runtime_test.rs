@@ -35,47 +35,47 @@ fn sync_client_session_bumps_generation_on_attach_switch_and_release() {
 
     // First active attach assigns owner PID and advances generation.
     rt.set_nrpt_active(true);
-    let (pid_a, gen_a) = rt
+    let watch_a = rt
         .sync_client_session(1001, Arc::clone(&runtime))
-        .expect("active session must return owner tuple");
-    assert_eq!(pid_a, 1001);
+        .expect("active session must return owner watch");
+    assert_eq!(watch_a.pid, 1001);
 
     // Repeating sync for the same owner keeps generation stable.
-    let (pid_a_again, gen_a_again) = rt
+    let watch_a_again = rt
         .sync_client_session(1001, Arc::clone(&runtime))
         .expect("active session must stay attached");
-    assert_eq!(pid_a_again, 1001);
-    assert_eq!(gen_a_again, gen_a);
+    assert_eq!(watch_a_again.pid, 1001);
+    assert_eq!(watch_a_again.generation, watch_a.generation);
 
     // Wrong PID must not tear down the active session.
-    rt.handle_client_crash(9999, gen_a);
+    rt.handle_client_crash(9999, watch_a.generation);
     assert!(rt.has_active_session());
 
     // Switching owner PID bumps generation.
-    let (pid_b, gen_b) = rt
+    let watch_b = rt
         .sync_client_session(2002, Arc::clone(&runtime))
-        .expect("switched owner must return tuple");
-    assert_eq!(pid_b, 2002);
-    assert_ne!(gen_b, gen_a);
+        .expect("switched owner must return watch");
+    assert_eq!(watch_b.pid, 2002);
+    assert_ne!(watch_b.generation, watch_a.generation);
 
     // Transitioning back to idle detaches owner and bumps generation again so
-    // any stale crash callback for PID 2002 / gen_b is ignored.
+    // any stale crash callback for PID 2002 / watch_b.generation is ignored.
     rt.set_nrpt_active(false);
     assert!(rt.sync_client_session(2002, Arc::clone(&runtime)).is_none());
 
     // Crash notification while idle is a safe no-op even with the last known PID.
-    rt.handle_client_crash(2002, gen_b);
+    rt.handle_client_crash(2002, watch_b.generation);
     assert!(!rt.has_active_session());
 
     rt.set_nrpt_active(true);
-    let (pid_reattach, gen_reattach) = rt
+    let watch_reattach = rt
         .sync_client_session(2002, Arc::clone(&runtime))
         .expect("reattached session must return new generation");
-    assert_eq!(pid_reattach, 2002);
-    assert_ne!(gen_reattach, gen_b);
+    assert_eq!(watch_reattach.pid, 2002);
+    assert_ne!(watch_reattach.generation, watch_b.generation);
 
     // Stale watch generation must not tear down the reattached session.
-    rt.handle_client_crash(2002, gen_b);
+    rt.handle_client_crash(2002, watch_b.generation);
     assert!(rt.has_active_session());
 }
 
@@ -111,10 +111,10 @@ fn poisoned_runtime_mutex_recovers_via_lock_unpoisoned() {
         rt.has_active_session(),
         "lock_unpoisoned must preserve state written before panic"
     );
-    let (pid, _gen) = rt
+    let watch = rt
         .sync_client_session(4242, Arc::clone(&runtime))
         .expect("runtime must keep serving session sync after poison recovery");
-    assert_eq!(pid, 4242);
+    assert_eq!(watch.pid, 4242);
 
     rt.set_nrpt_active(false);
     assert!(!rt.has_active_session());

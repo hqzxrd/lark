@@ -93,7 +93,7 @@ pub(super) fn resolve_effective_target_executables(target: &KillSwitchTarget) ->
     }
 
     if let Some(ref pfn) = target.package_family_name {
-        for discovered in enumerate_windows_apps_executables_for_pfn(pfn) {
+        for discovered in enumerate_windows_apps_exes(pfn) {
             let clean = strip_extended_prefix(&discovered);
             if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                 out.push(clean.to_string());
@@ -106,7 +106,7 @@ pub(super) fn resolve_effective_target_executables(target: &KillSwitchTarget) ->
 
 /// Enumerate concrete `.exe` binaries inside `C:\Program Files\WindowsApps\<pfn_prefix>_*_<pfn_pub>`
 /// in deterministic sorted order.
-fn enumerate_windows_apps_executables_for_pfn(pfn: &str) -> Vec<String> {
+fn enumerate_windows_apps_exes(pfn: &str) -> Vec<String> {
     let trimmed = pfn.trim();
     let Some((pfn_prefix, pfn_pub)) = trimmed.rsplit_once('_') else {
         return Vec::new();

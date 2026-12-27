@@ -22,8 +22,7 @@ use crate::constants::{
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::hardening::{
-    copy_staged_binary_with_retry, resolve_protected_helper_paths, stage_protected_helper_binary,
-    validate_replace_target,
+    copy_staged_binary, resolve_protected_helper_paths, stage_protected_helper_binary, validate_replace_target,
 };
 use crate::nrpt;
 use crate::pipe_server::is_valid_sid_string;
@@ -109,7 +108,7 @@ pub(crate) fn cmd_install(
     if let Some(ref target_exe) = validated_replace {
         if normalize_path_for_cmp(&exe_path) != normalize_path_for_cmp(target_exe) {
             reject_reparse_points_in_ancestors(target_exe)?;
-            copy_staged_binary_with_retry(&exe_path, target_exe)?;
+            copy_staged_binary(&exe_path, target_exe)?;
             info!(
                 "Replaced '{}' from staged '{}'",
                 target_exe.display(),
@@ -152,7 +151,7 @@ pub(crate) fn cmd_uninstall() -> ServiceResult<()> {
         warn!("Uninstall warning stopping {PROXIFYRE_SERVICE_NAME}: {e}");
     }
 
-    let removed_fw = WfpManager::cleanup_managed_firewall_rules_static();
+    let removed_fw = WfpManager::cleanup_managed_firewall_rules();
     info!("Uninstall removed {removed_fw} managed firewall rule(s)");
 
     match nrpt::clear_managed_rules() {

@@ -85,7 +85,7 @@ pub(crate) fn validate_replace_target(current_exe: &Path, raw_target: &str) -> S
     Ok(target)
 }
 
-pub(crate) fn copy_staged_binary_with_retry(src: &Path, dst: &Path) -> ServiceResult<()> {
+pub(crate) fn copy_staged_binary(src: &Path, dst: &Path) -> ServiceResult<()> {
     let deadline = Instant::now() + FILE_RETRY_TIMEOUT;
     let mut last_err = None;
     while Instant::now() < deadline {
@@ -180,7 +180,7 @@ fn install_binary_into_protected_dir(src_exe: &Path, helper_dir: &Path, protecte
         )));
     }
 
-    if let Err(e) = move_file_replace_with_retry(&tmp_exe, protected_exe) {
+    if let Err(e) = move_file_replace(&tmp_exe, protected_exe) {
         let _ = std::fs::remove_file(&tmp_exe);
         return Err(e);
     }
@@ -213,7 +213,7 @@ fn resolve_program_data_root() -> PathBuf {
     }
 }
 
-fn enable_process_privilege_best_effort(priv_name: &str) {
+fn try_enable_privilege(priv_name: &str) {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `&mut token`
     // receives an owned token handle immediately wrapped in `HandleGuard`.
@@ -241,7 +241,7 @@ fn enable_process_privilege_best_effort(priv_name: &str) {
     let _ = unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) };
 }
 
-fn move_file_replace_with_retry(src: &Path, dst: &Path) -> ServiceResult<()> {
+fn move_file_replace(src: &Path, dst: &Path) -> ServiceResult<()> {
     let src_str = src.to_str().ok_or_else(|| {
         ServiceError::Validation(format!("Staged binary path is not valid UTF-8: '{}'", src.display()))
     })?;
@@ -368,8 +368,8 @@ fn apply_protected_helper_dacl(path: &Path) -> ServiceResult<()> {
         )));
     }
 
-    enable_process_privilege_best_effort(PRIV_TAKE_OWNERSHIP);
-    enable_process_privilege_best_effort(PRIV_RESTORE);
+    try_enable_privilege(PRIV_TAKE_OWNERSHIP);
+    try_enable_privilege(PRIV_RESTORE);
 
     let parts = parse_sddl_security_parts(PROTECTED_HELPER_SDDL)?;
     let path_str = path.to_str().ok_or_else(|| {

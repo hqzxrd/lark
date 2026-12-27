@@ -65,15 +65,16 @@ impl WfpManager {
             return Ok("Kill-Switch engaged (no targets)".to_string());
         }
 
-        let (new_ids, dynamic_count) = self.apply_dynamic_kill_switch_transaction_with_retry(
+        let batch = self.apply_dynamic_filters(
             &req.targets,
             &req.transient_targets,
             DynamicBlockMode::FullNonLoopback,
             &blocked_ports,
         )?;
-        self.active_filter_ids = new_ids;
+        self.active_filter_ids = batch.filter_ids;
         self.full_block_active = true;
 
+        let dynamic_count = batch.block_count;
         let persistent_count = reconcile_persistent_kill_switch_rules(&req.targets, dynamic_count)?;
         info!(
             "Kill-Switch engaged: {dynamic_count} dynamic WFP filter(s), {persistent_count} persistent firewall rule(s)"
@@ -98,8 +99,8 @@ impl WfpManager {
         ))
     }
 
-    /// Static cleanup helper used during `--uninstall` when no service runtime is active.
-    pub fn cleanup_managed_firewall_rules_static() -> usize {
+    /// Cleanup helper used during `--uninstall` when no service runtime is active.
+    pub fn cleanup_managed_firewall_rules() -> usize {
         delete_firewall_rules_with_prefix(FIREWALL_RULE_PREFIX)
     }
 
@@ -111,23 +112,19 @@ impl WfpManager {
         if req.targets.is_empty() {
             self.clear_dynamic_filters();
         } else {
-            let (new_ids, guard_count) = self
-                .apply_dynamic_kill_switch_transaction_with_retry(
-                    &req.targets,
-                    &[],
-                    DynamicBlockMode::ConnectedLeakGuard,
-                    blocked_ports,
-                )
+            let batch = self
+                .apply_dynamic_filters(&req.targets, &[], DynamicBlockMode::ConnectedLeakGuard, blocked_ports)
                 .map_err(|e| {
                     ServiceError::Wfp(format!(
                         "Failed to install connected-state Kill-Switch leak guard (preserving fail-closed blocks): {e}"
                     ))
                 })?;
-            self.active_filter_ids = new_ids;
+            self.active_filter_ids = batch.filter_ids;
             self.full_block_active = false;
-            if guard_count > 0 {
+            if batch.block_count > 0 {
                 info!(
-                    "Installed {guard_count} connected-state DNS53 + private/LAN/multicast Kill-Switch WFP filter(s)"
+                    "Installed {} connected-state DNS53 + private/LAN/multicast Kill-Switch WFP filter(s)",
+                    batch.block_count
                 );
             }
         }

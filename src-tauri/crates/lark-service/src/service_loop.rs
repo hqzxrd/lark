@@ -14,13 +14,13 @@ use windows::Win32::Foundation::HANDLE;
 use crate::constants::{ERR_INTERCEPTOR_STOP_FAILED, ERR_NRPT_POLICY_FAILED, ERR_UDP_OFFLOAD_FAILED};
 use crate::error::ServiceResult;
 use crate::nrpt;
-use crate::pipe_server::{create_secured_named_pipe, run_pipe_server_with_handle};
+use crate::pipe_server::{create_secured_named_pipe, run_pipe_server};
 use crate::proxifyre_manager;
 use crate::recovery::run_startup_crash_recovery;
 use crate::registry::{read_helper_reg_string, REG_VAL_CALLER_EXE, REG_VAL_CALLER_SID};
 use crate::runtime::{update_last_dirty_state, ServiceRuntime};
 use crate::sync::MutexExt;
-use crate::udp_offload::{apply_udp_offload_setting, snapshot_original_udp_offload_if_absent, UdpOffloadTarget};
+use crate::udp_offload::{apply_udp_offload_setting, snapshot_original_udp_offload, UdpOffloadTarget};
 use crate::watchers::ClientCrashWatcher;
 use crate::wfp;
 use crate::SERVICE_VERSION;
@@ -42,7 +42,7 @@ pub(crate) fn run_service_loop(
     let runtime = Arc::new(Mutex::new(ServiceRuntime::new()));
     let mut crash_watcher = ClientCrashWatcher::new();
 
-    let res = run_pipe_server_with_handle(pipe_guard, stop_event, allowed_exe.as_deref(), |client_pid, req| {
+    let res = run_pipe_server(pipe_guard, stop_event, allowed_exe.as_deref(), |client_pid, req| {
         let resp = handle_pipe_request(&runtime, req);
         update_session_watchers(&runtime, &mut crash_watcher, client_pid);
         resp
@@ -122,7 +122,7 @@ fn handle_set_nrpt_policy(
 
 fn handle_set_udp_offload(runtime: &Arc<Mutex<ServiceRuntime>>, enabled: bool) -> ServiceResponse {
     if !enabled {
-        snapshot_original_udp_offload_if_absent();
+        snapshot_original_udp_offload();
     }
     match apply_udp_offload_setting(UdpOffloadTarget::from_enabled(enabled)) {
         Ok(msg) => {
@@ -150,7 +150,7 @@ fn handle_apply_interceptor(
 
     let mut disabled_udp_now = false;
     if prep.need_udp_disable {
-        snapshot_original_udp_offload_if_absent();
+        snapshot_original_udp_offload();
         match apply_udp_offload_setting(UdpOffloadTarget::Disabled) {
             Ok(msg) => {
                 info!("{msg}");
@@ -190,8 +190,8 @@ fn update_session_watchers(
     client_pid: u32,
 ) {
     let active_client = lock_runtime(runtime).sync_client_session(client_pid, Arc::clone(runtime));
-    if let Some((pid, watch_generation)) = active_client {
-        crash_watcher.ensure_watching(pid, watch_generation, Arc::clone(runtime));
+    if let Some(watch) = active_client {
+        crash_watcher.ensure_watching(watch.pid, watch.generation, Arc::clone(runtime));
     } else {
         crash_watcher.cancel();
     }

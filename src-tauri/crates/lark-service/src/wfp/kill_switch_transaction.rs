@@ -19,6 +19,13 @@ use super::kill_switch_filters::DynamicBlockMode;
 use super::target_paths::resolve_effective_target_executables;
 use super::WfpManager;
 
+pub(super) struct DynamicFilterBatch {
+    /// All committed WFP filter IDs, including loopback permits and dynamic block filters.
+    pub(super) filter_ids: Vec<u64>,
+    /// Number of non-permit block filters installed for the requested targets.
+    pub(super) block_count: usize,
+}
+
 struct KillSwitchTransactionState {
     seen_dynamic: HashSet<String>,
     seen_packages: HashSet<String>,
@@ -36,41 +43,31 @@ impl KillSwitchTransactionState {
 }
 
 impl WfpManager {
-    pub(super) fn apply_dynamic_kill_switch_transaction_with_retry(
+    pub(super) fn apply_dynamic_filters(
         &mut self,
         kill_switch_targets: &[KillSwitchTarget],
         transient_targets: &[KillSwitchTarget],
         mode: DynamicBlockMode,
         blocked_loopback_ports: &[u16],
-    ) -> ServiceResult<(Vec<u64>, usize)> {
-        match self.apply_dynamic_kill_switch_transaction(
-            kill_switch_targets,
-            transient_targets,
-            mode,
-            blocked_loopback_ports,
-        ) {
+    ) -> ServiceResult<DynamicFilterBatch> {
+        match self.run_dynamic_transaction(kill_switch_targets, transient_targets, mode, blocked_loopback_ports) {
             Ok(res) => Ok(res),
             Err(ServiceError::WfpTransaction { code, detail }) if is_stale_engine_error(code) => {
                 warn!("WFP engine session became stale ({detail}); reopening dynamic WFP session");
                 self.reset_stale_engine();
-                self.apply_dynamic_kill_switch_transaction(
-                    kill_switch_targets,
-                    transient_targets,
-                    mode,
-                    blocked_loopback_ports,
-                )
+                self.run_dynamic_transaction(kill_switch_targets, transient_targets, mode, blocked_loopback_ports)
             }
             Err(e) => Err(e),
         }
     }
 
-    fn apply_dynamic_kill_switch_transaction(
+    fn run_dynamic_transaction(
         &mut self,
         kill_switch_targets: &[KillSwitchTarget],
         transient_targets: &[KillSwitchTarget],
         mode: DynamicBlockMode,
         blocked_loopback_ports: &[u16],
-    ) -> ServiceResult<(Vec<u64>, usize)> {
+    ) -> ServiceResult<DynamicFilterBatch> {
         let engine = self.ensure_engine()?;
         // SAFETY: `engine` is an open dynamic WFP engine handle owned by `self`.
         let tx_rc = unsafe { FwpmTransactionBegin0(engine, 0) };
@@ -89,9 +86,9 @@ impl WfpManager {
             .chain(transient_targets.iter().map(|t| (t, &[][..])))
             .collect();
 
-        let build_res = self.populate_kill_switch_transaction(engine, &old_ids, &tagged_targets, mode);
+        let build_res = self.populate_dynamic_transaction(engine, &old_ids, &tagged_targets, mode);
         match build_res {
-            Ok((new_ids, dynamic_count)) => {
+            Ok(batch) => {
                 // SAFETY: `engine` has an active WFP transaction begun above.
                 let commit_rc = unsafe { FwpmTransactionCommit0(engine) };
                 if commit_rc != 0 {
@@ -104,7 +101,7 @@ impl WfpManager {
                         detail: format!("FwpmTransactionCommit0 failed: 0x{commit_rc:08X}"),
                     });
                 }
-                Ok((new_ids, dynamic_count))
+                Ok(batch)
             }
             Err(e) => {
                 // SAFETY: Abort preserves prior committed filters on failure.
@@ -116,13 +113,13 @@ impl WfpManager {
         }
     }
 
-    fn populate_kill_switch_transaction(
+    fn populate_dynamic_transaction(
         &mut self,
         engine: windows::Win32::Foundation::HANDLE,
         old_ids: &[u64],
         tagged_targets: &[(&KillSwitchTarget, &[u16])],
         mode: DynamicBlockMode,
-    ) -> ServiceResult<(Vec<u64>, usize)> {
+    ) -> ServiceResult<DynamicFilterBatch> {
         for &old_id in old_ids {
             // SAFETY: `engine` is open inside an active WFP transaction.
             let rc = unsafe { FwpmFilterDeleteById0(engine, old_id) };
@@ -137,12 +134,12 @@ impl WfpManager {
         self.add_dynamic_loopback_permits(&mut permit_ids)?;
 
         let mut tx_state = KillSwitchTransactionState::new();
-        let mut dynamic_count = 0usize;
+        let mut block_count = 0usize;
         for &(target, target_blocked_ports) in tagged_targets {
-            dynamic_count += self.install_target_dynamic_filters(target, mode, target_blocked_ports, &mut tx_state)?;
+            block_count += self.install_target_dynamic_filters(target, mode, target_blocked_ports, &mut tx_state)?;
         }
 
-        if dynamic_count == 0 {
+        if block_count == 0 {
             if mode == DynamicBlockMode::FullNonLoopback {
                 return Err(ServiceError::Wfp(
                     "Kill-Switch could not install any WFP block filters for the requested target(s)".to_string(),
@@ -152,11 +149,17 @@ impl WfpManager {
                 // SAFETY: `engine` is open inside an active WFP transaction and `pid` was just added.
                 let _ = unsafe { FwpmFilterDeleteById0(engine, pid) };
             }
-            return Ok((Vec::new(), 0));
+            return Ok(DynamicFilterBatch {
+                filter_ids: Vec::new(),
+                block_count: 0,
+            });
         }
 
         permit_ids.append(&mut tx_state.new_ids);
-        Ok((permit_ids, dynamic_count))
+        Ok(DynamicFilterBatch {
+            filter_ids: permit_ids,
+            block_count,
+        })
     }
 
     fn install_target_dynamic_filters(

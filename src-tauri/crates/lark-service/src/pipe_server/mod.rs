@@ -5,7 +5,7 @@ mod listener;
 mod overlapped_io;
 mod security;
 
-pub(crate) use self::listener::run_pipe_server_with_handle;
+pub(crate) use self::listener::run_pipe_server;
 #[cfg(test)]
 pub(crate) use self::listener::PIPE_BUF_SIZE;
 pub(crate) use self::security::create_secured_named_pipe;

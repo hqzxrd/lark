@@ -8,8 +8,8 @@ mod scm;
 
 #[cfg(test)]
 pub(crate) use self::config::{
-    validate_apply_request, validate_proxifyre_config_path_with_scm_dir, MAX_ALIAS_LIST, MAX_APP_NAMES, MAX_EXCLUDES,
-    MAX_PROXIES, MAX_TEXT_ENTRY_LEN,
+    validate_apply_request, validate_config_path, MAX_ALIAS_LIST, MAX_APP_NAMES, MAX_EXCLUDES, MAX_PROXIES,
+    MAX_TEXT_ENTRY_LEN,
 };
 pub use self::lifecycle::{apply_config, stop_service};
 #[cfg(test)]

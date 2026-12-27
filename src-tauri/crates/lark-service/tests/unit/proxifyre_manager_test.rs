@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::proxifyre_manager::{extract_exe_path_from_command_line, validate_proxifyre_config_path_with_scm_dir};
+use crate::proxifyre_manager::{extract_exe_path_from_command_line, validate_config_path};
 
 #[test]
 fn extracts_proxifyre_exe_from_scm_command_line_with_arguments() {
@@ -47,31 +47,11 @@ fn extract_exe_path_handles_edge_cases() {
 #[test]
 fn confines_proxifyre_config_path_to_scm_service_directory() {
     let scm_dir = Path::new(r"C:\Program Files\ProxiFyre");
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir(r"C:\Program Files\ProxiFyre\app-config.json", Some(scm_dir))
-            .is_ok()
-    );
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir(r"c:\program files\proxifyre\app-config.json", Some(scm_dir))
-            .is_ok()
-    );
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir("C:/Program Files/ProxiFyre/app-config.json", Some(scm_dir))
-            .is_ok()
-    );
-    assert!(validate_proxifyre_config_path_with_scm_dir(r"C:\Users\Public\app-config.json", Some(scm_dir)).is_err());
-    assert!(
-        validate_proxifyre_config_path_with_scm_dir(r"D:\Program Files\ProxiFyre\app-config.json", Some(scm_dir))
-            .is_err()
-    );
-    assert!(validate_proxifyre_config_path_with_scm_dir(
-        r"C:\Program Files\ProxiFyre\nested\app-config.json",
-        Some(scm_dir)
-    )
-    .is_err());
-    assert!(validate_proxifyre_config_path_with_scm_dir(
-        r"C:\Program Files\ProxiFyre\..\Public\app-config.json",
-        Some(scm_dir)
-    )
-    .is_err());
+    assert!(validate_config_path(r"C:\Program Files\ProxiFyre\app-config.json", Some(scm_dir)).is_ok());
+    assert!(validate_config_path(r"c:\program files\proxifyre\app-config.json", Some(scm_dir)).is_ok());
+    assert!(validate_config_path("C:/Program Files/ProxiFyre/app-config.json", Some(scm_dir)).is_ok());
+    assert!(validate_config_path(r"C:\Users\Public\app-config.json", Some(scm_dir)).is_err());
+    assert!(validate_config_path(r"D:\Program Files\ProxiFyre\app-config.json", Some(scm_dir)).is_err());
+    assert!(validate_config_path(r"C:\Program Files\ProxiFyre\nested\app-config.json", Some(scm_dir)).is_err());
+    assert!(validate_config_path(r"C:\Program Files\ProxiFyre\..\Public\app-config.json", Some(scm_dir)).is_err());
 }
